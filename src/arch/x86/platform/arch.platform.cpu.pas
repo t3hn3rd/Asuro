@@ -56,8 +56,9 @@ asm
     rdmsr
 end;
 
-function cpuClockMHz: uint32;
+function cpuClockMHz(var tsc: boolean): uint32;
 begin
+    tsc := true;
     cpuClockMHz := arch.x86.cpu.CPUID.ClockSpeed.MHz;
 end;
 

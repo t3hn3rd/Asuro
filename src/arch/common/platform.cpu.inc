@@ -27,9 +27,19 @@ type
     TCPURegisters = record
         eax, ebx, ecx, edx: uint32;
     end;
+const
+    CPUFeaturesEDX: array[0..31] of pchar = (
+        'FPU','VME','DE','PSE','TSC','MSR','PAE','MCE','CX8','APIC',nil,'SEP',
+        'MTRR','PGE','MCA','CMOV','PAT','PSE36','PSN','CLFSH',nil,'DS','ACPI',
+        'MMX','FXSR','SSE','SSE2','SS','HTT','TM',nil,'PBE');
+    CPUFeaturesECX: array[0..31] of pchar = (
+        'SSE3','PCLMUL','DTES64','MONITOR','DS_CPL','VMX','SMX','EST','TM2',
+        'SSSE3','CID','SDBG','FMA','CX16','xTPR','PDCM',nil,'PCID','DCA',
+        'SSE4.1','SSE4.2','x2APIC','MOVBE','POPCNT','TSC_DEADLINE','AES',
+        'XSAVE','OSXSAVE','AVX','F16C','RDRAND','HYPERVISOR');
 procedure queryCPU(leaf, subleaf: uint32; var registers: TCPURegisters);
 function readMSR(index: uint32): uint64;
-function cpuClockMHz: uint32;
+function cpuClockMHz(var tsc: boolean): uint32;
 function readTimestamp: uint64;
 
 procedure resetSystem;

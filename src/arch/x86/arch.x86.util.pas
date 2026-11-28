@@ -376,7 +376,7 @@ begin
         POP EDX
         POP EAX
     end;
-    getTSC:= (hi SHL 32) OR lo;
+    getTSC:= (uint64(hi) shl 32) or lo;
 end;
 
 function RorDWord(AValue : uint32; Dist : uint8) : uint32;

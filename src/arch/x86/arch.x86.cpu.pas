@@ -97,7 +97,7 @@ type
         RESV5        : Boolean;
     end;
     TClockSpeed = record
-        Hz  : uint32;
+        Hz  : uint64;
         KHz : uint32;
         MHz : uint32;
         GHz : uint32;
@@ -179,7 +179,7 @@ procedure getCPUClockSpeed;
 var
     t1, t2 : TDateTime;
     c1, c2 : uint64;
-    c : uint32;
+    c : uint64;
     
 begin
     c:= 0;

@@ -16,8 +16,13 @@ unit arch.platform.cpu;
 interface
 {$i ../../common/platform.cpu.inc}
 
+procedure initCPUClock;
+
 implementation
-uses arch.x86_64.util, memory.raw;
+uses arch.x86_64.util, arch.common.legacyirq, memory.raw;
+
+var clockMHz: uint32;
+    clockIsTSC: boolean;
 
 function lock: PtrUInt;
 begin
@@ -56,14 +61,56 @@ asm
     or rax, rdx
 end;
 
-function cpuClockMHz: uint32;
+{ One-shot PIT channel 2 at boot. Channel 0 remains available to the scheduler.
+  Keep the speaker muted and bound polling if the timer is absent. }
+function measureTSCMHz: uint32;
+const count = 11932;
+var control: uint8;
+    start, cycles: uint64;
+    polls: uint32;
+begin
+    measureTSCMHz := 0;
+    control := inb($61);
+    outb($61, control and $FC);
+    outb($43, $B0);
+    outb($42, count and $FF);
+    outb($42, count shr 8);
+    if (inb($61) and $20) = 0 then begin
+        start := readTimestamp;
+        outb($61, (control and $FC) or 1);
+        polls := 1000000;
+        while (polls <> 0) and ((inb($61) and $20) = 0) do dec(polls);
+        cycles := readTimestamp - start;
+        if (polls <> 0) and (cycles <= High(uint64) div PIT_INPUT_HZ) then
+            measureTSCMHz := (cycles * PIT_INPUT_HZ) div (uint64(count) * 1000000);
+    end;
+    outb($61, control);
+end;
+
+procedure initCPUClock;
 var basic, frequency: TCPURegisters;
 begin
-    cpuClockMHz := 0;
     queryCPU(0, 0, basic);
-    if basic.eax < $16 then exit;
-    queryCPU($16, 0, frequency);
-    cpuClockMHz := frequency.eax and $FFFF;
+    if basic.eax >= $16 then begin
+        queryCPU($16, 0, frequency);
+        clockMHz := frequency.eax and $FFFF;
+        if clockMHz <> 0 then exit;
+    end;
+    clockIsTSC := true;
+    if basic.eax >= $15 then begin
+        queryCPU($15, 0, frequency);
+        if (frequency.eax <> 0) and (frequency.ebx <> 0) then
+            clockMHz := uint64(frequency.ecx) * frequency.ebx div frequency.eax div 1000000;
+        if clockMHz <> 0 then exit;
+    end;
+    queryCPU(1, 0, frequency);
+    if (frequency.edx and $10) <> 0 then clockMHz := measureTSCMHz;
+end;
+
+function cpuClockMHz(var tsc: boolean): uint32;
+begin
+    tsc := clockIsTSC;
+    cpuClockMHz := clockMHz;
 end;
 
 function readTimestamp: uint64; assembler; nostackframe;

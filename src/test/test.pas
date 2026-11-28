@@ -160,6 +160,7 @@ begin
     test.harness.Assert(@ctx, stringContains(core.version.NASM_VERSION, '.') and
         commandPrints('VERSION', 'NASM - Version: ' + core.version.NASM_VERSION), 'VERSION prints complete NASM version');
     test.harness.Assert(@ctx, commandPrints('VERSION', 'Ninja - Version: ' + core.version.NINJA_VERSION), 'VERSION prints build runner');
+    test.harness.Assert(@ctx, commandPrints('CPU', ' MHz ('), 'CPU prints clock frequency and source');
     test.harness.Assert(@ctx, commandPrints('TIME', 'Weekday:'), 'TIME output');
     test.harness.Assert(@ctx, findCommand('REBOOT') <> nil, 'REBOOT registered');
     test.harness.Assert(@ctx, commandPrints('CPU', 'CPU Capabilities:'), 'CPU output');

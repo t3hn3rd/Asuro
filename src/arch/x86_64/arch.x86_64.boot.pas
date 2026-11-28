@@ -26,7 +26,7 @@ uses
     driver.video.desktop, driver.timer.rtc, svc.gfxd, app.uidebug,
     driver.video.lvgl,
     driver.video.bga, driver.video, driver.video.gpu, driver.video.doublebuffer,
-    core.gfx.color, arch.platform.memory,
+    core.gfx.color, arch.platform.cpu, arch.platform.memory,
     proc.types,
     driver.hid.usb.keyboard,
     driver.hid.usb.mouse,
@@ -229,6 +229,7 @@ begin
     debug.tracer.init;
     app.bsod.init;
     app.divzero.init;
+    arch.platform.cpu.initCPUClock;
     arch.x86_64.irq.init;
     {$ifdef UNIT_TESTS}
     arch.x86_64.irq.UnitTest;
