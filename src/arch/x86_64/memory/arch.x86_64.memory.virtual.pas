@@ -17,7 +17,7 @@ unit arch.x86_64.memory.virtual;
 interface
 const
     ARENA_SIZE = $400000;
-    ARENA_COUNT = 4096;
+    ARENA_COUNT = $1000000; { virtual span from HEAP_BASE to MMIO_BASE }
     HEAP_BASE = PtrUInt($FFFF800000000000);
 function allocate_region(arenas: uint32): PtrUInt;
 function release_region(address: PtrUInt; arenas: uint32): boolean;
@@ -32,6 +32,7 @@ implementation
 uses arch.x86_64.memory.physical, arch.x86_64.util, memory.bitmap, debug.early;
 const
     ADDRESS_MASK = uint64($000FFFFFFFFFF000);
+    ARENA_METADATA = PtrUInt($FFFFE00000000000);
     MMIO_BASE = PtrUInt($FFFFC00000000000);
     MMIO_END = PtrUInt($FFFFD00000000000);
     MMIO_CACHE_FLAGS = $18; { PCD + PWT: UC in the bootstrap PAT }
@@ -52,7 +53,8 @@ var
     nextDeviceVA: PtrUInt;
     maxPhysical: uint64;
     root: PUInt64;
-    arenaBitmap, readyArenas: PUInt32;
+    arenaCount: uint32;
+    arenaBitmap, regionLengths: PUInt32;
     tablePages: uint64;
     leafFlags: uint64;
     failAfter: sint32; { deterministic OOM injection, disabled outside UnitTest }
@@ -104,7 +106,7 @@ var
 begin
     installPage := false;
     if ((address and $FFF) <> 0) or
-       ((physical and not ADDRESS_MASK) <> 0) then exit;
+       ((physical and not ADDRESS_MASK) <> 0) or (physical > maxPhysical) then exit;
     saved := lockIRQ;
     table := root;
     created := 0;
@@ -203,19 +205,14 @@ begin
     identityLeaf := @table[(page shr 21) and $1FF];
 end;
 
-function splitIdentity(page: PtrUInt): boolean;
+procedure splitIdentity(page: PtrUInt; frame: uint64);
 const LARGE_ADDRESS = uint64($000FFFFFFFE00000);
-var entry, frame, flags, physical: uint64;
+var entry, flags, physical: uint64;
     slot, table: PUInt64;
     i: uint32;
 begin
     slot := identityLeaf(page);
     entry := slot^;
-    splitIdentity := true;
-    if (entry and $80) = 0 then exit;
-    splitIdentity := false;
-    frame := acquire(true);
-    if frame = 0 then exit;
     table := PUInt64(PtrUInt(frame));
     physical := entry and LARGE_ADDRESS;
     flags := entry and not (LARGE_ADDRESS or $1080);
@@ -226,18 +223,39 @@ begin
     slot^ := frame or (entry and 7);
     inc(tablePages);
     invalidate(page);
-    splitIdentity := true;
 end;
 
 function uncachedIdentity(first, last: PtrUInt): boolean;
-var page: PtrUInt;
+var page, frame, frames: PtrUInt;
     table, slot: PUInt64;
 begin
     uncachedIdentity := false;
+    frames := 0;
     page := first and not PtrUInt($1FFFFF);
-    { Finish allocating tables before changing a page's cache type. }
+    { Preallocate all split tables. Their first words form a temporary list. }
     while page <= last do begin
-        if not splitIdentity(page) then exit;
+        if (identityLeaf(page)^ and $80) <> 0 then begin
+            frame := acquire(true);
+            if frame = 0 then begin
+                while frames <> 0 do begin
+                    frame := frames;
+                    frames := PUInt64(frame)^;
+                    arch.x86_64.memory.physical.free_page(frame);
+                end;
+                exit;
+            end;
+            PUInt64(frame)^ := frames;
+            frames := frame;
+        end;
+        inc(page, $200000);
+    end;
+    page := first and not PtrUInt($1FFFFF);
+    while page <= last do begin
+        if (identityLeaf(page)^ and $80) <> 0 then begin
+            frame := frames;
+            frames := PUInt64(frame)^;
+            splitIdentity(page, frame);
+        end;
         inc(page, $200000);
     end;
     page := first;
@@ -382,9 +400,9 @@ begin
     unlockIRQ(saved);
 end;
 
-procedure releaseMapped(address: PtrUInt; pages: uint32);
+procedure releaseMapped(address: PtrUInt; pages: uint64);
 var
-    i: uint32;
+    i: uint64;
     slot: PUInt64;
     physical: uint64;
     flags: PtrUInt;
@@ -413,14 +431,14 @@ end;
 function allocate_region(arenas: uint32): PtrUInt;
 var
     idx: sint32;
-    i, pages: uint32;
+    i, pages: uint64;
     base, saved: PtrUInt;
     physical: uint64;
 begin
     allocate_region := 0;
-    if (arenas = 0) or (arenas > ARENA_COUNT) or (arenaBitmap = nil) then exit;
+    if (arenas = 0) or (arenas > arenaCount) or (arenaBitmap = nil) then exit;
     saved := lockIRQ;
-    idx := find_free_run(arenaBitmap, 0, arenas, ARENA_COUNT);
+    idx := find_free_run(arenaBitmap, 0, arenas, arenaCount);
     if idx < 0 then begin
         unlockIRQ(saved);
         exit;
@@ -428,7 +446,7 @@ begin
     bitmap_set_range(arenaBitmap, idx, arenas);
     unlockIRQ(saved);
     base := HEAP_BASE + uint64(idx) * ARENA_SIZE;
-    pages := arenas * (ARENA_SIZE div 4096);
+    pages := uint64(arenas) * (ARENA_SIZE div 4096);
     i := 0;
     while i < pages do begin
         physical := acquire(false);
@@ -445,7 +463,7 @@ begin
         bitmap_clear_range(arenaBitmap, idx, arenas);
     end else begin
         saved := lockIRQ;
-        bitmap_set_range(readyArenas, idx, arenas);
+        regionLengths[idx] := arenas;
         allocate_region := base;
     end;
     unlockIRQ(saved);
@@ -453,28 +471,30 @@ end;
 
 function release_region(address: PtrUInt; arenas: uint32): boolean;
 var
-    idx, i, pages: uint32;
+    idx: uint32;
+    i, pages: uint64;
     saved: PtrUInt;
     slot: PUInt64;
 begin
     release_region := false;
     if not managed(address) or ((address and (ARENA_SIZE - 1)) <> 0) or
-       (arenas = 0) or (arenas > ARENA_COUNT) then exit;
+       (arenas = 0) or (arenas > arenaCount) then exit;
     idx := (address - HEAP_BASE) div ARENA_SIZE;
-    if arenas > ARENA_COUNT - idx then exit;
+    if (idx >= arenaCount) or (arenas > arenaCount - idx) then exit;
     saved := lockIRQ;
-    if not bitmap_all_set(readyArenas, idx, arenas) then begin
+    { Only a completed allocation publishes its length at its first arena. }
+    if regionLengths[idx] <> arenas then begin
         unlockIRQ(saved);
         exit;
     end;
-    bitmap_clear_range(readyArenas, idx, arenas);
+    regionLengths[idx] := 0;
     unlockIRQ(saved);
-    pages := arenas * (ARENA_SIZE div 4096);
+    pages := uint64(arenas) * (ARENA_SIZE div 4096);
     for i := 0 to pages - 1 do begin
         slot := leaf(address + uint64(i) * 4096);
         if (slot = nil) or ((slot^ and (PTE_OWNED or 1)) <> (PTE_OWNED or 1)) then begin
             saved := lockIRQ;
-            bitmap_set_range(readyArenas, idx, arenas);
+            regionLengths[idx] := arenas;
             unlockIRQ(saved);
             exit;
         end;
@@ -488,7 +508,8 @@ end;
 
 procedure init;
 var
-    storage: uint64;
+    storage, capacity, offset, bytes: uint64;
+    words: uint32;
 begin
     root := PUInt64(PtrUInt(pageRoot and ADDRESS_MASK));
     nextDeviceVA := MMIO_BASE;
@@ -497,18 +518,29 @@ begin
     if enableNX then leafFlags := leafFlags or (uint64(1) shl 63);
     tablePages := 0;
     failAfter := -1;
-    storage := arch.x86_64.memory.physical.alloc_page(true);
-    if storage = 0 then fail('arena metadata allocation');
-    arenaBitmap := PUInt32(PtrUInt(storage));
-    zero(arenaBitmap, 4096);
-    readyArenas := @arenaBitmap[(ARENA_COUNT + 31) div 32];
+    capacity := (total_count + 1023) div 1024;
+    if capacity > ARENA_COUNT then capacity := ARENA_COUNT;
+    arenaCount := capacity;
+    words := (arenaCount + 31) div 32;
+    bytes := (uint64(words) + arenaCount) * sizeof(uint32);
+    offset := 0;
+    while offset < bytes do begin
+        storage := acquire(false);
+        if (storage = 0) or not installPage(ARENA_METADATA + offset, storage, leafFlags) then
+            fail('arena metadata allocation');
+        zero(pointer(ARENA_METADATA + offset), 4096);
+        inc(offset, 4096);
+    end;
+    arenaBitmap := PUInt32(ARENA_METADATA);
+    regionLengths := arenaBitmap + words;
 end;
 
 procedure UnitTest;
 const TEST_ADDRESS = HEAP_BASE + $800000;
       TEST_PATTERN = uint64($FEDCBA9876543210);
 var
-    before, frame, removed, highFrame, originalIdentity: uint64;
+    before, initialTables, frame, removed, highFrame, originalIdentity: uint64;
+    adjacent: PtrUInt;
     region: PtrUInt;
     passed, failed: uint32;
 
@@ -529,7 +561,9 @@ var
 begin
     passed := 0;
     failed := 0;
+    initialTables := tablePages;
     before := free_count;
+    Assert(not map_page(TEST_ADDRESS, maxPhysical + 1, false), 'VMM rejects frames beyond CPU physical width');
     frame := arch.x86_64.memory.physical.alloc_page(true);
     Assert(frame <> 0, 'VMM test frame allocation');
     Assert(map_page(TEST_ADDRESS, frame, false), 'VMM high virtual mapping');
@@ -541,15 +575,15 @@ begin
     Assert(unmap_page(TEST_ADDRESS, removed) and (removed = frame) and
         (translate(TEST_ADDRESS) = 0), 'VMM unmap invalidates translation');
     Assert(arch.x86_64.memory.physical.free_page(frame), 'VMM returns backing frame');
-    Assert((free_count = before) and (tablePages = 0), 'VMM prunes empty tables without leaks');
+    Assert((free_count = before) and (tablePages = initialTables), 'VMM prunes empty tables without leaks');
     failAfter := 2;
     region := allocate_region(1);
     failAfter := -1;
-    Assert((region = 0) and (free_count = before) and (tablePages = 0), 'VMM rolls back partial table allocation on OOM');
+    Assert((region = 0) and (free_count = before) and (tablePages = initialTables), 'VMM rolls back partial table allocation on OOM');
     failAfter := 12;
     region := allocate_region(1);
     failAfter := -1;
-    Assert((region = 0) and (free_count = before) and (tablePages = 0), 'VMM rolls back partially populated arenas on OOM');
+    Assert((region = 0) and (free_count = before) and (tablePages = initialTables), 'VMM rolls back partially populated arenas on OOM');
     highFrame := alloc_high;
     if highFrame <> 0 then begin
         Assert(map_page(TEST_ADDRESS, highFrame, false), 'VMM maps physical RAM above 4 GiB');
@@ -564,14 +598,32 @@ begin
     PUInt64(region)^ := 1;
     PUInt64(region + ARENA_SIZE - 8)^ := 2;
     Assert((PUInt64(region)^ = 1) and (PUInt64(region + ARENA_SIZE - 8)^ = 2), 'VMM first/last arena pages writable');
+    adjacent := allocate_region(2);
+    Assert((adjacent = region + ARENA_SIZE) and not release_region(region, 3)
+        and not release_region(adjacent, 1) and not release_region(adjacent + ARENA_SIZE, 1),
+        'VMM rejects combined and partial regions');
+    Assert(release_region(adjacent, 2), 'VMM releases second allocation');
     Assert(release_region(region, 1), 'VMM releases complete arena');
-    Assert((free_count = before) and (tablePages = 0), 'VMM final frame accounting restored');
+    Assert((free_count = before) and (tablePages = initialTables), 'VMM final frame accounting restored');
+    if arenaCount > 4096 then begin
+        bitmap_set_range(arenaBitmap, 0, 4096);
+        region := allocate_region(1);
+        bitmap_clear_range(arenaBitmap, 0, 4096);
+        Assert((region <> 0) and ((region - HEAP_BASE) shr 22 = 4096),
+               'VMM allocates beyond the first 16 GiB of heap');
+        Assert(release_region(region, 1), 'VMM releases the high-index arena');
+    end;
     Assert(mapDevice(maxPhysical, 2) = nil, 'MMIO rejects unsupported physical extent');
+    failAfter := 1;
+    region := PtrUInt(mapDevice($80000000, $201000));
+    failAfter := -1;
+    Assert((region = 0) and (free_count = before) and (tablePages = initialTables)
+        and ((identityLeaf($80000000)^ and $80) <> 0), 'MMIO split OOM preserves identity leaves');
     failAfter := 4; { metadata and the three table levels for the first 2 MiB }
     region := PtrUInt(mapDevice($100000000, $201000));
     failAfter := -1;
     Assert((region = 0) and (translate(MMIO_BASE) = 0) and (free_count = before)
-           and (tablePages = 0), 'MMIO rolls back a partially installed device range');
+           and (tablePages = initialTables), 'MMIO rolls back a partially installed device range');
     originalIdentity := identityLeaf($FFFFFFFC)^;
     region := PtrUInt(mapDevice($FFFFFFFC, 8));
     Assert((region <> 0) and (translate(region) = $FFFFFFFC) and
@@ -600,7 +652,7 @@ begin
     arch.x86_64.memory.physical.free_page(PtrUInt(deviceRanges));
     deviceRanges := nil;
     nextDeviceVA := MMIO_BASE;
-    Assert((tablePages = 0) and (free_count = before), 'MMIO test releases its page tables');
+    Assert((tablePages = initialTables) and (free_count = before), 'MMIO test releases its page tables');
     field('VMM_TESTS_FAILED', failed);
 end;
 end.

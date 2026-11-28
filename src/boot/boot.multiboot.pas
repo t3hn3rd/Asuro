@@ -54,6 +54,8 @@ type
           framebuffer_width : uint32;
           framebuffer_height: uint32;
           framebuffer_bpp : uint8;
+          framebuffer_type: uint8;
+          framebuffer_color_info: array[0..5] of uint8;
         end;
 
         Pmodule_t = ^module_t;

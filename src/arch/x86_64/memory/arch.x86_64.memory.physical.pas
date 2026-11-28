@@ -184,6 +184,39 @@ begin
     end;
 end;
 
+{ Page-align the end only when skipping a range during metadata placement.
+  setAvailable rounds both edges outward when excluding physical frames. }
+procedure excludePhysical(address, length, candidate, bytes: uint64; var next: uint64);
+var finish: uint64;
+begin
+    finish := regionEnd(address, length);
+    if address >= finish then exit;
+    if bytes = 0 then setAvailable(address, length, false)
+    else if (address < candidate + bytes) and (finish > next) then
+        next := (finish + FRAME_SIZE - 1) and not uint64(FRAME_SIZE - 1);
+end;
+
+procedure excludeFramebuffer(info: Pmultiboot_info_t; candidate, bytes: uint64; var next: uint64);
+begin
+    if (info^.flags and (1 shl 12)) <> 0 then
+        excludePhysical(info^.framebuffer_addr, uint64(info^.framebuffer_pitch) * info^.framebuffer_height,
+                        candidate, bytes, next);
+end;
+
+function bootStringBytes(address, limit: uint64): uint64;
+var cursor: uint64;
+begin
+    cursor := address;
+    while cursor < limit do begin
+        if PUInt8(PtrUInt(cursor))^ = 0 then begin
+            bootStringBytes := cursor - address + 1;
+            exit;
+        end;
+        inc(cursor);
+    end;
+    bootStringBytes := 0;
+end;
+
 { Replay the bootloader's range descriptions in place before heap startup.
   A nonempty query returns the next page after any intersecting boot range.
   A zero-length query commits the same ranges to the eligibility bitmap. }
@@ -196,25 +229,31 @@ var
     sectionAddress, sectionBytes: uint64;
 
     procedure preserve(address, length: uint64);
-    var finish: uint64;
     begin
         if length = 0 then exit;
         if (address >= $100000000) or (length > $100000000 - address) then
             fail('boot data outside initial mapping');
-        finish := address + length;
-        if bytes = 0 then setAvailable(address, length, false)
-        else if (address < candidate + bytes) and (finish > next) then
-            next := (finish + FRAME_SIZE - 1) and not uint64(FRAME_SIZE - 1);
+        excludePhysical(address, length, candidate, bytes, next);
     end;
+    procedure preserveString(address: uint32);
+    var length: uint64;
+    begin
+        if address = 0 then exit;
+        length := bootStringBytes(address, $100000000);
+        if length = 0 then fail('unterminated boot string');
+        preserve(address, length);
+    end;
+
 begin
     next := candidate;
+    excludeFramebuffer(info, candidate, bytes, next);
     if spans <> nil then preserve(PtrUInt(spans), descriptorBytes);
     preserve(0, $1000000); { legacy low-memory devices and firmware }
     preserve(0, PtrUInt(@kernelEnd));
-    preserve(PtrUInt(info), 4096);
+    preserve(PtrUInt(info), sizeof(info^));
     preserve(info^.mmap_addr, info^.mmap_length);
-    if (info^.flags and (1 shl 2)) <> 0 then preserve(info^.cmdline, 4096);
-    if (info^.flags and (1 shl 9)) <> 0 then preserve(info^.boot_loader_name, 4096);
+    if (info^.flags and (1 shl 2)) <> 0 then preserveString(info^.cmdline);
+    if (info^.flags and (1 shl 9)) <> 0 then preserveString(info^.boot_loader_name);
     if (info^.flags and (1 shl 3)) <> 0 then begin
         if info^.mods_count > 4096 then fail('too many boot modules');
         preserve(info^.mods_addr, uint64(info^.mods_count) * sizeof(module_t));
@@ -222,7 +261,7 @@ begin
         if info^.mods_count > 0 then for i := 0 to info^.mods_count - 1 do begin
             if modules[i].mod_end < modules[i].mod_start then fail('invalid module range');
             preserve(modules[i].mod_start, modules[i].mod_end - modules[i].mod_start);
-            if modules[i].name <> 0 then preserve(modules[i].name, 4096);
+            if modules[i].name <> 0 then preserveString(modules[i].name);
         end;
     end;
     if (info^.flags and (1 shl 4)) <> 0 then
@@ -247,20 +286,21 @@ begin
     bootRanges := next;
 end;
 
-function metadataAddress(info: Pmultiboot_info_t; bytes: uint64): uint64;
+function findMetadata(info: Pmultiboot_info_t; bytes, minimum, limit: uint64): uint64;
 var
     mapEnd: PtrUInt;
     e, other: Pmemory_map_t;
     candidate, finish, nextCandidate: uint64;
 begin
-    metadataAddress := 0;
+    findMetadata := 0;
     mapEnd := PtrUInt(info^.mmap_addr) + info^.mmap_length;
     e := Pmemory_map_t(PtrUInt(info^.mmap_addr));
     while PtrUInt(e) < mapEnd do begin
-        if (e^.mtype = 1) and (e^.base_addr < $100000000) and (e^.length <> 0) then begin
+        if (e^.mtype = 1) and (e^.base_addr < limit) and (e^.length <> 0) then begin
             candidate := (e^.base_addr + FRAME_SIZE - 1) and not uint64(FRAME_SIZE - 1);
             finish := regionEnd(e^.base_addr, e^.length);
-            if finish > $100000000 then finish := $100000000;
+            if candidate < minimum then candidate := minimum;
+            if finish > limit then finish := limit;
             while (candidate < finish) and (bytes <= finish - candidate) do begin
                 nextCandidate := bootRanges(info, candidate, bytes);
                 other := Pmemory_map_t(PtrUInt(info^.mmap_addr));
@@ -274,13 +314,104 @@ begin
                     other := nextEntry(other);
                 end;
                 if nextCandidate = candidate then begin
-                    metadataAddress := candidate;
-                    exit;
+                    if (findMetadata = 0) or (candidate < findMetadata) then findMetadata := candidate;
+                    break;
                 end;
                 candidate := nextCandidate; { strictly advances across a reserved interval }
             end;
         end;
         e := nextEntry(e);
+    end;
+end;
+
+function metadataAddress(info: Pmultiboot_info_t; bytes: uint64): uint64;
+begin
+    metadataAddress := findMetadata(info, bytes, 0, $100000000);
+end;
+
+const BITMAP_BASE = PtrUInt($FFFFD00000000000);
+      TABLE_ADDRESS = uint64($000FFFFFFFFFF000);
+
+function takeRun(info: Pmultiboot_info_t; var cursor: uint64; limit: uint64; var length: uint64): uint64;
+var address: uint64;
+begin
+    takeRun := 0;
+    if cursor >= limit then exit;
+    address := findMetadata(info, FRAME_SIZE, cursor, limit);
+    if address = 0 then begin
+        cursor := limit;
+        exit;
+    end;
+    { Take a run from the lowest free page. Keep short holes available
+      even when a larger run could be found farther up the map. }
+    while length > FRAME_SIZE do begin
+        if (length <= limit - address) and
+           (findMetadata(info, length, address, address + length) = address) then break;
+        length := (length div 2) and not uint64(FRAME_SIZE - 1);
+    end;
+    cursor := address + length;
+    takeRun := address;
+end;
+
+{ Bootstrap access to the bitmaps uses a dedicated virtual window. Only its
+  page tables require low memory. Populate leaves in runs, reducing the run
+  length down to one frame when firmware has fragmented the available RAM. }
+procedure mapBitmaps(info: Pmultiboot_info_t; bytes: uint64);
+var lowCursor, highCursor, data, remaining, run, offset, va, frame: uint64;
+    table, slot: PUInt64;
+    shift: uint32;
+
+
+begin
+    lowCursor := 0;
+    highCursor := $100000000;
+    va := BITMAP_BASE;
+    remaining := bytes;
+    while remaining <> 0 do begin
+        run := remaining;
+        if run > $200000 then run := $200000;
+        data := takeRun(info, highCursor, physicalLimit, run);
+        if data = 0 then begin
+            run := remaining;
+            if run > $200000 then run := $200000;
+            data := takeRun(info, lowCursor, $100000000, run);
+        end;
+        if data = 0 then fail('no RAM for frame metadata');
+        offset := 0;
+        while offset < run do begin
+            table := PUInt64(PtrUInt(pageRoot and TABLE_ADDRESS));
+            shift := 39;
+            while shift > 12 do begin
+                slot := @table[(va shr shift) and 511];
+                if slot^ = 0 then begin
+                    frame := findMetadata(info, FRAME_SIZE, lowCursor, $100000000);
+                    if frame = 0 then fail('no low RAM for metadata table');
+                    lowCursor := frame + FRAME_SIZE;
+                    zero(pointer(PtrUInt(frame)), FRAME_SIZE);
+                    slot^ := frame or 3;
+                end;
+                table := PUInt64(PtrUInt(slot^ and TABLE_ADDRESS));
+                dec(shift, 9);
+            end;
+            table[(va shr 12) and 511] := (data + offset) or 3;
+            invalidate(va);
+            inc(offset, FRAME_SIZE);
+            inc(va, FRAME_SIZE);
+        end;
+        dec(remaining, run);
+    end;
+end;
+
+{ Walk only the newly populated subtree, reserving each backing frame once. }
+procedure reserveBitmapTable(frame: uint64; level: uint32);
+var table: PUInt64; i: uint32; child: uint64;
+begin
+    setAvailable(frame, FRAME_SIZE, false);
+    table := PUInt64(PtrUInt(frame));
+    for i := 0 to 511 do if (table[i] and 1) <> 0 then begin
+        child := table[i] and TABLE_ADDRESS;
+        if level = 1 then setAvailable(child, FRAME_SIZE, false)
+        else reserveBitmapTable(child, level - 1);
     end;
 end;
 
@@ -320,10 +451,9 @@ begin
     if frameCount = 0 then fail('no usable RAM');
     wordCount := (frameCount + 31) div 32;
     bytes := (uint64(wordCount) * 8 + FRAME_SIZE - 1) and not uint64(FRAME_SIZE - 1);
-    storage := metadataAddress(info, bytes);
-    if storage = 0 then fail('no low RAM for frame metadata');
-    eligible := PUInt32(PtrUInt(storage));
-    used := PUInt32(PtrUInt(storage + uint64(wordCount) * 4));
+    mapBitmaps(info, bytes);
+    eligible := PUInt32(BITMAP_BASE);
+    used := eligible + wordCount;
     zero(eligible, bytes);
     freeFrames := 0;
     e := Pmemory_map_t(mapStart);
@@ -338,12 +468,12 @@ begin
     end;
     totalFrames := freeFrames;
     bootRanges(info, 0, 0);
-    setAvailable(storage, bytes, false);
+    reserveBitmapTable(PUInt64(PtrUInt(pageRoot and TABLE_ADDRESS))[(BITMAP_BASE shr 39) and 511] and TABLE_ADDRESS, 3);
     lowHint := 0;
     highHint := lowFrames;
     field('PMM_FREE_FRAMES', freeFrames);
     field('PMM_MANAGED_LIMIT', spans[spanCount - 1].limit * FRAME_SIZE);
-    field('PMM_METADATA', storage);
+    field('PMM_BITMAP_VA', BITMAP_BASE);
 end;
 
 function allocateBetween(first, last: uint64; var hint: uint64): uint64;
@@ -533,7 +663,8 @@ var
     priorCount: uint32;
     priorEligible, priorUsed: PUInt32;
     priorLimit, priorFrames, priorLow, priorFree, priorLowHint, priorHighHint: uint64;
-    a, b, c, fallback, tableFrame: uint64;
+    a, b, c, fallback, tableFrame, next: uint64;
+    info: multiboot_info_t;
 begin
     saved := lockIRQ;
     priorSpans := spans;
@@ -563,7 +694,21 @@ begin
     lowHint := 0;
     highHint := lowFrames;
     setAvailable(0, physicalLimit, true);
-    testSparseFrames := (frameCount = 6) and (alloc_low_run(2) = 0)
+    zero(@info, sizeof(info));
+    info.flags := 1 shl 12;
+    { The final byte of one frame and a pitch * height of exactly 4 GiB
+      exercise outward rounding and 64-bit length arithmetic together. }
+    info.framebuffer_addr := boundary - 1;
+    info.framebuffer_pitch := $80000000;
+    info.framebuffer_height := 2;
+    next := 0;
+    excludeFramebuffer(@info, 0, 0, next);
+    a := alloc_high;
+    testSparseFrames := (a = distant) and (alloc_high = 0) and (freeFrames = 2);
+    if a <> 0 then free_page(a);
+    setAvailable(0, physicalLimit, true);
+    highHint := lowFrames;
+    testSparseFrames := testSparseFrames and (frameCount = 6) and (alloc_low_run(2) = 0)
         and reserve_range(boundary + FRAME_SIZE + 1, 1);
     a := alloc_page(false);
     b := alloc_page(false);
@@ -601,6 +746,8 @@ type
 var
     fixture: PFixture;
     base: uint32;
+    cursor, length: uint64;
+    name: array[0..1] of char;
 begin
     testBootModuleGap := false;
     fixture := PFixture(PtrUInt(alloc_page(true)));
@@ -628,6 +775,24 @@ begin
     fixture^.modules[1].mod_end := base + FRAME_SIZE + 1;
     testBootModuleGap := (metadataAddress(@fixture^.info, 4 * FRAME_SIZE) = base + 3 * FRAME_SIZE)
         and (metadataAddress(@fixture^.info, 5 * FRAME_SIZE) = 0);
+    { An unaligned one-row framebuffer occupies the first two pages of the gap. }
+    fixture^.info.flags := fixture^.info.flags or (1 shl 12);
+    fixture^.info.framebuffer_addr := base + 3 * FRAME_SIZE + 1;
+    fixture^.info.framebuffer_pitch := FRAME_SIZE;
+    fixture^.info.framebuffer_height := 1;
+    testBootModuleGap := testBootModuleGap and
+        (metadataAddress(@fixture^.info, 2 * FRAME_SIZE) = base + 5 * FRAME_SIZE);
+    { The remaining two-page hole cannot hold a three-page bitmap. The
+      bootstrap iterator must return the available run instead of failing. }
+    cursor := base;
+    length := 4 * FRAME_SIZE;
+    testBootModuleGap := testBootModuleGap and
+        (takeRun(@fixture^.info, cursor, base + 8 * FRAME_SIZE, length) = base + 5 * FRAME_SIZE)
+        and (length = 2 * FRAME_SIZE);
+    name[0] := 'x'; name[1] := #0;
+    testBootModuleGap := testBootModuleGap and
+        (bootStringBytes(PtrUInt(@name[0]), PtrUInt(@name[0]) + 2) = 2) and
+        (bootStringBytes(PtrUInt(@name[0]), PtrUInt(@name[0]) + 1) = 0);
     if not free_page(PtrUInt(fixture)) then fail('module gap fixture release');
 end;
 {$endif}

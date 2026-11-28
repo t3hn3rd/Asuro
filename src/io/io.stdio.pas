@@ -49,6 +49,7 @@ procedure bufClear(buf: POutBuf);
 procedure bufWriteChar(buf: POutBuf; c: char);
 procedure bufWriteStr(buf: POutBuf; s: pchar);
 procedure bufWriteStrLn(buf: POutBuf; s: pchar);
+procedure bufWriteUInt64(buf: POutBuf; value: uint64);
 procedure bufWriteInt(buf: POutBuf; i: integer);
 procedure bufWriteIntLn(buf: POutBuf; i: integer);
 procedure bufWriteHexPair(buf: POutBuf; b: uint8);
@@ -212,33 +213,26 @@ begin
     bufWriteChar(buf, #10);
 end;
 
-procedure bufWriteInt(buf: POutBuf; i: integer);
-var
-    buffer: array[0..11] of char;
-    p: uint32;
-    digit: uint32;
-    minus: boolean;
+procedure bufWriteUInt64(buf: POutBuf; value: uint64);
+var digits: array[0..20] of char;
+    pos: uint32;
 begin
-    if buf = nil then exit;
-    p := 11;
-    buffer[11] := #0;
-    if i < 0 then begin
-        digit := uint32(-i);
-        minus := true;
-    end else begin
-        digit := uint32(i);
-        minus := false;
-    end;
+    pos := 20;
+    digits[pos] := #0;
     repeat
-        Dec(p);
-        buffer[p] := char((digit mod 10) + uint32(byte('0')));
-        digit := digit div 10;
-    until digit = 0;
-    if minus then begin
-        Dec(p);
-        buffer[p] := '-';
-    end;
-    bufWriteStr(buf, @buffer[p]);
+        dec(pos);
+        digits[pos] := char(ord('0') + value mod 10);
+        value := value div 10;
+    until value = 0;
+    bufWriteStr(buf, @digits[pos]);
+end;
+
+procedure bufWriteInt(buf: POutBuf; i: integer);
+begin
+    if i < 0 then begin
+        bufWriteChar(buf, '-');
+        bufWriteUInt64(buf, uint64(-int64(i)));
+    end else bufWriteUInt64(buf, uint32(i));
 end;
 
 procedure bufWriteIntLn(buf: POutBuf; i: integer);
@@ -668,6 +662,9 @@ begin
         bufWriteStr(output, 'grow');
         bufWriteStr(output, output^.buf);
         Assert(stringEquals(output^.buf, 'growgrow'), 'self append across buffer relocation');
+        bufClear(output);
+        bufWriteUInt64(output, High(uint64));
+        Assert(stringEquals(output^.buf, '18446744073709551615'), 'unsigned 64-bit formatting');
         bufClear(output);
         bufWriteInt(output, low(integer));
         Assert(stringEquals(output^.buf, '-2147483648'), 'signed integer formatting');
