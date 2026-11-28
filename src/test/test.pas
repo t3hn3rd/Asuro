@@ -56,7 +56,10 @@ uses
     core.ds.cfifols,
     core.ds.lifo,
     core.ds.circ,
-    {$ifndef CPUX86_64}wasm.test,{$endif}
+    {$ifdef UNIT_TESTS}io.stdio,{$endif}
+    {$if defined(UNIT_TESTS) and (defined(TEST_ONLY) or not defined(CPUX86_64))}
+    app.wasm, wasm.test, wasm.test.framework, arch.platform.memory,
+    {$endif}
     core.ds.minh,
     core.ds.maxh,
     core.ds.prio,
@@ -84,7 +87,43 @@ begin
     test.harness.init;
 end;
 
+{$if defined(UNIT_TESTS) and (defined(TEST_ONLY) or not defined(CPUX86_64))}
+procedure runWasmTests;
+var ctx: TTestContext;
+begin
+    {$ifdef CPUX86_64}
+    { The upstream binary fixtures retain their VM stacks until shutdown. }
+    if arch.platform.memory.freePhysicalBytes < (uint64(1) shl 30) then begin
+        io.syslog.logln('test', 'SKIP: upstream WASM suite requires 1 GiB free');
+        exit;
+    end;
+    {$endif}
+    test.harness.Start(@ctx, 'wasm.test');
+    app.wasm.init;
+    wasm.test.run_all_tests;
+    test.harness.Assert(@ctx, TotalTests > 0, 'upstream tests executed');
+    test.harness.Assert(@ctx, FailedTests = 0, 'upstream tests passed');
+    test.harness.Finish(@ctx);
+end;
+{$endif}
+
+{$ifdef UNIT_TESTS}
+function commandPrints(name, expected: pchar): boolean;
+var cmd: PCommand; output: POutBuf;
+begin
+    commandPrints := false;
+    cmd := findCommand(name);
+    if cmd = nil then exit;
+    output := createOutBuf(128);
+    if output = nil then exit;
+    cmd^.method(nil, nil, output, nil);
+    commandPrints := stringContains(output^.buf, expected);
+    freeOutBuf(output);
+end;
+{$endif}
+
 procedure runAllTests();
+{$ifdef UNIT_TESTS}var ctx: TTestContext;{$endif}
 begin
     io.syslog.logln('test', 'Running all standard unit tests...');
 
@@ -115,7 +154,15 @@ begin
     core.ds.cfifols.UnitTest;
     core.ds.lifo.UnitTest;
     core.ds.circ.UnitTest;
-    {$ifndef CPUX86_64}wasm.test.run_all_tests;{$endif}
+    {$ifdef UNIT_TESTS}
+    test.harness.Start(@ctx, 'io.console.commands');
+    test.harness.Assert(@ctx, commandPrints('VERSION', 'Asuro Version:'), 'VERSION output');
+    test.harness.Assert(@ctx, commandPrints('TIME', 'Weekday:'), 'TIME output');
+    test.harness.Assert(@ctx, findCommand('REBOOT') <> nil, 'REBOOT registered');
+    test.harness.Assert(@ctx, commandPrints('CPU', 'CPU Capabilities:'), 'CPU output');
+    test.harness.Finish(@ctx);
+    {$ifndef CPUX86_64}runWasmTests;{$endif}
+    {$endif}
     core.ds.minh.UnitTest;
     core.ds.maxh.UnitTest;
     core.ds.prio.UnitTest;
@@ -149,6 +196,7 @@ end;
 
 procedure finish();
 begin
+    {$if defined(CPUX86_64) and defined(TEST_ONLY)}runWasmTests;{$endif}
     { Finished }
     io.syslog.logln('test', 'Unit tests finished.');
 

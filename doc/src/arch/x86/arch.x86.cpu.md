@@ -146,13 +146,9 @@ procedure init();
 
 Initialises the CPU subsystem. Sets up capability pointers, executes CPUID to obtain the vendor string, feature bits, and clock speed, then enables SSE and AVX if supported. Must be called before any other code queries `CPUID`.
 
-### Terminal_Command_CPU
-
-```pascal
-procedure Terminal_Command_CPU(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
-```
-
-Shell command handler. Writes CPU vendor, clock speed (MHz), and the full capability string to `stdout_buf`. Intended to be registered with the terminal command dispatcher.
+The shared CPU command reads vendor and feature flags through the platform adapter.
+On i386 it uses the calibrated clock speed. On x86-64 it reports the base MHz
+from CPUID leaf 16h when available.
 
 ## Notes
 

@@ -48,12 +48,11 @@ uses
     memory.heap,
     proc.mgr,
     io.stdio,
-    arch.x86.console;
+    io.console.commands;
 
 procedure initApps;
 begin
     app.mgr.init;
-    io.stdio.registerCommand('CPU', @arch.x86.cpu.Terminal_Command_CPU, 'CPU Info.');
     app.vbeinfo.init;
     app.divzero.init;
     app.bsod.init;
@@ -62,7 +61,7 @@ end;
 procedure consoleInit;
 begin
     io.stdio.init;
-    arch.x86.console.init;
+    io.console.commands.init;
 end;
 procedure lateInit();
 begin

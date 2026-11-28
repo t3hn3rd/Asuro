@@ -23,7 +23,7 @@ interface
 
 uses
     boot.mgr,
-    core.util, arch.x86.util, driver.timer.rtc, io.stdio;
+    core.util, arch.x86.util, driver.timer.rtc;
 
 type
     PCapabilities_Old = ^TCapabilities_Old;
@@ -114,7 +114,6 @@ var
     CAP_OLD, CAP_NEW : uint32;
 
 procedure init();
-procedure Terminal_Command_CPU(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 
 implementation
 
@@ -204,81 +203,6 @@ begin
     CPUID.ClockSpeed.KHz:= CPUID.ClockSpeed.Hz div 1000;
     CPUID.ClockSpeed.MHz:= CPUID.ClockSpeed.KHz div 1000;
     CPUID.ClockSpeed.GHz:= CPUID.ClockSpeed.MHz div 1000;
-end;
-
-procedure printCapabilities(outbuf : POutBuf);
-begin
-    { Old Capabilities }
-    if CPUID.Capabilities0^.FPU     then io.stdio.bufWriteStr(outbuf, 'FPU');
-    if CPUID.Capabilities0^.VME     then io.stdio.bufWriteStr(outbuf, ', VME');
-    if CPUID.Capabilities0^.DE      then io.stdio.bufWriteStr(outbuf, ', DE');
-    if CPUID.Capabilities0^.PSE     then io.stdio.bufWriteStr(outbuf, ', PSE');
-    if CPUID.Capabilities0^.TSC     then io.stdio.bufWriteStr(outbuf, ', TSC');
-    if CPUID.Capabilities0^.MSR     then io.stdio.bufWriteStr(outbuf, ', MSR');
-    if CPUID.Capabilities0^.PAE     then io.stdio.bufWriteStr(outbuf, ', PAE');
-    if CPUID.Capabilities0^.MCE     then io.stdio.bufWriteStr(outbuf, ', MCE');
-    if CPUID.Capabilities0^.CX8     then io.stdio.bufWriteStr(outbuf, ', CX8');
-    if CPUID.Capabilities0^.APIC    then io.stdio.bufWriteStr(outbuf, ', APIC');
-    if CPUID.Capabilities0^.SEP     then io.stdio.bufWriteStr(outbuf, ', SEP');
-    if CPUID.Capabilities0^.MTRR    then io.stdio.bufWriteStr(outbuf, ', MTRR');
-    if CPUID.Capabilities0^.PGE     then io.stdio.bufWriteStr(outbuf, ', PGE');
-    if CPUID.Capabilities0^.MCA     then io.stdio.bufWriteStr(outbuf, ', MCA');
-    if CPUID.Capabilities0^.CMOV    then io.stdio.bufWriteStr(outbuf, ', CMOV');
-    if CPUID.Capabilities0^.PAT     then io.stdio.bufWriteStr(outbuf, ', PAT');
-    if CPUID.Capabilities0^.PSE36   then io.stdio.bufWriteStr(outbuf, ', PSE36');
-    if CPUID.Capabilities0^.PSN     then io.stdio.bufWriteStr(outbuf, ', PSN');
-    if CPUID.Capabilities0^.CLF     then io.stdio.bufWriteStr(outbuf, ', CLF');
-    if CPUID.Capabilities0^.DTES    then io.stdio.bufWriteStr(outbuf, ', DTES');
-    if CPUID.Capabilities0^.ACPI    then io.stdio.bufWriteStr(outbuf, ', ACPI');
-    if CPUID.Capabilities0^.MMX     then io.stdio.bufWriteStr(outbuf, ', MMX');
-    if CPUID.Capabilities0^.FXSR    then io.stdio.bufWriteStr(outbuf, ', FXSR');
-    if CPUID.Capabilities0^.SSE     then io.stdio.bufWriteStr(outbuf, ', SSE');
-    if CPUID.Capabilities0^.SSE2    then io.stdio.bufWriteStr(outbuf, ', SSE2');
-    if CPUID.Capabilities0^.SS      then io.stdio.bufWriteStr(outbuf, ', SS');
-    if CPUID.Capabilities0^.HTT     then io.stdio.bufWriteStr(outbuf, ', HTT');
-    if CPUID.Capabilities0^.TM1     then io.stdio.bufWriteStr(outbuf, ', TM1');
-    if CPUID.Capabilities0^.IA64    then io.stdio.bufWriteStr(outbuf, ', IA64');
-    if CPUID.Capabilities0^.PBE     then io.stdio.bufWriteStr(outbuf, ', PBE');
-    { Newer Capabilities }
-    if CPUID.Capabilities1^.SSE3    then io.stdio.bufWriteStr(outbuf, ', SSE3');
-    if CPUID.Capabilities1^.PCLMUL  then io.stdio.bufWriteStr(outbuf, ', PCLMUL');
-    if CPUID.Capabilities1^.DTES64  then io.stdio.bufWriteStr(outbuf, ', DTES64');
-    if CPUID.Capabilities1^.MONITOR then io.stdio.bufWriteStr(outbuf, ', MONITOR');
-    if CPUID.Capabilities1^.DS_CPL  then io.stdio.bufWriteStr(outbuf, ', DS_CPL');
-    if CPUID.Capabilities1^.VMX     then io.stdio.bufWriteStr(outbuf, ', VMX');
-    if CPUID.Capabilities1^.SMX     then io.stdio.bufWriteStr(outbuf, ', SMX');
-    if CPUID.Capabilities1^.EST     then io.stdio.bufWriteStr(outbuf, ', EST');
-    if CPUID.Capabilities1^.TM2     then io.stdio.bufWriteStr(outbuf, ', TM2');
-    if CPUID.Capabilities1^.SSSE3   then io.stdio.bufWriteStr(outbuf, ', SSSE3');
-    if CPUID.Capabilities1^.CID     then io.stdio.bufWriteStr(outbuf, ', CID');
-    if CPUID.Capabilities1^.FMA     then io.stdio.bufWriteStr(outbuf, ', FMA');
-    if CPUID.Capabilities1^.CX16    then io.stdio.bufWriteStr(outbuf, ', CX16');
-    if CPUID.Capabilities1^.ETPRD   then io.stdio.bufWriteStr(outbuf, ', ETPRD');
-    if CPUID.Capabilities1^.PDCM    then io.stdio.bufWriteStr(outbuf, ', PDCM');
-    if CPUID.Capabilities1^.PCIDE   then io.stdio.bufWriteStr(outbuf, ', PCIDE');
-    if CPUID.Capabilities1^.DCA     then io.stdio.bufWriteStr(outbuf, ', DCA');
-    if CPUID.Capabilities1^.SSE4_1  then io.stdio.bufWriteStr(outbuf, ', SSE4_1');
-    if CPUID.Capabilities1^.SSE4_2  then io.stdio.bufWriteStr(outbuf, ', SSE4_2');
-    if CPUID.Capabilities1^.x2APIC  then io.stdio.bufWriteStr(outbuf, ', x2APIC');
-    if CPUID.Capabilities1^.MOVBE   then io.stdio.bufWriteStr(outbuf, ', MOVBE');
-    if CPUID.Capabilities1^.POPCNT  then io.stdio.bufWriteStr(outbuf, ', POPCNT');
-    if CPUID.Capabilities1^.AES     then io.stdio.bufWriteStr(outbuf, ', AES');
-    if CPUID.Capabilities1^.XSAVE   then io.stdio.bufWriteStr(outbuf, ', XSAVE');
-    if CPUID.Capabilities1^.OSXSAVE then io.stdio.bufWriteStr(outbuf, ', OSXSAVE');
-    if CPUID.Capabilities1^.AVX     then io.stdio.bufWriteStr(outbuf, ', AVX');
-    if CPUID.Capabilities1^.RDRAND  then io.stdio.bufWriteStr(outbuf, ', RDRAND');
-    io.stdio.bufWriteStrLn(outbuf, ' ');
-end;
-
-procedure Terminal_Command_CPU(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
-begin
-    io.stdio.bufWriteStr(stdout_buf, 'Vendor: ');
-    io.stdio.bufWriteStrLn(stdout_buf, @CPUID.Identifier[0]);
-    io.stdio.bufWriteStr(stdout_buf, 'CPU Clock: ');
-    io.stdio.bufWriteInt(stdout_buf, CPUID.ClockSpeed.MHz);
-    io.stdio.bufWriteStrLn(stdout_buf, 'MHz');
-    io.stdio.bufWriteStr(stdout_buf, 'CPU Capabilities: ');
-    printCapabilities(stdout_buf);
 end;
 
 procedure enableSSE();

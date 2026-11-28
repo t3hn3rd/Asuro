@@ -56,6 +56,16 @@ asm
     or rax, rdx
 end;
 
+function cpuClockMHz: uint32;
+var basic, frequency: TCPURegisters;
+begin
+    cpuClockMHz := 0;
+    queryCPU(0, 0, basic);
+    if basic.eax < $16 then exit;
+    queryCPU($16, 0, frequency);
+    cpuClockMHz := frequency.eax and $FFFF;
+end;
+
 function readTimestamp: uint64; assembler; nostackframe;
 asm
     lfence

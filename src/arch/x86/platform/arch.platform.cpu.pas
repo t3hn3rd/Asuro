@@ -17,7 +17,7 @@ interface
 {$i ../../common/platform.cpu.inc}
 
 implementation
-uses arch.x86.util, memory.raw;
+uses arch.x86.cpu, arch.x86.util, memory.raw;
 
 function lock: PtrUInt; assembler; nostackframe;
 asm
@@ -54,6 +54,11 @@ function readMSR(index: uint32): uint64; assembler; nostackframe;
 asm
     mov ecx, eax
     rdmsr
+end;
+
+function cpuClockMHz: uint32;
+begin
+    cpuClockMHz := arch.x86.cpu.CPUID.ClockSpeed.MHz;
 end;
 
 function readTimestamp: uint64; assembler; nostackframe;

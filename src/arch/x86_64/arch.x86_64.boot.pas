@@ -54,7 +54,7 @@ uses
     driver.io.serial,
     debug.tracer,
     driver.storage.fs.mgr,
-    io.stdio,
+    io.stdio, io.console.commands,
     driver.storage.fdtable,
     arch.x86_64.proc.sched,
     proc.mgr,
@@ -225,6 +225,7 @@ begin
     {$endif}
     driver.storage.fs.mgr.init;
     io.stdio.init;
+    io.console.commands.init;
     debug.tracer.init;
     app.bsod.init;
     app.divzero.init;
