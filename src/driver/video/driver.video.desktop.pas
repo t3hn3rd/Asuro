@@ -41,7 +41,9 @@ uses
     driver.storage.vfs,
     driver.storage.types,
     core.fmt.targa,
-    core.gfx.texture;
+    core.gfx.texture,
+    arch.x86.bda,
+    arch.x86.isr.tmr0;
 
 const
     DOCK_HEIGHT   = 48;
@@ -670,16 +672,25 @@ const
     IMAGE_MAGIC_XRGB8888 = $1119;
     BACKGROUND_WIDTH = 1920;
     BACKGROUND_HEIGHT = 1080;
+    BACKGROUND_READ_CHUNK = 128 * 1024;
 
 type
+    PBackgroundReader = ^TBackgroundReader;
+    TBackgroundReader = record
+        Handle : TFileHandle;
+        Size, Offset, Available, ReadTicks : uint32;
+        Buffer : PUInt8;
+    end;
+    PBackgroundImageDescriptor = ^TBackgroundImageDescriptor;
     TBackgroundImageDescriptor = packed record
         MagicFormat, Dimensions, Stride, Size : uint32;
         Data, Reserved : Pointer;
     end;
 
 var
-    backgroundImage : TBackgroundImageDescriptor;
+    backgroundImage : PBackgroundImageDescriptor;
     backgroundObject : Plv_obj;
+    backgroundScreen : Plv_obj;
 
 procedure LayoutBackground(width, height : uint32);
 const
@@ -688,8 +699,8 @@ var
     imageWidth, imageHeight, zoom, axisZoom : uint32;
 begin
     if backgroundObject = nil then Exit;
-    imageWidth := backgroundImage.Dimensions and $FFFF;
-    imageHeight := backgroundImage.Dimensions shr 16;
+    imageWidth := backgroundImage^.Dimensions and $FFFF;
+    imageHeight := backgroundImage^.Dimensions shr 16;
     zoom := (width * LVGL_IMAGE_SCALE_ONE + imageWidth - 1) div imageWidth;
     axisZoom := (height * LVGL_IMAGE_SCALE_ONE + imageHeight - 1) div imageHeight;
     if axisZoom > zoom then zoom := axisZoom;
@@ -722,20 +733,44 @@ end;
 
 function ReadBackground(context : Pointer; offset : uint32; buffer : PUInt8;
                         length : uint32) : uint32;
+var
+    reader : PBackgroundReader;
+    bytes, withinChunk, started : uint32;
 begin
-    ReadBackground := ReadFile(TFileHandle(PtrUInt(context)), offset, buffer, length);
+    reader := PBackgroundReader(context);
+    ReadBackground := 0;
+    while (ReadBackground < length) and (offset < reader^.Size) do begin
+        if (offset < reader^.Offset) or (offset - reader^.Offset >= reader^.Available) then begin
+            reader^.Offset := (offset div BACKGROUND_READ_CHUNK) * BACKGROUND_READ_CHUNK;
+            bytes := reader^.Size - reader^.Offset;
+            if bytes > BACKGROUND_READ_CHUNK then bytes := BACKGROUND_READ_CHUNK;
+            started := Counters.c32;
+            reader^.Available := ReadFile(reader^.Handle, reader^.Offset, reader^.Buffer, bytes);
+            inc(reader^.ReadTicks, Counters.c32 - started);
+            if reader^.Available <> bytes then exit;
+        end;
+        withinChunk := offset - reader^.Offset;
+        bytes := reader^.Available - withinChunk;
+        if bytes > length - ReadBackground then bytes := length - ReadBackground;
+        System.Move((reader^.Buffer + withinChunk)^, (buffer + ReadBackground)^, bytes);
+        inc(ReadBackground, bytes);
+        inc(offset, bytes);
+    end;
 end;
 
-procedure PrepareBackground;
+function LoadBackground(var readTicks, decodeTicks : uint32) : PTexture;
 var
     path : array[0..255] of Char;
     handle : TFileHandle;
     error : TError;
     texture : PTexture;
-    size : uint32;
+    size, started, bytesRead : uint32;
     buffer : PUInt8;
-    header : PTARGAHeader;
+    reader : TBackgroundReader;
 begin
+    LoadBackground := nil;
+    started := Counters.c32;
+    decodeTicks := 0;
     if not ReadConfiguredPath(@path[0], SizeOf(path)) then Exit;
     handle := OpenFile(@path[0], omRead, @error);
     if handle = 0 then begin
@@ -743,35 +778,42 @@ begin
         Exit;
     end;
     size := FileSizeFromHandle(handle);
+    readTicks := Counters.c32 - started;
     texture := nil;
     if (size >= SizeOf(TTARGAHeader)) and
        (size <= BACKGROUND_WIDTH * BACKGROUND_HEIGHT * 4 + 4096) then begin
         buffer := PUInt8(kalloc(size));
-        if ReadFile(handle, 0, buffer, size) = size then begin
-            header := PTARGAHeader(buffer);
-            if (header^.Width = BACKGROUND_WIDTH) and (header^.Height = BACKGROUND_HEIGHT) then
-                texture := core.fmt.targa.Parse(buffer, size)
-            else
-                texture := core.fmt.targa.ParseScaled(@ReadBackground, Pointer(PtrUInt(handle)),
-                                size, BACKGROUND_WIDTH, BACKGROUND_HEIGHT);
+        started := Counters.c32;
+        bytesRead := ReadFile(handle, 0, buffer, size);
+        inc(readTicks, Counters.c32 - started);
+        if bytesRead = size then begin
+            started := Counters.c32;
+            texture := core.fmt.targa.ParseScaledBuffer(buffer, size,
+                BACKGROUND_WIDTH, BACKGROUND_HEIGHT);
+            decodeTicks := Counters.c32 - started;
         end;
         kfree(void(buffer));
-    end else
-        texture := core.fmt.targa.ParseScaled(@ReadBackground, Pointer(PtrUInt(handle)),
-                        size, BACKGROUND_WIDTH, BACKGROUND_HEIGHT);
+    end else if size >= SizeOf(TTARGAHeader) then begin
+        reader.Handle := handle;
+        reader.Size := size;
+        reader.Offset := 0;
+        reader.Available := 0;
+        reader.ReadTicks := 0;
+        reader.Buffer := PUInt8(kalloc(BACKGROUND_READ_CHUNK));
+        started := Counters.c32;
+        texture := core.fmt.targa.ParseScaled(@ReadBackground, @reader, size,
+            BACKGROUND_WIDTH, BACKGROUND_HEIGHT);
+        decodeTicks := Counters.c32 - started - reader.ReadTicks;
+        inc(readTicks, reader.ReadTicks);
+        kfree(void(reader.Buffer));
+    end;
     CloseFile(handle);
     if texture = nil then begin
         io.syslog.logln('wallpaper', 'Could not load desktop background.');
         Exit;
     end;
 
-    backgroundImage.MagicFormat := IMAGE_MAGIC_XRGB8888;
-    backgroundImage.Dimensions := texture^.Width or (texture^.Height shl 16);
-    backgroundImage.Stride := texture^.Width * 4;
-    backgroundImage.Size := backgroundImage.Stride * texture^.Height;
-    backgroundImage.Data := texture^.Pixels;
-    backgroundImage.Reserved := nil;
-    kfree(void(texture));
+    LoadBackground := texture;
 end;
 
 type
@@ -783,18 +825,19 @@ type
 
 function lv_image_decoder_get_info(source : Pointer;
     header : PBackgroundImageHeader) : sint32; cdecl; external;
+procedure lv_image_cache_drop(source : Pointer); cdecl; external;
 
 procedure AttachBackground(screen : Plv_obj);
 var
     header : TBackgroundImageHeader;
     pixels : PUInt32;
 begin
-    if backgroundImage.Data = nil then Exit;
-    if lv_image_decoder_get_info(@backgroundImage, @header) <> LV_RESULT_OK then begin
+    if backgroundImage = nil then Exit;
+    if lv_image_decoder_get_info(backgroundImage, @header) <> LV_RESULT_OK then begin
         io.syslog.logln('wallpaper', 'LVGL rejected the background descriptor.');
         Exit;
     end;
-    pixels := PUInt32(backgroundImage.Data);
+    pixels := PUInt32(backgroundImage^.Data);
     io.syslog.log('wallpaper', 'LVGL background width=');
     io.syslog.writeint(header.Width);
     io.syslog.writestring(' height=');
@@ -803,13 +846,69 @@ begin
     io.syslog.writeint(header.Stride);
     io.syslog.writestring(' center pixel=');
     io.syslog.writehexln(pixels[(BACKGROUND_HEIGHT div 2) * BACKGROUND_WIDTH + BACKGROUND_WIDTH div 2]);
-    backgroundObject := lv_image_create(screen);
-    lv_image_set_src(backgroundObject, @backgroundImage);
+    if backgroundObject = nil then begin
+        backgroundObject := lv_image_create(screen);
+        lv_obj_move_background(backgroundObject);
+        lv_obj_remove_flag(backgroundObject, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(backgroundObject, LV_OBJ_FLAG_SCROLLABLE);
+    end;
+    lv_image_set_src(backgroundObject, backgroundImage);
     lv_obj_set_size(backgroundObject, header.Width, header.Height);
     lv_image_set_pivot(backgroundObject, header.Width div 2, header.Height div 2);
-    lv_obj_remove_flag(backgroundObject, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(backgroundObject, LV_OBJ_FLAG_SCROLLABLE);
     LayoutBackground(driver.video.frontBufferWidth, driver.video.frontBufferHeight);
+end;
+
+procedure FreeBackground(image : PBackgroundImageDescriptor);
+begin
+    if image = nil then exit;
+    lv_image_cache_drop(image);
+    kfree(void(image^.Data));
+    kfree(void(image));
+end;
+
+function WallpaperMilliseconds(ticks : uint32) : uint32;
+begin
+    WallpaperMilliseconds := uint32(uint64(ticks) * PIT_DIVISOR * 1000 div PIT_INPUT_HZ);
+end;
+
+procedure PrepareBackground;
+var
+    texture : PTexture;
+    image, previous : PBackgroundImageDescriptor;
+    header : TBackgroundImageHeader;
+    readTicks, decodeTicks, started, installTicks : uint32;
+begin
+    texture := LoadBackground(readTicks, decodeTicks);
+    if texture = nil then exit;
+    image := PBackgroundImageDescriptor(kalloc(SizeOf(TBackgroundImageDescriptor)));
+    image^.MagicFormat := IMAGE_MAGIC_XRGB8888;
+    image^.Dimensions := texture^.Width or (texture^.Height shl 16);
+    image^.Stride := texture^.Width * 4;
+    image^.Size := image^.Stride * texture^.Height;
+    image^.Data := texture^.Pixels;
+    image^.Reserved := nil;
+    kfree(void(texture));
+
+    started := Counters.c32;
+    lvgl_lock;
+    if lv_image_decoder_get_info(image, @header) = LV_RESULT_OK then begin
+        previous := backgroundImage;
+        backgroundImage := image;
+        if backgroundScreen <> nil then AttachBackground(backgroundScreen);
+        FreeBackground(previous);
+    end else begin
+        FreeBackground(image);
+        io.syslog.logln('wallpaper', 'LVGL rejected the replacement background.');
+    end;
+    lvgl_unlock;
+    installTicks := Counters.c32 - started;
+    io.syslog.log('wallpaper', 'Read ');
+    io.syslog.writeint(WallpaperMilliseconds(readTicks));
+    io.syslog.writestring(' ms, decode ');
+    io.syslog.writeint(WallpaperMilliseconds(decodeTicks));
+    io.syslog.writestring(' ms, install ');
+    io.syslog.writeint(WallpaperMilliseconds(installTicks));
+    io.syslog.writestringln(' ms');
 end;
 
 {$POP}
@@ -839,6 +938,7 @@ begin
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scrollbar_mode(scr, LV_SCROLLBAR_MODE_OFF);
+    backgroundScreen := scr;
     AttachBackground(scr);
     { Click on background to dismiss search }
     lv_obj_add_flag(scr, LV_OBJ_FLAG_CLICKABLE);

@@ -1,4 +1,4 @@
-unit svc.registry;
+unit svc.regd;
 
 {$MODESWITCH RESULT}
 {$POINTERMATH ON}
@@ -11,26 +11,13 @@ uses
 const
     REGISTRY_DEFAULT_CACHE_BYTES = 50 * 1024 * 1024;
 
-    REGISTRY_UINT32 = 1;
-    REGISTRY_UINT8 = 2;
-    REGISTRY_UINT16 = 3;
-    REGISTRY_UINT64 = 4;
-    REGISTRY_INT8 = 5;
-    REGISTRY_INT16 = 6;
-    REGISTRY_INT32 = 7;
-    REGISTRY_INT64 = 8;
-    REGISTRY_FLOAT32 = 9;
-    REGISTRY_FLOAT64 = 10;
-    REGISTRY_TEXT = 11;
-    REGISTRY_BOOLEAN = 12;
-    REGISTRY_BYTES = 13;
-
 { Set the value cache budget before the registry mounts. }
 procedure SetCacheBudget(bytes : uint32);
 { Readiness means the initial scan is complete, even without a database.
   WaitReady is for scheduled processes. }
 function IsReady : Boolean;
 procedure WaitReady;
+function Revision : uint32;
 type
     PRegistryChange = ^TRegistryChange;
     TRegistryChange = record
@@ -49,7 +36,6 @@ type
     TRegistryEntryVisitor = procedure(name : PChar; isDirectory : Boolean;
                                       kind : uint8; length : uint32; context : Pointer);
 
-function TypeSuffix(valueType : uint8) : PChar;
 function ListKeys(path : PChar; visit : TRegistryEntryVisitor;
                   context : Pointer) : TError;
 function LookupKey(path : PChar; kind : uint8; var length : uint32) : Boolean;
@@ -81,6 +67,8 @@ uses
 
 const
     REGISTRY_TAG_BASE = 65000;
+    DISCOVERY_TOPIC = 'discoveryComplete';
+    EVENT_ENDPOINT = '/dev/event/svc.regd';
 
 type
     PSource = ^TSource;
@@ -120,7 +108,7 @@ type
 
 var
     cacheBudget, cachedBytes, overrideBytes : uint32;
-    sources, writeSource : PSource;
+    sources, writeSource, fallbackSources : PSource;
     root : PNode;
     scanStarted, scanComplete : Boolean;
     mounted : Boolean;
@@ -146,6 +134,11 @@ end;
 procedure WaitReady;
 begin
     while not IsReady do proc.mgr.proc_sleep_ms(10);
+end;
+
+function Revision : uint32;
+begin
+    Revision := changeVersion;
 end;
 
 procedure SetCacheBudget(bytes : uint32);
@@ -261,6 +254,47 @@ begin
     end;
 end;
 
+procedure ReleaseRegistryState(handle : void);
+var
+    source, next : PSource;
+begin
+    mounted := false;
+    FreeNodes(root);
+    root := nil;
+
+    source := fallbackSources;
+    while source <> nil do begin
+        next := source^.Next;
+        kfree(void(source));
+        source := next;
+    end;
+    fallbackSources := nil;
+
+    source := sources;
+    while source <> nil do begin
+        next := source^.Next;
+        kfree(void(source^.Name));
+        kfree(void(source^.Path));
+        kfree(void(source));
+        source := next;
+    end;
+    sources := nil;
+    writeSource := nil;
+    if primarySavePath <> nil then kfree(void(primarySavePath));
+    if recoverySavePath <> nil then kfree(void(recoverySavePath));
+    if saveDirectory <> nil then kfree(void(saveDirectory));
+    primarySavePath := nil;
+    recoverySavePath := nil;
+    saveDirectory := nil;
+    cachedBytes := 0;
+    savedGeneration := 0;
+    changeVersion := 1;
+    recoveryPending := false;
+    saveBlocked := false;
+    scanStarted := false;
+    scanComplete := false;
+end;
+
 function FindNode(list : PNode; name : PChar) : PNode;
 begin
     while list <> nil do begin
@@ -268,26 +302,6 @@ begin
         list := list^.Next;
     end;
     Result := list;
-end;
-
-function TypeSuffix(valueType : uint8) : PChar;
-begin
-    case valueType of
-        REGISTRY_UINT8: Result := '.u8';
-        REGISTRY_UINT16: Result := '.u16';
-        REGISTRY_UINT32: Result := '.u32';
-        REGISTRY_UINT64: Result := '.u64';
-        REGISTRY_INT8: Result := '.i8';
-        REGISTRY_INT16: Result := '.i16';
-        REGISTRY_INT32: Result := '.i32';
-        REGISTRY_INT64: Result := '.i64';
-        REGISTRY_FLOAT32: Result := '.f32';
-        REGISTRY_FLOAT64: Result := '.f64';
-        REGISTRY_TEXT: Result := '.txt';
-        REGISTRY_BOOLEAN: Result := '.bool';
-    else
-        Result := '';
-    end;
 end;
 
 function HasTypeSuffix(name : PChar) : Boolean;
@@ -993,20 +1007,27 @@ type
     TSnapshotWriter = record
         Handle : TFileHandle;
         Position, Used : uint32;
+        Failure, Key : PChar;
         Buffer : array[0..1023] of uint8;
     end;
 
 function FlushSnapshotBuffer(var writer : TSnapshotWriter) : Boolean;
+var
+    written : uint32;
 begin
-    Result := True;
-    if writer.Used = 0 then Exit;
-    if writer.Used > High(uint32) - writer.Position then Exit(False);
-    Result := WriteFile(writer.Handle, writer.Position, @writer.Buffer[0],
-                        writer.Used) = writer.Used;
-    if Result then begin
-        Inc(writer.Position, writer.Used);
-        writer.Used := 0;
+    if writer.Used = 0 then exit(true);
+    if writer.Used > High(uint32) - writer.Position then begin
+        writer.Failure := 'snapshot exceeds the VFS offset range';
+        exit(false);
     end;
+    written := WriteFile(writer.Handle, writer.Position, @writer.Buffer[0], writer.Used);
+    if written <> writer.Used then begin
+        writer.Failure := 'short snapshot write';
+        exit(false);
+    end;
+    Inc(writer.Position, written);
+    writer.Used := 0;
+    FlushSnapshotBuffer := true;
 end;
 
 function SnapshotBytes(var writer : TSnapshotWriter; bytes : PUInt8;
@@ -1034,9 +1055,11 @@ var
     length : SizeUInt;
 begin
     length := 0;
-    Result := (WriteHead(@bytes[0], SizeOf(bytes), length,
-                        MakeHead(kind, argument)) = cborOK) and
-              SnapshotBytes(writer, @bytes[0], length);
+    if WriteHead(@bytes[0], SizeOf(bytes), length, MakeHead(kind, argument)) <> cborOK then begin
+        writer.Failure := 'encode CBOR header';
+        exit(false);
+    end;
+    Result := SnapshotBytes(writer, @bytes[0], length);
 end;
 
 function SnapshotLeaf(var writer : TSnapshotWriter; node : PNode) : Boolean;
@@ -1048,7 +1071,10 @@ var
 begin
     Result := False;
     value := RetainOverride(node);
-    if value = nil then Exit;
+    if value = nil then begin
+        writer.Failure := 'encode persistent key without a value';
+        exit;
+    end;
     length := value^.Length;
     if node^.ValueType <> REGISTRY_BYTES then
         if not SnapshotHead(writer, cborTag, REGISTRY_TAG_BASE + node^.ValueType) then begin
@@ -1076,9 +1102,11 @@ begin
                 end;
             REGISTRY_FLOAT32: kind := cborFloat32;
             REGISTRY_FLOAT64: kind := cborFloat64;
-            REGISTRY_BOOLEAN:
+            REGISTRY_BOOLEAN: begin
                 if argument = 0 then kind := cborFalse
                 else kind := cborTrue;
+                argument := 0;
+            end;
         end;
         Result := SnapshotHead(writer, kind, argument);
     end;
@@ -1114,6 +1142,7 @@ begin
     node := nodes;
     while node <> nil do begin
         if InSnapshot(node, version) then begin
+            writer.Key := node^.Name;
             length := stringSize(node^.Name);
             if not SnapshotHead(writer, cborText, length) or
                 not SnapshotBytes(writer, PUInt8(node^.Name), length) then Exit(False);
@@ -1260,6 +1289,8 @@ begin
     source^.CanRead := True;
     Result := LoadSource(source);
     if Result then begin
+        source^.Next := fallbackSources;
+        fallbackSources := source;
         saveBlocked := True;
         savedGeneration := ReadGeneration(path, False);
         io.syslog.logln('registry', 'Writable database exceeds the save budget.');
@@ -1299,50 +1330,83 @@ begin
     kfree(void(prefix));
 end;
 
-function PromoteRecovery : Boolean;
+function PromoteRecovery : TError;
 begin
-    Result := False;
-    if PathValid(primarySavePath) = pvFile then
-        if DeleteFile(primarySavePath, nil) <> eNone then Exit;
-    Result := RenameFile(recoverySavePath, 'asuro.db', nil) = eNone;
-    if Result then recoveryPending := False;
+    if PathValid(primarySavePath) = pvFile then begin
+        PromoteRecovery := DeleteFile(primarySavePath, nil);
+        if PromoteRecovery <> eNone then exit;
+    end;
+    PromoteRecovery := RenameFile(recoverySavePath, 'asuro.db', nil);
+    if PromoteRecovery = eNone then recoveryPending := False;
 end;
 
-function SaveSnapshot(version : uint32) : Boolean;
+function SaveSnapshot(version : uint32; var stage, path, key : PChar) : TError;
 var
     writer : TSnapshotWriter;
-    error : TError;
+    error, closeError : TError;
 begin
-    Result := False;
-    if recoveryPending then
-        if not PromoteRecovery then Exit;
-    if PathValid(saveDirectory) <> pvDirectory then
-        if CreateDirectory(saveDirectory, nil) <> eNone then Exit;
-    if PathValid(recoverySavePath) = pvFile then
-        if DeleteFile(recoverySavePath, nil) <> eNone then Exit;
-    writer.Handle := OpenFile(recoverySavePath, omCreate, @error);
-    if writer.Handle = 0 then Exit;
-    writer.Position := 0;
-    writer.Used := 0;
-    Result := SnapshotHead(writer, cborArray, 3) and
-              SnapshotHead(writer, cborUnsigned, savedGeneration + 1) and
-              SnapshotMap(writer, root, version) and (changeVersion = version) and
-              SnapshotHead(writer, cborUnsigned, savedGeneration + 1) and
-              FlushSnapshotBuffer(writer);
-    if CloseFile(writer.Handle) <> eNone then Result := False;
-    if Result then begin
-        recoveryPending := True;
-        Inc(savedGeneration);
-        Result := PromoteRecovery;
+    key := nil;
+    stage := 'promote recovery snapshot';
+    path := primarySavePath;
+    if recoveryPending then begin
+        error := PromoteRecovery;
+        if error <> eNone then exit(error);
     end;
+    stage := 'create save directory';
+    path := saveDirectory;
+    if PathValid(saveDirectory) <> pvDirectory then begin
+        error := CreateDirectory(saveDirectory, nil);
+        if error <> eNone then exit(error);
+    end;
+    stage := 'remove old recovery snapshot';
+    path := recoverySavePath;
+    if PathValid(recoverySavePath) = pvFile then begin
+        error := DeleteFile(recoverySavePath, nil);
+        if error <> eNone then exit(error);
+    end;
+    stage := 'open recovery snapshot';
+    writer.Handle := OpenFile(recoverySavePath, omCreate, @error);
+    if writer.Handle = 0 then begin
+        if error = eNone then error := eIOError;
+        exit(error);
+    end;
+    writer.Position := 0;
+    writer.Failure := nil;
+    writer.Key := nil;
+    writer.Used := 0;
+    stage := 'write recovery snapshot';
+    error := eIOError;
+    if SnapshotHead(writer, cborArray, 3) and
+       SnapshotHead(writer, cborUnsigned, savedGeneration + 1) and
+       SnapshotMap(writer, root, version) and (changeVersion = version) and
+       SnapshotHead(writer, cborUnsigned, savedGeneration + 1) and
+       FlushSnapshotBuffer(writer) then error := eNone;
+    closeError := CloseFile(writer.Handle);
+    if error <> eNone then begin
+        if writer.Failure <> nil then stage := writer.Failure;
+        key := writer.Key;
+        exit(error);
+    end;
+    if closeError <> eNone then begin
+        stage := 'close recovery snapshot';
+        exit(closeError);
+    end;
+
+    recoveryPending := True;
+    Inc(savedGeneration);
+    key := nil;
+    stage := 'promote recovery snapshot';
+    path := primarySavePath;
+    SaveSnapshot := PromoteRecovery;
 end;
 
-procedure LoadRegistry;
+function LoadRegistry : Boolean;
 var
     listing : PHashMap;
     source : PSource;
     loaded : Boolean;
 begin
+    LoadRegistry := false;
     scanStarted := True;
     listing := GetDirectoryListingFrom('/disk', '/');
     if listing = nil then Exit;
@@ -1372,44 +1436,454 @@ begin
         Exit;
     end;
     CacheValues(root);
-    if not driver.storage.fs.registry.Mount then begin
-        io.syslog.logln('registry', 'Could not mount /cfg.');
-        Exit;
+    LoadRegistry := true;
+end;
+
+function PublishDiscovery : Boolean;
+var
+    declaration, queue : TFileHandle;
+    active : Boolean;
+begin
+    PublishDiscovery := false;
+    if CreateDirectory(EVENT_ENDPOINT, nil) <> eNone then exit;
+    declaration := OpenFile('/dev/event/svc.regd/pub/discoveryComplete', omCreate, nil);
+    if declaration <> 0 then begin
+        active := WriteFile(declaration, 0, PUInt8(PChar('retained')), 8) = 8;
+        CloseFile(declaration);
+        if active then begin
+            queue := OpenFile('/dev/event/svc.regd/queue', omWrite, nil);
+            if queue <> 0 then begin
+                PublishDiscovery := WriteFile(queue, 0, PUInt8(PChar(DISCOVERY_TOPIC)),
+                    stringSize(DISCOVERY_TOPIC)) = stringSize(DISCOVERY_TOPIC);
+                CloseFile(queue);
+            end;
+        end;
     end;
-    mounted := True;
-    io.syslog.logln('registry', 'Mounted /cfg.');
+    if not PublishDiscovery then DeleteDirectory(EVENT_ENDPOINT, nil);
+end;
+
+type
+    PRegistryListPage = ^TRegistryListPage;
+    TRegistryListPage = record
+        Output : PUInt8;
+        Skip, Used : uint32;
+        Full, Oversized : Boolean;
+    end;
+
+procedure AppendRegistryEntry(name : PChar; isDirectory : Boolean; kind : uint8;
+                             length : uint32; context : Pointer);
+var
+    page : PRegistryListPage;
+    nameLength, entryLength : uint32;
+    output : PUInt8;
+begin
+    page := PRegistryListPage(context);
+    if page^.Skip <> 0 then begin
+        dec(page^.Skip);
+        exit;
+    end;
+    if page^.Full then exit;
+    nameLength := stringSize(name);
+    entryLength := 13 + nameLength;
+    if entryLength > REGISTRY_REPLY_CAPACITY - page^.Used then begin
+        page^.Oversized := page^.Used = 0;
+        page^.Full := true;
+        exit;
+    end;
+    output := page^.Output + page^.Used;
+    if isDirectory then kind := 0;
+    PUInt32(output)^ := kind;
+    PUInt32(output + 4)^ := length;
+    PUInt32(output + 8)^ := nameLength;
+    memcpy(uint32(name), uint32(output + 12), nameLength + 1);
+    inc(page^.Used, entryLength);
+end;
+
+function ApplyRegistryPayload(payload : PUInt8; length : uint32) : TError;
+var
+    changes, change : PRegistryChange;
+    kind, nameLength, valueLength, entryLength : uint32;
+begin
+    ApplyRegistryPayload := eInvalidArgument;
+    changes := nil;
+    while length >= 13 do begin
+        kind := PUInt32(payload)^;
+        nameLength := PUInt32(payload + 4)^;
+        valueLength := PUInt32(payload + 8)^;
+        if (kind < REGISTRY_UINT32) or (kind > REGISTRY_BYTES) or (nameLength = 0) or
+           (uint64(nameLength) + valueLength + 13 > length) then break;
+        if PChar(payload + 12)[nameLength] <> #0 then break;
+        if stringSize(PChar(payload + 12)) <> nameLength then break;
+        change := PRegistryChange(kalloc(SizeOf(TRegistryChange)));
+        if change = nil then begin
+            ApplyRegistryPayload := eOutOfMemory;
+            break;
+        end;
+        change^.Path := PChar(payload + 12);
+        change^.Kind := uint8(kind);
+        change^.Length := valueLength;
+        change^.Bytes := payload + 13 + nameLength;
+        change^.Next := changes;
+        changes := change;
+        entryLength := 13 + nameLength + valueLength;
+        inc(payload, entryLength);
+        dec(length, entryLength);
+    end;
+    if (length = 0) and ApplyChanges(changes) then ApplyRegistryPayload := eNone;
+    while changes <> nil do begin
+        change := changes;
+        changes := change^.Next;
+        kfree(void(change));
+    end;
+end;
+
+function HandleRegistryMutation(control : TFileHandle; frame : PChar;
+                                operation, count : uint32) : TError;
+var
+    payload : PUInt8;
+    length, kind : uint32;
+    path : PChar;
+    change : TRegistryChange;
+begin
+    if count <= REGISTRY_READ_PATH_OFFSET then exit(eInvalidArgument);
+    length := PUInt32(@frame[20])^;
+    if length > High(uint32) - REGISTRY_FRAME_SIZE then exit(eInvalidArgument);
+    kind := PUInt32(@frame[12])^;
+    path := @frame[REGISTRY_READ_PATH_OFFSET];
+    payload := PUInt8(kalloc(length + 1));
+    if payload = nil then exit(eOutOfMemory);
+    HandleRegistryMutation := eInvalidArgument;
+    if (length = 0) or (ReadFile(control, REGISTRY_FRAME_SIZE, payload, length) = length) then begin
+        if operation = REGISTRY_BATCH then
+            HandleRegistryMutation := ApplyRegistryPayload(payload, length)
+        else if (kind >= REGISTRY_UINT32) and (kind <= REGISTRY_BYTES) then begin
+            if PUInt32(@frame[16])^ <> 0 then begin
+                if CreateKey(path, uint8(kind), payload, length) then HandleRegistryMutation := eNone;
+            end else begin
+                change.Next := nil;
+                change.Path := path;
+                change.Kind := uint8(kind);
+                change.Bytes := payload;
+                change.Length := length;
+                if ApplyChanges(@change) then HandleRegistryMutation := eNone;
+            end;
+        end;
+    end else HandleRegistryMutation := eIOCancelled;
+    kfree(void(payload));
+end;
+
+function AppendSnapshot(nodes : PNode; parent : PChar; buffer : PUInt8;
+                        capacity : uint32; var used : uint32) : TError;
+var
+    path, typedPath : PChar;
+    kind, pathLength, valueLength : uint32;
+    entry : PUInt8;
+    status : TError;
+begin
+    while nodes <> nil do begin
+        path := stringConcat(parent, nodes^.Name);
+        if nodes^.IsDirectory then begin
+            typedPath := stringCopy(path);
+            kind := 0;
+            valueLength := 0;
+        end else begin
+            kind := nodes^.ValueType;
+            typedPath := stringConcat(path, TypeSuffix(uint8(kind)));
+            valueLength := NodeSize(nodes);
+        end;
+        pathLength := stringSize(typedPath);
+        if uint64(used) + 13 + pathLength + valueLength > capacity then
+            status := eDirectoryFull
+        else begin
+            entry := buffer + used;
+            PUInt32(entry)^ := kind;
+            PUInt32(entry + 4)^ := pathLength;
+            PUInt32(entry + 8)^ := valueLength;
+            memcpy(uint32(typedPath), uint32(entry + 12), pathLength + 1);
+            inc(used, 13 + pathLength + valueLength);
+            status := eNone;
+            if nodes^.IsDirectory then begin
+                kfree(void(typedPath));
+                typedPath := stringConcat(path, '/');
+                status := AppendSnapshot(nodes^.Children, typedPath, buffer, capacity, used);
+            end else if (valueLength <> 0) and
+                        (ReadNode(nodes, 0, entry + 13 + pathLength, valueLength) <> valueLength) then
+                status := eIOError;
+        end;
+        kfree(void(typedPath));
+        kfree(void(path));
+        if status <> eNone then exit(status);
+        nodes := nodes^.Next;
+    end;
+    AppendSnapshot := eNone;
+end;
+
+function AppendReadBatch(control : TFileHandle; payloadLength : uint32;
+                         buffer : PUInt8; capacity : uint32; var used : uint32) : TError;
+var
+    payload, entry : PUInt8;
+    path, logical : PChar;
+    cursor, pathLength, keyLength, valueLength : uint32;
+    kind, candidate : uint8;
+    suffix : PChar;
+    node : PNode;
+begin
+    if payloadLength > REGISTRY_SNAPSHOT_CAPACITY then exit(eInvalidArgument);
+    if payloadLength = 0 then exit(eNone);
+    payload := PUInt8(kalloc(payloadLength));
+    if payload = nil then exit(eOutOfMemory);
+    AppendReadBatch := eIOCancelled;
+    if ReadFile(control, REGISTRY_FRAME_SIZE, payload, payloadLength) = payloadLength then begin
+        AppendReadBatch := eNone;
+        cursor := 0;
+        while cursor < payloadLength do begin
+            path := PChar(payload + cursor);
+            pathLength := 0;
+            while (pathLength < payloadLength - cursor) and (path[pathLength] <> #0) do inc(pathLength);
+            if pathLength = payloadLength - cursor then begin
+                AppendReadBatch := eInvalidArgument;
+                break;
+            end;
+            inc(cursor, pathLength + 1);
+            if not stringStartsWith(path, '/cfg/') or (pathLength <= 5) then continue;
+            kind := REGISTRY_BYTES;
+            keyLength := pathLength - 5;
+            for candidate := REGISTRY_UINT32 to REGISTRY_BOOLEAN do begin
+                suffix := TypeSuffix(candidate);
+                if stringEndsWith(@path[5], suffix) then begin
+                    kind := candidate;
+                    dec(keyLength, stringSize(suffix));
+                    break;
+                end;
+            end;
+            logical := stringSub(@path[5], 0, keyLength);
+            node := FindTypedKey(logical, kind);
+            kfree(void(logical));
+            if node = nil then continue;
+            valueLength := NodeSize(node);
+            if uint64(used) + 13 + pathLength + valueLength > capacity then begin
+                AppendReadBatch := eDirectoryFull;
+                break;
+            end;
+            entry := buffer + used;
+            PUInt32(entry)^ := kind;
+            PUInt32(entry + 4)^ := pathLength;
+            PUInt32(entry + 8)^ := valueLength;
+            memcpy(uint32(path), uint32(entry + 12), pathLength + 1);
+            if (valueLength <> 0) and
+               (ReadNode(node, 0, entry + 13 + pathLength, valueLength) <> valueLength) then begin
+                AppendReadBatch := eIOError;
+                break;
+            end;
+            inc(used, 13 + pathLength + valueLength);
+        end;
+    end;
+    kfree(void(payload));
+end;
+
+function SendRegistrySnapshot(control : TFileHandle; frame : PChar) : Boolean;
+var
+    path, base, prefix : PChar;
+    node : PNode;
+    reply : PUInt8;
+    capacity, used : uint32;
+    status : TError;
+begin
+    SendRegistrySnapshot := false;
+    capacity := PUInt32(@frame[20])^;
+    if capacity > REGISTRY_SNAPSHOT_CAPACITY then exit;
+    reply := PUInt8(kalloc(capacity + REGISTRY_HEADER_SIZE));
+    if reply = nil then exit;
+    path := @frame[REGISTRY_READ_PATH_OFFSET];
+    node := FindKeyPath(root, path);
+    used := 0;
+    if PUInt32(@frame[8])^ = REGISTRY_READ_BATCH then
+        status := AppendReadBatch(control, PUInt32(@frame[16])^,
+                                  reply + REGISTRY_HEADER_SIZE, capacity, used)
+    else begin
+        status := eDirectoryDoesNotExist;
+        if (node <> nil) and node^.IsDirectory then begin
+            base := stringConcat('/cfg/', path);
+            prefix := stringConcat(base, '/');
+            kfree(void(base));
+            status := AppendSnapshot(node^.Children, prefix, reply + REGISTRY_HEADER_SIZE,
+                                     capacity, used);
+            kfree(void(prefix));
+        end;
+    end;
+    if status <> eNone then used := 0;
+    PUInt32(reply)^ := REGISTRY_PROTOCOL;
+    PUInt32(reply + 4)^ := PUInt32(@frame[4])^;
+    PUInt32(reply + 8)^ := Ord(status);
+    SendRegistrySnapshot := WriteFile(control, 0, reply, used + REGISTRY_HEADER_SIZE) =
+                            used + REGISTRY_HEADER_SIZE;
+    kfree(void(reply));
+end;
+
+procedure HandleRegistryRequest(control : TFileHandle; frame : PChar; count : uint32);
+var
+    reply : array[0..REGISTRY_FRAME_SIZE - 1] of Char;
+    replyLength, kind, capacity : uint32;
+    status : TError;
+    exists : Boolean;
+    size : uint32;
+    page : TRegistryListPage;
+begin
+    if (count < REGISTRY_HEADER_SIZE) or (PUInt32(frame)^ <> REGISTRY_PROTOCOL) then exit;
+    replyLength := REGISTRY_HEADER_SIZE;
+    status := eInvalidArgument;
+    if frame[count - 1] = #0 then begin
+        case PUInt32(@frame[8])^ of
+            REGISTRY_MKDIR:
+                if count > REGISTRY_HEADER_SIZE + 1 then
+                    status := CreateRegistryDirectory(@frame[REGISTRY_HEADER_SIZE]);
+            REGISTRY_READ:
+                if count > REGISTRY_READ_PATH_OFFSET + 1 then begin
+                    kind := PUInt32(@frame[12])^;
+                    capacity := PUInt32(@frame[20])^;
+                    if (kind <= REGISTRY_BYTES) and (capacity <= REGISTRY_REPLY_CAPACITY) then begin
+                        inc(replyLength, ReadKey(@frame[REGISTRY_READ_PATH_OFFSET], uint8(kind),
+                            PUInt32(@frame[16])^, PUInt8(@reply[REGISTRY_HEADER_SIZE]), capacity));
+                        status := eNone;
+                    end;
+                end;
+            REGISTRY_LOOKUP:
+                if count > REGISTRY_READ_PATH_OFFSET + 1 then begin
+                    kind := PUInt32(@frame[12])^;
+                    if (kind >= REGISTRY_UINT32) and (kind <= REGISTRY_BYTES) then begin
+                        exists := LookupKey(@frame[REGISTRY_READ_PATH_OFFSET], uint8(kind), size);
+                        if exists or ((PUInt32(@frame[16])^ = 1) and
+                                      CanCreateKey(@frame[REGISTRY_READ_PATH_OFFSET])) then begin
+                            PUInt32(@reply[REGISTRY_HEADER_SIZE])^ := Ord(exists);
+                            PUInt32(@reply[REGISTRY_HEADER_SIZE + 4])^ := size;
+                            inc(replyLength, 8);
+                            status := eNone;
+                        end else status := eFileDoesNotExist;
+                    end;
+                end;
+            REGISTRY_SNAPSHOT, REGISTRY_READ_BATCH:
+                if count > REGISTRY_READ_PATH_OFFSET then begin
+                    if SendRegistrySnapshot(control, frame) then exit;
+                    status := eOutOfMemory;
+                end;
+            REGISTRY_WRITE, REGISTRY_BATCH:
+                status := HandleRegistryMutation(control, frame, PUInt32(@frame[8])^, count);
+            REGISTRY_LIST:
+                if count > REGISTRY_READ_PATH_OFFSET then begin
+                    page.Output := PUInt8(@reply[REGISTRY_HEADER_SIZE]);
+                    page.Skip := PUInt32(@frame[16])^;
+                    page.Used := 0;
+                    page.Full := false;
+                    page.Oversized := false;
+                    status := ListKeys(@frame[REGISTRY_READ_PATH_OFFSET], @AppendRegistryEntry, @page);
+                    if page.Oversized then status := eFilenameTooLong;
+                    if status = eNone then inc(replyLength, page.Used);
+                end;
+        end;
+    end;
+    PUInt32(@reply[0])^ := REGISTRY_PROTOCOL;
+    PUInt32(@reply[4])^ := PUInt32(@frame[4])^;
+    PUInt32(@reply[8])^ := Ord(status);
+    WriteFile(control, 0, PUInt8(@reply[0]), replyLength);
+end;
+
+procedure RegistryPump(ctx : PProcessContext; control : TFileHandle; var savedVersion : uint32);
+const
+    SAVE_DELAY_MS = 1000;
+var
+    frame : array[0..REGISTRY_FRAME_SIZE - 1] of Char;
+    version : uint32;
+    observedChange, deadline : uint64;
+    status : TError;
+    count : uint32;
+    canSave : Boolean;
+    stage, path, key, lastStage : PChar;
+    lastError : TError;
+begin
+    version := 1;
+    observedChange := 0;
+    deadline := 0;
+    lastStage := nil;
+    lastError := eNone;
+    canSave := mounted and (writeSource <> nil) and not saveBlocked;
+    while not (ctx^.PendingMsg in [smKill, smTerminate]) do begin
+        if canSave and (version <> Revision) then begin
+            version := Revision;
+            deadline := ChangeDeadlineAfter(SAVE_DELAY_MS);
+        end;
+        status := AwaitChange(control, csObject, observedChange, deadline);
+        case status of
+            eNone: begin
+                count := ReadFile(control, 0, PUInt8(@frame[0]), SizeOf(frame));
+                HandleRegistryRequest(control, @frame[0], count);
+            end;
+            eIOTimeout: begin
+                if version <> Revision then continue;
+                status := SaveSnapshot(version, stage, path, key);
+                if status = eNone then begin
+                    savedVersion := version;
+                    io.syslog.logln('registry', 'Database flush complete.');
+                    lastStage := nil;
+                    lastError := eNone;
+                    deadline := 0;
+                end else if version = Revision then begin
+                    if (stage <> lastStage) or (status <> lastError) then begin
+                        io.syslog.log('registry', 'Save failed while attempting to ');
+                        io.syslog.writestring(stage);
+                        io.syslog.writestring(' at ');
+                        io.syslog.writestring(path);
+                        if key <> nil then begin
+                            io.syslog.writestring(' near key ');
+                            io.syslog.writestring(key);
+                        end;
+                        io.syslog.writestring(' (status ');
+                        io.syslog.writeint(Ord(status));
+                        io.syslog.writestringln('). Retrying in one second.');
+                        lastStage := stage;
+                        lastError := status;
+                    end;
+                    deadline := ChangeDeadlineAfter(SAVE_DELAY_MS);
+                end;
+            end;
+            else break;
+        end;
+    end;
 end;
 
 procedure RegistryMain(ctx : PProcessContext);
-const
-    SAVE_DELAY_MS = 1000;
-    SAVE_POLL_MS = 100;
 var
-    version, savedVersion, quietIntervals : uint32;
+    control : TFileHandle;
+    ready : array[0..2] of uint32;
+    savedVersion : uint32;
+    stage, path, key : PChar;
 begin
-    LoadRegistry;
-    scanComplete := True;
-    if not mounted or (writeSource = nil) or saveBlocked then begin
-        proc.mgr.proc_exit(0);
-        Exit;
+    control := OpenFile(REGISTRY_CONTROL, omReadWrite, nil);
+    if control = 0 then begin
+        scanComplete := true;
+        io.syslog.logln('registry', 'Could not open registry service control.');
+        exit;
     end;
-
+    bindResource(ctx, rkCustom, @root, @ReleaseRegistryState);
+    if LoadRegistry then begin
+        ready[0] := REGISTRY_PROTOCOL;
+        ready[1] := REGISTRY_READY;
+        ready[2] := Ord(eNone);
+        mounted := WriteFile(control, 0, PUInt8(@ready[0]), SizeOf(ready)) = SizeOf(ready);
+        if mounted then io.syslog.logln('registry', 'Mounted /cfg.')
+        else io.syslog.logln('registry', 'Could not mount /cfg.');
+    end;
+    scanComplete := True;
+    if not PublishDiscovery then io.syslog.logln('registry', 'Could not publish discovery completion.');
     savedVersion := 1;
-    version := savedVersion;
-    quietIntervals := 0;
-    while True do begin
-        proc.mgr.proc_sleep_ms(SAVE_POLL_MS);
-        if version <> changeVersion then begin
-            version := changeVersion;
-            quietIntervals := 0;
-        end else if version <> savedVersion then begin
-            Inc(quietIntervals);
-            if quietIntervals = SAVE_DELAY_MS div SAVE_POLL_MS then begin
-                if SaveSnapshot(version) then savedVersion := version
-                else io.syslog.logln('registry', 'Save failed. Retrying in one second.');
-                quietIntervals := 0;
-            end;
-        end;
+    RegistryPump(ctx, control, savedVersion);
+    if ctx^.PendingMsg = smTerminate then DeleteDirectory(EVENT_ENDPOINT, nil);
+    CloseFile(control);
+    if (ctx^.PendingMsg = smTerminate) and mounted and (writeSource <> nil) and
+       not saveBlocked and (savedVersion <> Revision) then begin
+        if SaveSnapshot(Revision, stage, path, key) = eNone then
+            io.syslog.logln('registry', 'Database flush complete.')
+        else
+            io.syslog.logln('registry', 'Database flush failed during shutdown.');
     end;
 end;
 
@@ -1453,25 +1927,19 @@ begin
     heightChange.Bytes := @newHeight;
     heightChange.Length := 1;
 
-    test.harness.Assert(context, not ApplyChangesTo(@directory, @widthChange) and
-                        (width.OverrideValue = nil) and (height.OverrideValue = nil),
-                        'A wrong target type leaves the whole batch unchanged');
+    test.harness.Assert(context, not ApplyChangesTo(@directory, @widthChange) and (width.OverrideValue = nil) and (height.OverrideValue = nil), 'A wrong target type leaves the whole batch unchanged');
 
     heightChange.Kind := REGISTRY_UINT8;
-    test.harness.Assert(context, ApplyChangesTo(@directory, @widthChange),
-                        'Apply multiple typed targets together');
+    test.harness.Assert(context, ApplyChangesTo(@directory, @widthChange), 'Apply multiple typed targets together');
     ReadNode(@width, 0, @readWidth, 1);
     ReadNode(@height, 0, @readHeight, 1);
-    test.harness.Assert(context, (readWidth = 80) and (readHeight = 60),
-                        'Read both updated values after applying a batch');
+    test.harness.Assert(context, (readWidth = 80) and (readHeight = 60), 'Read both updated values after applying a batch');
 
     newWidth := 90;
     heightChange.Length := 0;
-    test.harness.Assert(context, not ApplyChangesTo(@directory, @widthChange),
-                        'Reject an invalid payload in a batch');
+    test.harness.Assert(context, not ApplyChangesTo(@directory, @widthChange), 'Reject an invalid payload in a batch');
     ReadNode(@width, 0, @readWidth, 1);
-    test.harness.Assert(context, readWidth = 80,
-                        'Preserve an existing override when a later change fails');
+    test.harness.Assert(context, readWidth = 80, 'Preserve an existing override when a later change fails');
     ReleaseOverride(width.OverrideValue);
     ReleaseOverride(height.OverrideValue);
 end;
@@ -1490,15 +1958,27 @@ begin
     bytes[1] := $FF;
     node.OverrideValue := PrepareOverride(@node, @bytes[0], SizeOf(bytes));
     writer.Used := 0;
-    test.harness.Assert(context, SnapshotLeaf(writer, @node),
-                        'Encode an overridden registry leaf');
+    test.harness.Assert(context, SnapshotLeaf(writer, @node), 'Encode an overridden registry leaf');
     offset := 0;
-    test.harness.Assert(context,
-        (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and
-        (head.Kind = cborTag) and (head.Argument = REGISTRY_TAG_BASE + REGISTRY_INT16) and
-        (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and
-        (head.Kind = cborNegative) and (head.Argument = 1),
-        'Persist signed override bytes as a tagged negative CBOR value');
+    test.harness.Assert(context, (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and (head.Kind = cborTag) and (head.Argument = REGISTRY_TAG_BASE + REGISTRY_INT16) and (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and (head.Kind = cborNegative) and (head.Argument = 1), 'Persist signed override bytes as a tagged negative CBOR value');
+    ReleaseOverride(node.OverrideValue);
+end;
+
+procedure TestSnapshotBoolean(context : PTestContext; value : uint8; expected : TCBORKind);
+var
+    node : TNode;
+    writer : TSnapshotWriter;
+    offset : SizeUInt;
+    head : TCBORHead;
+begin
+    memset(uint32(@node), 0, SizeOf(node));
+    node.ValueType := REGISTRY_BOOLEAN;
+    node.OverrideValue := PrepareOverride(@node, @value, SizeOf(value));
+    writer.Used := 0;
+    offset := 0;
+    test.harness.Assert(context, SnapshotLeaf(writer, @node), 'Encode a registry boolean in the snapshot');
+    test.harness.Assert(context, (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and (head.Kind = cborTag) and (head.Argument = REGISTRY_TAG_BASE + REGISTRY_BOOLEAN), 'Preserve the registry boolean type tag');
+    test.harness.Assert(context, (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and (head.Kind = expected) and (offset = writer.Used), 'Encode the expected CBOR boolean value');
     ReleaseOverride(node.OverrideValue);
 end;
 
@@ -1510,85 +1990,67 @@ var
     count, versionBefore : uint32;
 begin
     versionBefore := changeVersion;
-    test.harness.Start(@context, 'svc.registry');
+    test.harness.Start(@context, 'svc.regd');
     memset(uint32(@node), 0, SizeOf(node));
 
     node.ValueType := REGISTRY_UINT32;
-    test.harness.Assert(@context, ReadScalar(@node, MakeHead(cborUnsigned, 1920)),
-                        'Decode a tagged UINT32');
+    test.harness.Assert(@context, ReadScalar(@node, MakeHead(cborUnsigned, 1920)), 'Decode a tagged UINT32');
     count := ReadNode(@node, 0, @bytes[0], SizeOf(bytes));
-    test.harness.Assert(@context, (count = 4) and (bytes[0] = $80) and
-                        (bytes[1] = 7) and (bytes[2] = 0) and (bytes[3] = 0),
-                        'Read UINT32 as little-endian bytes');
+    test.harness.Assert(@context, (count = 4) and (bytes[0] = $80) and (bytes[1] = 7) and (bytes[2] = 0) and (bytes[3] = 0), 'Read UINT32 as little-endian bytes');
 
     node.ValueType := REGISTRY_INT8;
-    test.harness.Assert(@context, ReadScalar(@node, MakeHead(cborNegative, 127)),
-                        'Decode minimum INT8');
+    test.harness.Assert(@context, ReadScalar(@node, MakeHead(cborNegative, 127)), 'Decode minimum INT8');
     count := ReadNode(@node, 0, @bytes[0], 1);
-    test.harness.Assert(@context, (count = 1) and (bytes[0] = $80),
-                        'Read INT8 as two''s-complement bytes');
-    test.harness.Assert(@context, not ReadScalar(@node, MakeHead(cborNegative, 128)),
-                        'Reject INT8 underflow');
+    test.harness.Assert(@context, (count = 1) and (bytes[0] = $80), 'Read INT8 as two''s-complement bytes');
+    test.harness.Assert(@context, not ReadScalar(@node, MakeHead(cborNegative, 128)), 'Reject INT8 underflow');
     node.ValueType := REGISTRY_UINT8;
-    test.harness.Assert(@context, not ReadScalar(@node, MakeHead(cborUnsigned, 256)),
-                        'Reject UINT8 overflow');
+    test.harness.Assert(@context, not ReadScalar(@node, MakeHead(cborUnsigned, 256)), 'Reject UINT8 overflow');
 
-    test.harness.Assert(@context, stringEquals(TypeSuffix(REGISTRY_UINT8), '.u8'),
-                        'Publish UINT8 with the .u8 suffix');
-    test.harness.Assert(@context, stringEquals(TypeSuffix(REGISTRY_BYTES), ''),
-                        'Publish raw bytes without a suffix');
-    test.harness.Assert(@context, HasTypeSuffix('setting.txt') and
-                        not HasTypeSuffix('setting.backup'),
-                        'Reserve only recognised suffixes');
+    test.harness.Assert(@context, stringEquals(TypeSuffix(REGISTRY_UINT8), '.u8'), 'Publish UINT8 with the .u8 suffix');
+    test.harness.Assert(@context, stringEquals(TypeSuffix(REGISTRY_BYTES), ''), 'Publish raw bytes without a suffix');
+    test.harness.Assert(@context, HasTypeSuffix('setting.txt') and not HasTypeSuffix('setting.backup'), 'Reserve only recognised suffixes');
 
     bytes[0] := 32;
     bytes[1] := 0;
-    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 1,
-                        'Accept UINT8 payload without a type prefix');
+    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 1, 'Accept UINT8 payload without a type prefix');
     test.harness.Assert(@context, NodeSize(@node) = 1, 'Report the current payload size');
-    test.harness.Assert(@context, WriteNode(@node, 1, @bytes[0], 1) = 0,
-                        'Reject nonzero write offset');
-    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 2) = 0,
-                        'Reject a payload wider than the published type');
+    test.harness.Assert(@context, WriteNode(@node, 1, @bytes[0], 1) = 0, 'Reject nonzero write offset');
+    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 2) = 0, 'Reject a payload wider than the published type');
     count := ReadNode(@node, 0, @bytes[0], SizeOf(bytes));
-    test.harness.Assert(@context, (count = 1) and (bytes[0] = 32),
-                        'Rejected writes preserve the previous value');
+    test.harness.Assert(@context, (count = 1) and (bytes[0] = 32), 'Rejected writes preserve the previous value');
 
     ReleaseOverride(node.OverrideValue);
     node.OverrideValue := nil;
     node.ValueType := REGISTRY_BOOLEAN;
     bytes[0] := 2;
-    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 0,
-                        'Reject invalid boolean payload');
+    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 0, 'Reject invalid boolean payload');
     node.ValueType := REGISTRY_TEXT;
     bytes[0] := $FF;
-    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 0,
-                        'Reject invalid UTF-8 payload');
+    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 0, 'Reject invalid UTF-8 payload');
     bytes[0] := Ord('A');
     bytes[1] := Ord('s');
-    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 2) = 2,
-                        'Accept plain UTF-8 text');
+    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 2) = 2, 'Accept plain UTF-8 text');
 
     ReleaseOverride(node.OverrideValue);
     node.OverrideValue := nil;
     node.ValueType := REGISTRY_BYTES;
     bytes[0] := 0;
-    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 1,
-                        'Accept raw data starting with zero');
+    test.harness.Assert(@context, WriteNode(@node, 0, @bytes[0], 1) = 1, 'Accept raw data starting with zero');
     count := ReadNode(@node, 0, @bytes[0], SizeOf(bytes));
-    test.harness.Assert(@context, (count = 1) and (bytes[0] = 0),
-                        'Allow zero in a raw-byte payload');
+    test.harness.Assert(@context, (count = 1) and (bytes[0] = 0), 'Allow zero in a raw-byte payload');
 
     ReleaseOverride(node.OverrideValue);
     TestBatch(@context);
     TestSnapshotEncoding(@context);
+    TestSnapshotBoolean(@context, 0, cborFalse);
+    TestSnapshotBoolean(@context, 1, cborTrue);
     changeVersion := versionBefore;
     test.harness.Finish(@context);
 end;
 
 initialization
     cacheBudget := REGISTRY_DEFAULT_CACHE_BYTES;
-    boot.mgr.registerBoot('svc.registry', @Init, 'Load Settings Registry',
+    boot.mgr.registerBoot('svc.regd', @Init, 'Load Settings Registry',
                           'driver.storage.vol.mount');
 
 end.

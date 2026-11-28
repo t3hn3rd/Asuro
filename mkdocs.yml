@@ -204,6 +204,9 @@ nav:
           - FAT32: src/driver/storage/fs/driver.storage.fs.fat32.md
           - ISO 9660: src/driver/storage/fs/driver.storage.fs.iso9660.md
           - AsFS: src/driver/storage/fs/driver.storage.fs.asfs.md
+          - Event Bus: src/driver/storage/fs/driver.storage.fs.event.md
+          - Service Mailbox: src/driver/storage/fs/driver.storage.fs.service.md
+          - Registry: src/driver/storage/fs/driver.storage.fs.registry.md
         - Volumes:
           - Manager: src/driver/storage/vol/driver.storage.vol.mgr.md
           - GPT: src/driver/storage/vol/driver.storage.vol.gpt.md
@@ -247,8 +250,9 @@ nav:
       - Test Harness: src/test/test.harness.md
     - Services:
       - Graphics Daemon: src/svc/svc.gfxd.md
-      - Settings Registry: src/svc/svc.registry.md
-      - Settings Service: src/svc/svc.settings.md
+      - Settings Registry: src/svc/svc.regd.md
+      - Settings Service: src/svc/svc.cfgd.md
+      - Network Configuration: src/svc/svc.netd.md
       - USB Daemon: src/svc/svc.usbd.md
     - Applications:
       - Manager: src/app/app.mgr.md
@@ -298,6 +302,7 @@ nav:
     - TCP: planning/tcp.md
     - Tracer: planning/tracer.md
     - VFS: planning/vfs.md
+    - VFS Event Bus: planning/event-bus.md
     - WASM: planning/wasm.md
     - JSON: planning/json.md
     - WebGPU: planning/webgpu.md

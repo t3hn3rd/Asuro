@@ -78,3 +78,15 @@ Writes a message to the system log prefixed with the current RTC timestamp (HH:M
 
 - The network stack supports only a single active NIC at a time. Multiple NIC registrations are silently discarded.
 - `TPacketContext` is allocated on the heap for each received frame and freed after the receive chain returns; protocol handlers must not retain pointers to the context.
+
+## Network configuration devices
+
+`/dev/net/e1000/mac` is read-only and returns the 17-byte colon-separated
+MAC address of the active adapter. An absent adapter yields an empty read.
+
+`/dev/net/e1000/config` reads or writes a 14-byte record at offset zero.
+The first byte is version 1. The second byte is mode 0 (disabled), 1
+(DHCP), or 2 (static). The remaining bytes contain the IPv4 address,
+subnet mask, and default gateway in that order, with four octets each.
+A read reports the current live addresses. A write replaces the mode as
+one operation and cancels the previous DHCP transaction before switching.

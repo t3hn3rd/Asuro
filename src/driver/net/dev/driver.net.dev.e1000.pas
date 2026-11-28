@@ -561,6 +561,7 @@ begin
         txinit();
 
         load:= true;   
+        loaded := true;
 
         if load then registercommand('E1000', @terminal_command_e1000status, 'driver.net.dev.e1000 Information.');
         if load then registercommand('MAC', @console_command_mac, 'Print MAC Address.');
@@ -647,6 +648,6 @@ begin
 end;
 
 Initialization
-    //boot.mgr.registerBoot('driver.net.dev.e1000', @Init, 'E1000 Network Card Driver', BOOT_MGR_BARRIER_DEVICE)
+    boot.mgr.registerBoot('driver.net.dev.e1000', @Init, 'E1000 Network Card Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

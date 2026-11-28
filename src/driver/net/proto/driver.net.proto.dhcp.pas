@@ -39,6 +39,7 @@ type
 
 procedure register();
 procedure DHCPDiscover();
+procedure SetDHCPAllowed(allowed : Boolean);
 
 implementation
 
@@ -53,6 +54,8 @@ type
 
 var
     Configuration : PDHCPConfiguation;
+    DHCPAllowed : Boolean = true;
+    DHCPInFlight : Boolean;
     Socket        : PUDPBindContext = nil;
     FlipExclude   : PFlipExclude;
 
@@ -565,6 +568,7 @@ var
     MsgType : uint8;
 
 begin
+    if not DHCPAllowed or not DHCPInFlight or (p_len < SizeOf(TDHCPHeader)) then exit;
     debug.tracer.push_trace('driver.net.proto.dhcp.processPacket.enter');
     writeToLogLn('          L5/DHCP: processPacket');
     io.syslog.logln('DHCP','processPacket');
@@ -572,6 +576,7 @@ begin
     { Give access to header values & process to correct endianness. }
     Header:= PDHCPHeader(p_data);
     processHeader(Header);
+    if Header^.Transaction_ID <> Configuration^.Transaction then exit;
     
     { Process Options }
     Options:= newOptions;
@@ -605,8 +610,14 @@ begin
                 case TDHCPMessageType(MsgType) of
                     { Pass to the correct packet processing function }
                     TDHCPMessageType.OFFER:processPacket_OFFER(Header, Options);
-                    TDHCPMessageType.PACK:processPacket_ACK(Header, Options);
-                    TDHCPMessageType.NAK:processPacket_NAK(Header, Options);
+                    TDHCPMessageType.PACK: begin
+                        DHCPInFlight := false;
+                        processPacket_ACK(Header, Options);
+                    end;
+                    TDHCPMessageType.NAK: begin
+                        DHCPInFlight := false;
+                        processPacket_NAK(Header, Options);
+                    end;
                 end;
             end else begin
                 { Could not find the DHCP_MESSAGE_TYPE option }
@@ -624,6 +635,12 @@ begin
     debug.tracer.push_trace('driver.net.proto.dhcp.processPacket.exit');
 end;
 
+procedure SetDHCPAllowed(allowed : Boolean);
+begin
+    DHCPAllowed := allowed;
+    if not allowed then DHCPInFlight := false;
+end;
+
 procedure DHCPDiscover();
 var
     SendCtx     : PUDPSendContext;
@@ -636,6 +653,7 @@ var
     MAC         : puint8;
 
 begin
+    if not DHCPAllowed then exit;
     debug.tracer.push_trace('driver.net.proto.dhcp.DHCPDiscover.begin');
     writeToLogLn('          L5/DHCP: DHCPDiscover');
     { Ensure we have a socket bound. }
@@ -645,6 +663,7 @@ begin
 
         { Setup our Transaction ID }
         Configuration^.Transaction:= rand32();
+        DHCPInFlight := true;
         
         { Setup header }
         Header:= createHeader();

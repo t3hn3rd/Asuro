@@ -70,7 +70,7 @@ to 32. A write to a `.txt` file uses plain UTF-8. The published file
 determines the type. Invalid writes return zero and leave the setting intact.
 In-memory overrides have their own budget equal to the value cache limit.
 
-The [Settings Service schema](svc.settings.md#schema) defines how the
+The [Settings Service schema](svc.cfgd.md#schema) defines how the
 Settings layer interprets the `/cfg/settings` subtree.
 
 ## Runtime creation and saving
@@ -114,12 +114,16 @@ the service keeps it intact and disables disk saves for that session.
 
 ## Startup readiness
 
-A scheduled process can call `svc.registry.WaitReady` before reading
+A scheduled process can call `svc.regd.WaitReady` before reading
 `/cfg`, or use `IsReady` to check without waiting. Readiness means the
 initial discovery completed, including when no database was found. A
-boot-manager dependency on `svc.registry` orders worker creation only.
+boot-manager dependency on `svc.regd` orders worker creation only.
 
-The graphics service waits for readiness with the splash still visible.
+The registry worker publishes the retained event `svc.regd:discoveryComplete`
+through `/dev/event` when discovery finishes. If no persistence worker is
+needed, it remains suspended so late subscribers can still receive the event.
+The graphics service subscribes while the splash is visible and falls back
+to `WaitReady` if it cannot receive the event promptly.
 The GPU reads the mode from `/cfg/asuro/driver/video/gpu` and tries the
 available drivers in priority order, just as it does for `SETRES`.
 `resolution/width.u32` and `resolution/height.u32` are UINT32 values,
@@ -137,3 +141,17 @@ The wallpaper is centred, uniformly enlarged when needed to cover the
 display, and clipped at the desktop edges. Display mode changes update
 the scale.
 Missing or invalid settings keep the gradient.
+
+## Shutdown
+
+On graceful termination, the daemon withdraws the discovery endpoint and
+closes its control handle. This takes `/cfg` offline, cancels outstanding
+control requests, and wakes directory change waiters. If a writable
+snapshot is dirty, the daemon attempts one final flush before returning.
+
+A forced kill skips the final flush. An already submitted synchronous
+storage transfer retains its process state until the transfer completes.
+The process cleanup releases the registry tree, cached values, overrides,
+and source paths. The registry driver invalidates the mount, closes its
+descriptors, and retries invalidation if a descriptor operation is still
+draining.

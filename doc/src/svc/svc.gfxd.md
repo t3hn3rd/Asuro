@@ -24,7 +24,11 @@ A timer hook (`tick`) increments `CURRENT_TICK` on every timer interrupt. The re
 
 ## Boot Registration
 
-Registered with `boot.mgr` as `svc.gfxd` at the `late` barrier.
+Registered with `boot.mgr` as `svc.gfxd` after the registry worker is created. The render process waits for registry discovery before reading display settings.
+
+## Live settings
+
+`gfxd` subscribes to `svc.cfgd:display.display-mode.changed` and `svc.cfgd:desktop.background.changed` before loading the initial display settings. It drains the inbox between frames and applies each changed setting once per batch. Mode reads use the registry revision to avoid combining values from different commits. Wallpaper replacement keeps the current image until the new image has been loaded and validated, then releases the previous image and its LVGL cache entries.
 
 ## Constants
 

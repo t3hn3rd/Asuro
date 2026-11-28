@@ -83,6 +83,12 @@ type
 
 procedure init();
 Function OpenFile(Filename : pchar; OpenMode : TOpenMode; Error : PError) : TFileHandle;
+function OpenDirectory(path : PChar; error : PError) : TFileHandle;
+function GetChangeRevision(handle : TFileHandle; scope : TChangeScope; var revision : uint64) : TError;
+function AwaitChange(handle : TFileHandle; scope : TChangeScope; var revision : uint64;
+                     deadlineTicks : uint64) : TError;
+function ChangeDeadlineAfter(milliseconds : uint32) : uint64;
+procedure NotifyChange(source : Pointer);
 function WriteFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
 function ReadFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
 function CloseFile(Filehandle : TFileHandle) : TError;
@@ -137,6 +143,7 @@ procedure UnwatchDirectory(WatchID : uint32);
   evicts directory cache entries, and removes VFS mount points. }
 function VolumeHasOpenHandles(vol : PStorage_Volume) : boolean;
 function InvalidateVolume(vol : PStorage_Volume) : boolean;
+function InvalidateMountedVolume(vol : PStorage_Volume; mountPath : PChar) : boolean;
 
 { VFS Functions }
 function newVirtualDirectory(Path : pchar) : TError;
@@ -156,7 +163,10 @@ uses
     proc.mgr,
     proc.types,
     io.stdio,
-    core.util, arch.x86.util,
+    core.util,
+    arch.x86.util,
+    arch.x86.bda,
+    arch.x86.isr.tmr0,
     driver.storage.vol.mgr;
 
 { ===================== Implementation constants ============================
@@ -172,6 +182,17 @@ const
   pointer-to-pointer aliases.
   =========================================================================== }
 type
+    PChangeWait = ^TChangeWait;
+    PPChangeWait = ^PChangeWait;
+    TChangeWait = record
+        Next : PChangeWait;
+        Process : PProcessContext;
+        Source : Pointer;
+        Deadline : uint64;
+        Closed : Boolean;
+        TimedOut : Boolean;
+    end;
+
     { GetDirectoryListingAsync context }
     TVFSDirAsyncCtx = record
         Path         : pchar;     { absolute path to list (freed by completion) }
@@ -213,6 +234,7 @@ type
         Error        : TError;
         BytesDone    : uint32;
         Process      : proc.types.PProcessContext;
+        PinsProcess  : Boolean;
         UserCallback : TIOCallback;
         UserData     : pointer;
     end;
@@ -241,6 +263,7 @@ type
 
 var
     Root              : PVFSObject;
+    changeWaits       : PChangeWait;
     PushPopDirectory  : PLinkedListBase;
     WatchTable        : array[0..MAX_VFS_WATCHES-1] of TVFSWatch;
     WatchInited       : boolean;
@@ -295,12 +318,17 @@ var
 begin
     ctx := PVFSSyncWaitCtx(userdata);
     if ctx = nil then exit;
-    if ctx^.Process <> nil then
-        ctx^.Process^.State := psReady;
+    asm pushf; cli end;
     ctx^.Error := error;
-    if ctx^.UserCallback <> nil then
-        ctx^.UserCallback(error, ctx^.UserData);
     puint32(@ctx^.Done)^ := 1;
+    if ctx^.Process <> nil then begin
+        if ctx^.PinsProcess then dec(ctx^.Process^.PendingStorageTransfers);
+        if (ctx^.Process^.PendingMsg = smKill) and (ctx^.Process^.PendingStorageTransfers = 0) then
+            ctx^.Process^.State := psFinished
+        else if ctx^.Process^.State = psAwaiting then
+            ctx^.Process^.State := psReady;
+    end;
+    asm popf end;
 end;
 
 { ===================== Watch/Notify infrastructure ========================= }
@@ -549,7 +577,7 @@ end;
 function VolumeHasOpenHandles(vol : PStorage_Volume) : boolean;
 begin VolumeHasOpenHandles := volumeHasHandles(vol,false); end;
 
-function InvalidateVolume(vol : PStorage_Volume) : boolean;
+function InvalidateMountedVolume(vol : PStorage_Volume; mountPath : PChar) : boolean;
 var
     pCount  : uint32;
     pi      : uint32;
@@ -562,11 +590,11 @@ var
     item    : PHashItem;
     child   : PVFSObject;
 begin
-    debug.tracer.push_trace('driver.storage.vfs.InvalidateVolume.enter');
-    InvalidateVolume := false;
+    debug.tracer.push_trace('driver.storage.vfs.InvalidateMountedVolume.enter');
+    InvalidateMountedVolume := false;
     if vol = nil then exit;
     if volumeHasHandles(vol,true) then begin
-        debug.tracer.push_trace('driver.storage.vfs.InvalidateVolume.busy');
+        debug.tracer.push_trace('driver.storage.vfs.InvalidateMountedVolume.busy');
         exit;
     end;
     driver.storage.vol.mgr.volume_set_mounted(vol, false);
@@ -608,8 +636,9 @@ begin
         end;
     end;
 
-    { Check /boot mount }
-    bootObj := GetObjectFromPath('/boot');
+    { Remove the root mount or an explicitly named mount. }
+    if mountPath = nil then mountPath := '/boot';
+    bootObj := GetObjectFromPath(mountPath);
     if (bootObj <> nil) and (bootObj^.ObjectType = otDRIVE)
        and (PStorage_Volume(bootObj^.Reference) = vol) then begin
         diskObj := bootObj^.Parent;
@@ -627,8 +656,13 @@ begin
             vol^.filesystem^.releaseVolumeCallback(vol);
     end;
 
-    InvalidateVolume := true;
-    debug.tracer.push_trace('driver.storage.vfs.InvalidateVolume.exit');
+    InvalidateMountedVolume := true;
+    debug.tracer.push_trace('driver.storage.vfs.InvalidateMountedVolume.exit');
+end;
+
+function InvalidateVolume(vol : PStorage_Volume) : boolean;
+begin
+    InvalidateVolume := InvalidateMountedVolume(vol, '/boot');
 end;
 
 { =========================================================================== }
@@ -996,6 +1030,13 @@ begin
             (volume^.lifecycleFlags and STORAGE_VOLUME_FLAG_DEVICELESS) <> 0;
 end;
 
+function PinVolumeHandle(fd : PFileDescriptor) : Boolean;
+begin
+    asm pushf; cli end;
+    PinVolumeHandle := VolumeCanDispatch(fd^.Volume) and fd_begin_async(fd);
+    asm popf end;
+end;
+
 function volumeGetDirectories(vol : PStorage_Volume; RelPath : pchar; Parent : PVFSObject) : PHashMap;
 var
     dirList    : PLinkedListBase;
@@ -1272,6 +1313,278 @@ end;
 { Resolve a full VFS path into a volume + relative dir + filename.
   Returns true if successful.
   dirOut, nameOut are allocated on the heap — caller must free them. }
+function OpenDirectory(path : PChar; error : PError) : TFileHandle;
+var
+    absolute, resolved, relative : PChar;
+    obj : PVFSObject;
+    volume : PStorage_Volume;
+    context : Pointer;
+    table : PFDTable;
+    fd : PFileDescriptor;
+    slot : uint32;
+    status : TError;
+begin
+    OpenDirectory := 0;
+    if error <> nil then error^ := eInvalidArgument;
+    if path = nil then exit;
+    table := currentFDTable;
+    slot := fd_alloc(table);
+    if slot = 0 then begin
+        if error <> nil then error^ := eTooManyOpenFiles;
+        exit;
+    end;
+    absolute := MakeAbsolutePath(path);
+    resolved := evaluatePath(absolute);
+    kfree(void(absolute));
+    obj := GetObjectFromPathEx(resolved, relative);
+    volume := nil;
+    context := nil;
+    status := eDirectoryDoesNotExist;
+    if obj <> nil then begin
+        case obj^.ObjectType of
+            otVDIRECTORY: status := eNone;
+            otDRIVE: begin
+                volume := PStorage_Volume(obj^.Reference);
+                if not VolumeCanDispatch(volume) then status := eDeviceNotReady
+                else if volume^.filesystem^.openDirectoryCallback <> nil then
+                    status := volume^.filesystem^.openDirectoryCallback(volume, relative, context)
+                else if PathValid(resolved) = pvDirectory then status := eNone;
+            end;
+        else
+            status := eNotADirectory;
+        end;
+    end;
+    kfree(void(resolved));
+    if error <> nil then error^ := status;
+    if status <> eNone then begin
+        kfree(void(relative));
+        exit;
+    end;
+    asm pushf; cli end;
+    if (volume <> nil) and not VolumeCanDispatch(volume) then begin
+        asm popf end;
+        if (context <> nil) and (volume^.filesystem^.closeDirectoryCallback <> nil) then
+            volume^.filesystem^.closeDirectoryCallback(context);
+        if error <> nil then error^ := eDeviceRemoved;
+        kfree(void(relative));
+        exit;
+    end;
+    fd := @table^.Entries[slot - 1];
+    memset(uint32(fd), 0, SizeOf(TFileDescriptor));
+    fd^.Volume := volume;
+    fd^.Directory := relative;
+    fd^.FSPrivate := context;
+    if volume <> nil then fd^.FSCloseHook := Pointer(volume^.filesystem^.closeDirectoryCallback);
+    fd^.IsDirectory := true;
+    fd^.InUse := true;
+    asm popf end;
+    OpenDirectory := slot;
+end;
+
+function LockChangeWaits : uint32;
+var
+    flags : uint32;
+begin
+    asm
+        pushfd
+        cli
+        pop flags
+    end;
+    LockChangeWaits := flags;
+end;
+
+procedure UnlockChangeWaits(flags : uint32);
+begin
+    asm
+        push flags
+        popfd
+    end;
+end;
+
+function ChangeDeadlineAfter(milliseconds : uint32) : uint64;
+var
+    flags : uint32;
+begin
+    flags := LockChangeWaits;
+    ChangeDeadlineAfter := Counters.c64;
+    UnlockChangeWaits(flags);
+    inc(ChangeDeadlineAfter, (uint64(milliseconds) * PIT_INPUT_HZ + PIT_DIVISOR * 1000 - 1)
+        div (PIT_DIVISOR * 1000));
+end;
+
+{ Keep finite waits in deadline order so the timer can stop at the head. }
+procedure InsertChangeWait(wait : PChangeWait);
+var
+    link : PPChangeWait;
+begin
+    link := @changeWaits;
+    if wait^.Deadline <> 0 then
+        while (link^ <> nil) and (link^^.Deadline <> 0) and
+              (link^^.Deadline <= wait^.Deadline) do
+            link := @link^^.Next
+    else
+        while (link^ <> nil) and (link^^.Deadline <> 0) do link := @link^^.Next;
+    wait^.Next := link^;
+    link^ := wait;
+end;
+
+procedure RemoveChangeWait(wait : PChangeWait);
+var
+    link : PPChangeWait;
+begin
+    link := @changeWaits;
+    while (link^ <> nil) and (link^ <> wait) do link := @link^^.Next;
+    if link^ = wait then link^ := wait^.Next;
+end;
+
+procedure WakeChangeWait(wait : PChangeWait);
+begin
+    if wait^.Process^.State = psAwaiting then wait^.Process^.State := psReady;
+end;
+
+procedure CancelChangeWait(context : Pointer);
+var
+    wait : PChangeWait;
+    flags : uint32;
+begin
+    flags := LockChangeWaits;
+    wait := PChangeWait(context);
+    RemoveChangeWait(wait);
+    wait^.Closed := true;
+    WakeChangeWait(wait);
+    UnlockChangeWaits(flags);
+end;
+
+procedure NotifyChange(source : Pointer);
+var
+    flags : uint32;
+    link : PPChangeWait;
+    wait : PChangeWait;
+begin
+    if source = nil then exit;
+    flags := LockChangeWaits;
+    link := @changeWaits;
+    while link^ <> nil do begin
+        wait := link^;
+        if wait^.Source = source then begin
+            link^ := wait^.Next;
+            WakeChangeWait(wait);
+        end else link := @wait^.Next;
+    end;
+    UnlockChangeWaits(flags);
+end;
+
+procedure ExpireChangeWaits(now : uint64);
+var
+    wait : PChangeWait;
+begin
+    while (changeWaits <> nil) and (changeWaits^.Deadline <> 0) and
+          (changeWaits^.Deadline <= now) do begin
+        wait := changeWaits;
+        changeWaits := wait^.Next;
+        wait^.TimedOut := true;
+        WakeChangeWait(wait);
+    end;
+end;
+
+procedure ChangeWaitTick;
+begin
+    ExpireChangeWaits(Counters.c64);
+end;
+
+function QueryHandleChange(fd : PFileDescriptor; scope : TChangeScope;
+                           var source : Pointer; var revision : uint64; var readable : Boolean) : TError;
+begin
+    if fd = nil then exit(eInvalidHandle);
+    if (fd^.Volume = nil) or (fd^.Volume^.filesystem = nil) or
+       (fd^.Volume^.filesystem^.queryChangeCallback = nil) then exit(eNotSupported);
+    if not VolumeCanDispatch(fd^.Volume) then exit(eDeviceRemoved);
+    source := nil;
+    revision := 0;
+    readable := false;
+    QueryHandleChange := fd^.Volume^.filesystem^.queryChangeCallback(fd^.Volume,
+        fd^.IsDirectory, fd^.FSPrivate, scope, source, revision, readable);
+    if (QueryHandleChange = eNone) and (source = nil) then QueryHandleChange := eNotSupported;
+end;
+
+function GetChangeRevision(handle : TFileHandle; scope : TChangeScope; var revision : uint64) : TError;
+var
+    flags : uint32;
+    source : Pointer;
+    current : uint64;
+    readable : Boolean;
+begin
+    flags := LockChangeWaits;
+    GetChangeRevision := QueryHandleChange(fd_get(currentFDTable, handle), scope, source, current, readable);
+    if GetChangeRevision = eNone then revision := current;
+    UnlockChangeWaits(flags);
+end;
+
+function AwaitChange(handle : TFileHandle; scope : TChangeScope; var revision : uint64;
+                     deadlineTicks : uint64) : TError;
+var
+    flags : uint32;
+    fd : PFileDescriptor;
+    wait : TChangeWait;
+    current : uint64;
+    readable : Boolean;
+    status : TError;
+begin
+    flags := LockChangeWaits;
+    fd := fd_get(currentFDTable, handle);
+    status := eInvalidHandle;
+    if fd <> nil then begin
+        if fd^.ChangeWait <> nil then status := eFileInUse
+        else begin
+            memset(uint32(@wait), 0, SizeOf(wait));
+            wait.Process := CurrentProcess;
+            wait.Deadline := deadlineTicks;
+            fd^.ChangeWait := @wait;
+            fd^.CloseWait := @CancelChangeWait;
+            repeat
+                RemoveChangeWait(@wait);
+                if wait.Closed then begin
+                    status := eIOCancelled;
+                    break;
+                end;
+                if wait.TimedOut then begin
+                    status := eIOTimeout;
+                    break;
+                end;
+                status := QueryHandleChange(fd, scope, wait.Source, current, readable);
+                if status <> eNone then break;
+                if readable or (current <> revision) then begin
+                    revision := current;
+                    break;
+                end;
+                if (deadlineTicks <> 0) and (Counters.c64 >= deadlineTicks) then begin
+                    status := eIOTimeout;
+                    break;
+                end;
+                if (wait.Process = nil) or (wait.Process^.ProcessID = 0) or ((flags and $200) = 0) then begin
+                    status := eNotSupported;
+                    break;
+                end;
+                if wait.Process^.PendingMsg in [smTerminate, smKill] then begin
+                    status := eIOCancelled;
+                    break;
+                end;
+                InsertChangeWait(@wait);
+                wait.Process^.State := psAwaiting;
+                UnlockChangeWaits(flags);
+                proc.mgr.proc_await;
+                flags := LockChangeWaits;
+            until false;
+            if not wait.Closed then begin
+                fd^.ChangeWait := nil;
+                fd^.CloseWait := nil;
+            end;
+        end;
+    end;
+    UnlockChangeWaits(flags);
+    AwaitChange := status;
+end;
+
 function ResolveFilePath(FullPath : pchar; volOut : PPStorage_Volume;
                          dirOut : PPChar; nameOut : PPChar) : boolean;
 var
@@ -1457,12 +1770,18 @@ begin
     { Cache per-file metadata and populate DataSize via FS open hook }
     if (vol^.filesystem <> nil) and ((vol^.filesystem^.openFileCallback <> nil) or
        (vol^.filesystem^.openFileModeCallback <> nil)) then begin
+        if not PinVolumeHandle(fd) then begin
+            fd_close(tbl, slot);
+            if Error <> nil then Error^ := eDeviceRemoved;
+            exit;
+        end;
         if vol^.filesystem^.openFileModeCallback <> nil then
             fd^.FSPrivate := vol^.filesystem^.openFileModeCallback(vol, dir, fname,
                 (OpenMode = omCreate) or ((OpenMode = omWrite) and (vol^.device <> nil)),
                 fd^.DataSize)
         else fd^.FSPrivate := vol^.filesystem^.openFileCallback(vol, dir, fname, fd^.DataSize);
         if fd^.FSPrivate = nil then begin
+            fd_end_async(fd);
             if Error <> nil then begin
                 if (OpenMode = omCreate) or (OpenMode = omWrite) then
                     Error^ := eInvalidFileName
@@ -1475,6 +1794,7 @@ begin
         end;
         if vol^.filesystem^.closeFileCallback <> nil then
             fd^.FSCloseHook := pointer(vol^.filesystem^.closeFileCallback);
+        fd_end_async(fd);
         if Error <> nil then Error^ := eNone;
     end else if (OpenMode = omRead) or (OpenMode = omReadWrite) then begin
         { Fallback: query file size for read modes }
@@ -1510,11 +1830,23 @@ end;
 function TransferFileSync(FileHandle : TFileHandle; Position : uint32;
                           Buffer : puint8; Length : uint32; Writing : boolean) : uint32;
 var wait : TVFSSyncWaitCtx;
+    fd : PFileDescriptor;
 begin
     TransferFileSync := 0;
     memset(uint32(@wait), 0, sizeof(wait));
     wait.Error := eUnknown;
     wait.Process := CurrentProcess;
+    fd := fd_get(currentFDTable, FileHandle);
+    if (wait.Process <> nil) and (fd <> nil) and (fd^.Volume <> nil) and
+       (fd^.Volume^.device <> nil) and (fd^.Volume^.filesystem <> nil) then begin
+        wait.PinsProcess := (Writing and (fd^.Volume^.filesystem^.writeOffsetAsyncCallback <> nil)) or
+            (not Writing and (fd^.Volume^.filesystem^.readOffsetAsyncCallback <> nil));
+        if wait.PinsProcess then begin
+            asm pushf; cli end;
+            inc(wait.Process^.PendingStorageTransfers);
+            asm popf end;
+        end;
+    end;
     if Writing then
         WriteFileAsync(FileHandle, Position, Buffer, Length, @wait.BytesDone, @vfs_sync_complete, @wait)
     else
@@ -1525,6 +1857,7 @@ begin
         if wait.Process <> nil then wait.Process^.State := psAwaiting;
     asm popf end;
     while puint32(@wait.Done)^ = 0 do asm hlt end;
+    if (wait.Process <> nil) and (wait.Process^.PendingMsg = smKill) then proc.mgr.proc_exit(High(uint32));
     if wait.Error = eNone then TransferFileSync := wait.BytesDone;
     if Writing and (wait.Error <> eNone) then begin
         io.syslog.log('VFS', 'Write failed: error='); io.syslog.writeint(ord(wait.Error));
@@ -1600,6 +1933,10 @@ begin
         if Callback <> nil then Callback(eInvalidHandle, CallbackData);
         exit;
     end;
+    if fd^.IsDirectory then begin
+        if Callback <> nil then Callback(eNotSupported, CallbackData);
+        exit;
+    end;
 
     if (TOpenMode(fd^.OpenMode) <> omWrite) and (TOpenMode(fd^.OpenMode) <> omCreate) and (TOpenMode(fd^.OpenMode) <> omReadWrite) then begin
         if Callback <> nil then Callback(eReadOnly, CallbackData);
@@ -1617,6 +1954,7 @@ begin
             padSize := PVFSDeviceOps(fd^.DeviceOps)^.Write(fd^.DeviceData, Position, Buffer, Length)
         else
             padSize := 0;
+
         if BytesWritten <> nil then BytesWritten^ := padSize;
         if Callback <> nil then Callback(eNone, CallbackData);
         debug.tracer.push_trace('driver.storage.vfs.WriteFileAsync.exit');
@@ -1637,7 +1975,7 @@ begin
         VFS_OnMutation(weModified, fd^.VFSDir, fd^.VFSDir, vol, fd^.Directory);
 
     if vol^.filesystem^.writeOffsetAsyncCallback <> nil then begin
-        if not fd_begin_async(fd) then begin
+        if not PinVolumeHandle(fd) then begin
             if Callback <> nil then Callback(eInvalidHandle, CallbackData);
             debug.tracer.push_trace('driver.storage.vfs.WriteFileAsync.exit');
             exit;
@@ -1660,6 +1998,10 @@ begin
             Position, puint32(Buffer), Length, fd^.FSPrivate, @ctx^.BytesWritten,
             @vfs_write_complete, ctx);
     end else if vol^.filesystem^.writeOffsetCallback <> nil then begin
+        if not PinVolumeHandle(fd) then begin
+            if Callback <> nil then Callback(eDeviceRemoved, CallbackData);
+            exit;
+        end;
         padSize := vol^.filesystem^.writeOffsetCallback(
             vol, fd^.Directory, fd^.FileName,
             Position, puint32(Buffer), Length, fd^.FSPrivate);
@@ -1669,6 +2011,7 @@ begin
             if Position + padSize > fd^.DataSize then
                 fd^.DataSize := Position + padSize;
         end;
+        fd_end_async(fd);
         if BytesWritten <> nil then BytesWritten^ := padSize;
         if Callback <> nil then Callback(eNone, CallbackData);
     end else begin
@@ -1750,12 +2093,20 @@ begin
 
     if (vol^.filesystem <> nil) and ((vol^.filesystem^.openFileCallback <> nil) or
        (vol^.filesystem^.openFileModeCallback <> nil)) then begin
+        if not PinVolumeHandle(fd) then begin
+            fd_close(tbl, slot);
+            if Error <> nil then Error^ := eDeviceRemoved;
+            OutHandle := 0;
+            if Callback <> nil then Callback(eDeviceRemoved, CallbackData);
+            exit;
+        end;
         if vol^.filesystem^.openFileModeCallback <> nil then
             fd^.FSPrivate := vol^.filesystem^.openFileModeCallback(vol, dir, fname,
                 (OpenMode = omCreate) or ((OpenMode = omWrite) and (vol^.device <> nil)),
                 fd^.DataSize)
         else fd^.FSPrivate := vol^.filesystem^.openFileCallback(vol, dir, fname, fd^.DataSize);
-            if fd^.FSPrivate = nil then begin
+        if fd^.FSPrivate = nil then begin
+            fd_end_async(fd);
             if (OpenMode = omCreate) or (OpenMode = omWrite) then
                 openError := eInvalidFileName
             else
@@ -1769,6 +2120,7 @@ begin
         end;
         if vol^.filesystem^.closeFileCallback <> nil then
             fd^.FSCloseHook := pointer(vol^.filesystem^.closeFileCallback);
+        fd_end_async(fd);
         if Error <> nil then Error^ := eNone;
         if Callback <> nil then Callback(eNone, CallbackData);
     end else if (OpenMode = omRead) or (OpenMode = omReadWrite) then begin
@@ -2359,7 +2711,7 @@ begin
     FileSizeFromHandle := 0;
 
     fd := fd_get(currentFDTable, Handle);
-    if fd = nil then begin
+    if (fd = nil) or fd^.IsDirectory then begin
         debug.tracer.push_trace('driver.storage.vfs.FileSizeFromHandle.exit');
         exit;
     end;
@@ -2371,8 +2723,11 @@ begin
         exit;
     end;
 
-    RefreshHandleSize(fd);
-    FileSizeFromHandle := fd^.DataSize;
+    if PinVolumeHandle(fd) then begin
+        RefreshHandleSize(fd);
+        FileSizeFromHandle := fd^.DataSize;
+        fd_end_async(fd);
+    end;
     debug.tracer.push_trace('driver.storage.vfs.FileSizeFromHandle.exit');
 end;
 
@@ -2390,6 +2745,11 @@ begin
     if fd = nil then begin
         if BytesRead <> nil then BytesRead^ := 0;
         if Callback <> nil then Callback(eInvalidHandle, CallbackData);
+        exit;
+    end;
+    if fd^.IsDirectory then begin
+        if BytesRead <> nil then BytesRead^ := 0;
+        if Callback <> nil then Callback(eNotSupported, CallbackData);
         exit;
     end;
 
@@ -2421,8 +2781,14 @@ begin
         exit;
     end;
 
+    if not PinVolumeHandle(fd) then begin
+        if BytesRead <> nil then BytesRead^ := 0;
+        if Callback <> nil then Callback(eDeviceRemoved, CallbackData);
+        exit;
+    end;
     RefreshHandleSize(fd);
     if Position >= fd^.DataSize then begin
+        fd_end_async(fd);
         if BytesRead <> nil then BytesRead^ := 0;
         if Callback <> nil then Callback(eNone, CallbackData);
         exit;
@@ -2433,11 +2799,6 @@ begin
         copyLen := Length;
 
     if (copyLen > 0) and (fd^.Volume^.filesystem^.readOffsetAsyncCallback <> nil) then begin
-        if not fd_begin_async(fd) then begin
-            if BytesRead <> nil then BytesRead^ := 0;
-            if Callback <> nil then Callback(eInvalidHandle, CallbackData);
-            exit;
-        end;
         ctx := PVFSReadAsyncCtx(kalloc(sizeof(TVFSReadAsyncCtx)));
         if ctx = nil then begin
             fd_end_async(fd);
@@ -2459,6 +2820,7 @@ begin
             copyLen := fd^.Volume^.filesystem^.readOffsetCallback(
                 fd^.Volume, fd^.Directory, fd^.FileName,
                 Position, puint32(Buffer), copyLen, fd^.FSPrivate);
+        fd_end_async(fd);
 
         if BytesRead <> nil then BytesRead^ := copyLen;
         if Callback <> nil then Callback(eNone, CallbackData);
@@ -3524,6 +3886,7 @@ begin
     { Init watch table }
     WatchInited := false;
     InitWatchTable;
+    arch.x86.isr.tmr0.hook(uint32(@ChangeWaitTick));
 
     { Init directory cache }
     DirCacheReady := false;
@@ -3610,6 +3973,55 @@ begin
     PDeleteTest(userdata)^.CompletedError := error;
 end;
 
+procedure TestChangeWaits(context : PTestContext);
+var
+    queueWait, timedWait : TChangeWait;
+    queueProcess, timedProcess : TProcessContext;
+    flags : uint32;
+    wokeQueue, waitedUntilDeadline, wokeTimed, cancelled : Boolean;
+    handle : TFileHandle;
+    revision : uint64;
+    error : TError;
+begin
+    memset(uint32(@queueWait), 0, SizeOf(queueWait));
+    memset(uint32(@timedWait), 0, SizeOf(timedWait));
+    queueProcess.State := psAwaiting;
+    timedProcess.State := psAwaiting;
+    queueWait.Process := @queueProcess;
+    queueWait.Source := @queueProcess;
+    timedWait.Process := @timedProcess;
+    timedWait.Source := @timedProcess;
+    timedWait.Deadline := 100;
+    flags := LockChangeWaits;
+    InsertChangeWait(@queueWait);
+    InsertChangeWait(@timedWait);
+    NotifyChange(queueWait.Source);
+    wokeQueue := queueProcess.State = psReady;
+    ExpireChangeWaits(99);
+    waitedUntilDeadline := timedProcess.State = psAwaiting;
+    ExpireChangeWaits(100);
+    wokeTimed := timedWait.TimedOut and (timedProcess.State = psReady);
+    queueProcess.State := psAwaiting;
+    InsertChangeWait(@queueWait);
+    CancelChangeWait(@queueWait);
+    cancelled := queueWait.Closed and (queueProcess.State = psReady);
+    RemoveChangeWait(@queueWait);
+    RemoveChangeWait(@timedWait);
+    UnlockChangeWaits(flags);
+    test.harness.Assert(context, wokeQueue, 'publication wakes the matching waiter');
+    test.harness.Assert(context, waitedUntilDeadline, 'unrelated publication leaves timed wait parked');
+    test.harness.Assert(context, wokeTimed, 'deadline wakes the timed waiter');
+    test.harness.Assert(context, cancelled, 'closing a wait wakes it with cancellation');
+
+    handle := OpenDirectory('/dev', @error);
+    test.harness.Assert(context, (handle <> 0) and (error = eNone), 'open a directory in the VFS handle table');
+    if handle <> 0 then begin
+        revision := 0;
+        test.harness.Assert(context, AwaitChange(handle, csChildren, revision, 0) = eNotSupported, 'directory wait requires a filesystem opt-in');
+        test.harness.Assert(context, CloseFile(handle) = eNone, 'close a directory descriptor');
+    end;
+end;
+
 procedure UnitTest;
 var
     mountVolA, mountVolB : PStorage_Volume;
@@ -3638,20 +4050,18 @@ var
 
 begin
     test.harness.Start(@context, 'driver.storage.vfs');
+    TestChangeWaits(@context);
     { Synthetic mount objects only: no filesystem callback performs disk I/O. }
     mountVolA := PStorage_Volume(kalloc(sizeof(TStorage_Volume)));
     mountVolB := PStorage_Volume(kalloc(sizeof(TStorage_Volume)));
     mountFS := PFilesystem(kalloc(sizeof(TFilesystem)));
     mountFS^.sName := 'MOUNTTEST';
     mountVolA^.filesystem := mountFS; mountVolB^.filesystem := mountFS;
-    test.harness.Assert(@context, not VolumeCanDispatch(mountVolA),
-                        'A volume with a missing device requires explicit opt-in');
+    test.harness.Assert(@context, not VolumeCanDispatch(mountVolA), 'A volume with a missing device requires explicit opt-in');
     mountVolA^.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
-    test.harness.Assert(@context, VolumeCanDispatch(mountVolA),
-                        'An intentionally device-less volume can dispatch');
+    test.harness.Assert(@context, VolumeCanDispatch(mountVolA), 'An intentionally device-less volume can dispatch');
     mountVolA^.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS or STORAGE_VOLUME_FLAG_REMOVED;
-    test.harness.Assert(@context, not VolumeCanDispatch(mountVolA),
-                        'A removed device-less volume cannot dispatch');
+    test.harness.Assert(@context, not VolumeCanDispatch(mountVolA), 'A removed device-less volume cannot dispatch');
     mountVolA^.lifecycleFlags := 0;
     mountVolA^.id := $FFFFFFFE; mountVolB^.id := $FFFFFFFD;
     tmpKey := defaultVolumeName(mountVolA);

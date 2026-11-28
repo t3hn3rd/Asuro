@@ -363,7 +363,7 @@ var
     ctx : PProcessContext;
 begin
     ctx := findByID(pid);
-    if ctx <> nil then begin
+    if (ctx <> nil) and (ctx^.PendingMsg <> smKill) then begin
         ctx^.PendingMsg := msg;
         ctx^.MsgData := data;
         { If the process is awaiting, wake it up on any message }
@@ -389,7 +389,9 @@ begin
     asm pushf; cli end;
     ctx := findByID(pid);
     if ctx <> nil then begin
-        ctx^.State := psFinished;
+        ctx^.PendingMsg := smKill;
+        { A device callback can still own pointers into this process's stack. }
+        if ctx^.PendingStorageTransfers = 0 then ctx^.State := psFinished;
         ctx^.ExitCode := $FFFFFFFF;
     end;
     asm popf end;
@@ -613,6 +615,7 @@ begin
         if (ctx^.State = psFinished) or (ctx^.State = psError) then begin
             { Don't reap the currently running process }
             if ctx = CurrentProcess then continue;
+            if ctx^.PendingStorageTransfers <> 0 then continue;
             { Never reap the idle process }
             if ctx^.ProcessID = 0 then continue;
             { Notify parent (if it exists) that a child has exited }

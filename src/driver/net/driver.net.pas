@@ -40,6 +40,8 @@ procedure writeToLogLn(str : pchar);
 implementation
 
 uses  
+    driver.storage.types,
+    driver.storage.vfs,
     driver.net.dev.e1000,              //dev
     driver.net.proto.eth2,               //L2
     driver.net.proto.arp, driver.net.proto.ipv4,          //L3
@@ -50,6 +52,134 @@ var
     CBSend : TNetSendCallback = nil;
     CBNext : TRecvCallback    = nil;
     MAC    : puint8           = @NULL_MAC[0];
+    networkEnabled : Boolean = true;
+
+const
+    NET_CONTROL_SIZE = 14;
+    NET_CONTROL_VERSION = 1;
+    NET_DISABLED = 0;
+    NET_DHCP = 1;
+    NET_STATIC = 2;
+    HEX_DIGITS = '0123456789abcdef';
+
+var
+    currentMode : uint8;
+
+function ReadMACDevice(data : Pointer; offset : uint32; buffer : PUInt8;
+                       length : uint32) : uint32;
+var
+    text : array[0..16] of Char;
+    index, count : uint32;
+begin
+    ReadMACDevice := 0;
+    if (CBSend = nil) or (offset >= SizeOf(text)) then exit;
+    for index := 0 to 5 do begin
+        text[index * 3] := HEX_DIGITS[(Ord(PChar(MAC)[index]) shr 4) + 1];
+        text[index * 3 + 1] := HEX_DIGITS[(Ord(PChar(MAC)[index]) and $F) + 1];
+        if index < 5 then text[index * 3 + 2] := ':';
+    end;
+    count := SizeOf(text) - offset;
+    if count > length then count := length;
+    if count = 0 then exit;
+    for index := 0 to count - 1 do PChar(buffer)[index] := text[offset + index];
+    ReadMACDevice := count;
+end;
+
+function MACDeviceSize(data : Pointer) : uint32;
+begin
+    if CBSend = nil then MACDeviceSize := 0
+    else MACDeviceSize := 17;
+end;
+
+function ReadNetConfig(data : Pointer; offset : uint32; buffer : PUInt8;
+                       length : uint32) : uint32;
+var
+    frame : array[0..NET_CONTROL_SIZE - 1] of uint8;
+    config : PIPv4Configuration;
+    count, index : uint32;
+begin
+    ReadNetConfig := 0;
+    if (CBSend = nil) or (offset >= SizeOf(frame)) then exit;
+    asm pushf; cli end;
+    config := getIPv4Config;
+    frame[0] := NET_CONTROL_VERSION;
+    frame[1] := currentMode;
+    copyIPv4(@config^.Address[0], @frame[2]);
+    copyIPv4(@config^.Netmask[0], @frame[6]);
+    copyIPv4(@config^.Gateway[0], @frame[10]);
+    asm popf end;
+    count := SizeOf(frame) - offset;
+    if count > length then count := length;
+    if count = 0 then exit;
+    for index := 0 to count - 1 do PChar(buffer)[index] := Char(frame[offset + index]);
+    ReadNetConfig := count;
+end;
+
+function NetConfigSize(data : Pointer) : uint32;
+begin
+    NetConfigSize := NET_CONTROL_SIZE;
+end;
+
+function WriteNetConfig(data : Pointer; offset : uint32; buffer : PUInt8;
+                        length : uint32) : uint32;
+var
+    config : PIPv4Configuration;
+    mode, index : uint8;
+begin
+    WriteNetConfig := 0;
+    if (CBSend = nil) or (offset <> 0) or (length <> NET_CONTROL_SIZE) or
+       (Ord(PChar(buffer)[0]) <> NET_CONTROL_VERSION) then exit;
+    mode := Ord(PChar(buffer)[1]);
+    if mode > NET_STATIC then exit;
+    asm pushf; cli end;
+    SetDHCPAllowed(false);
+    config := getIPv4Config;
+    config^.UP := false;
+    currentMode := mode;
+    networkEnabled := mode <> NET_DISABLED;
+    if mode = NET_STATIC then begin
+        copyIPv4(PUInt8(@PChar(buffer)[2]), @config^.Address[0]);
+        copyIPv4(PUInt8(@PChar(buffer)[6]), @config^.Netmask[0]);
+        copyIPv4(PUInt8(@PChar(buffer)[10]), @config^.Gateway[0]);
+        config^.UP := true;
+    end else begin
+        for index := 0 to 3 do begin
+            config^.Address[index] := 0;
+            config^.Netmask[index] := 0;
+            config^.Gateway[index] := 0;
+        end;
+        SetDHCPAllowed(mode = NET_DHCP);
+    end;
+    asm popf end;
+    if mode = NET_DHCP then DHCPDiscover;
+    WriteNetConfig := length;
+end;
+
+procedure RegisterNetworkDevices;
+var
+    ops : TVFSDeviceOps;
+begin
+    if PathValid('/dev/net') <> pvDirectory then
+        if newVirtualDirectory('/dev/net') <> eNone then begin
+            io.syslog.logln('net', 'Could not create /dev/net.');
+            exit;
+        end;
+    if PathValid('/dev/net/e1000') <> pvDirectory then
+        if newVirtualDirectory('/dev/net/e1000') <> eNone then begin
+            io.syslog.logln('net', 'Could not create /dev/net/e1000.');
+            exit;
+        end;
+    ops.Read := @ReadMACDevice;
+    ops.Write := nil;
+    ops.Size := @MACDeviceSize;
+    if RegisterDevice('/dev/net/e1000/mac', @ops, nil) <> eNone then
+        io.syslog.logln('net', 'Could not expose the MAC address.');
+    ops.Read := @ReadNetConfig;
+    ops.Write := @WriteNetConfig;
+    ops.Size := @NetConfigSize;
+    if RegisterDevice('/dev/net/e1000/config', @ops, nil) <> eNone then
+        io.syslog.logln('net', 'Could not expose network configuration.');
+end;
 
 procedure writeToLog(str : pchar);
 var
@@ -101,6 +231,7 @@ end;
 
 procedure send(p_data : void; p_len : uint16);
 begin
+    if not networkEnabled then exit;
     push_trace('driver.net.send');
     writeToLogLn('L1/NET: send');
     if CBSend <> nil then CBSend(p_data, p_len);
@@ -112,6 +243,7 @@ var
     context : PPacketContext;
 
 begin
+    if not networkEnabled then exit;
     push_trace('driver.net.recv');
     context:= newPacketContext;
     if CBNext <> nil then CBNext(p_data, p_len, context);
@@ -141,6 +273,7 @@ begin
     driver.net.proto.udp.register;
     //l5
     driver.net.proto.dhcp.register;
+    RegisterNetworkDevices;
     pop_trace;
 end;
 

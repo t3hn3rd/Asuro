@@ -1,5 +1,13 @@
 # driver.storage.vfs
 
+## Directory handles and change waits
+
+`OpenDirectory` returns a handle from the same per-process descriptor table as `OpenFile`. Close it with `CloseFile`. Ordinary byte reads and writes require a file handle.
+
+`GetChangeRevision` gets an initial revision for a watched object. `AwaitChange(handle, scope, revision, deadlineTicks)` parks the caller until the opted-in filesystem reports readable data or a different revision. A successful return updates `revision`. Pass `0` to wait indefinitely or use `ChangeDeadlineAfter(milliseconds)` for a monotonic deadline. The wait returns `eIOTimeout` when that deadline expires and `eIOCancelled` if the handle closes while waiting. A filesystem with no hook, or a hook that does not support the requested scope, returns `eNotSupported`.
+
+The VFS calls the filesystem's query hook with interrupts masked. The hook must return immediately and provide the identity used by `NotifyChange`. Filesystems notify after making their updated state visible.
+
 Virtual File System — unified path-based interface over all mounted volumes and virtual directories.
 
 ## Overview

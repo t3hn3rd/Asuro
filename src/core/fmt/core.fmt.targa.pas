@@ -3,7 +3,9 @@ unit core.fmt.targa;
 interface
 
 uses
-    memory.heap, core.gfx.texture, core.gfx.color;
+    memory.heap,
+    core.gfx.texture,
+    core.gfx.color;
 
 type
     TTARGAColor = packed record
@@ -33,10 +35,15 @@ type
                           buffer : PUInt8; length : uint32) : uint32;
 
 function Parse(buffer : PUInt8; len : uint32) : PTexture;
+function ParseScaledBuffer(buffer : PUInt8; len, width, height : uint32) : PTexture;
 { Decode with one source row in memory and crop to the output aspect ratio. }
 function ParseScaled(reader : TTargaRead; context : Pointer; len, width, height : uint32) : PTexture;
+procedure UnitTest;
 
 implementation
+
+uses
+    test.harness;
 
 {$POINTERMATH ON}
 
@@ -46,9 +53,11 @@ var
     width, height, pixelBytes, rowBytes, dataOffset : uint32;
     cropWidth, cropHeight, cropLeft, cropTop : uint32;
     x, y, sourceX, sourceY, previousY : uint32;
+    stepX, remainderX, fractionX : uint32;
     row, pixel : PUInt8;
     texture : PTexture;
     dest : PRGB32;
+    directRows, bottomUp, rightToLeft : Boolean;
 begin
     Decode := nil;
     if (not Assigned(reader)) or (len < SizeOf(header)) then Exit;
@@ -80,15 +89,30 @@ begin
     cropLeft := (width - cropWidth) div 2;
     cropTop := (height - cropHeight) div 2;
 
-    row := PUInt8(kalloc(rowBytes));
     texture := core.gfx.texture.newTexture(destWidth, destHeight);
+    if texture = nil then Exit;
     dest := texture^.Pixels;
+    bottomUp := (header.ImageDescriptor and $20) = 0;
+    rightToLeft := (header.ImageDescriptor and $10) <> 0;
+    directRows := (pixelBytes = 4) and (width = destWidth) and (height = destHeight)
+        and not rightToLeft;
+    row := nil;
+    if not directRows then row := PUInt8(kalloc(rowBytes));
+    if (row = nil) and not directRows then begin
+        kfree(void(texture^.Pixels));
+        kfree(void(texture));
+        Exit;
+    end;
+    stepX := cropWidth div destWidth;
+    remainderX := cropWidth mod destWidth;
     previousY := High(uint32);
     for y := 0 to destHeight - 1 do begin
         sourceY := cropTop + (y * cropHeight) div destHeight;
-        if (header.ImageDescriptor and $20) = 0 then sourceY := height - 1 - sourceY;
-        if sourceY <> previousY then begin
-            if reader(context, dataOffset + sourceY * rowBytes, row, rowBytes) <> rowBytes then begin
+        if bottomUp then sourceY := height - 1 - sourceY;
+        if directRows or (sourceY <> previousY) then begin
+            pixel := row;
+            if directRows then pixel := PUInt8(dest);
+            if reader(context, dataOffset + sourceY * rowBytes, pixel, rowBytes) <> rowBytes then begin
                 kfree(void(texture^.Pixels));
                 kfree(void(texture));
                 kfree(void(row));
@@ -96,16 +120,28 @@ begin
             end;
             previousY := sourceY;
         end;
+        if directRows then begin
+            Inc(dest, destWidth);
+            continue;
+        end;
+        { Incremental nearest-neighbour mapping, including fractional steps. }
+        sourceX := cropLeft;
+        fractionX := 0;
         for x := 0 to destWidth - 1 do begin
-            sourceX := cropLeft + (x * cropWidth) div destWidth;
-            if (header.ImageDescriptor and $10) <> 0 then sourceX := width - 1 - sourceX;
             pixel := row + sourceX * pixelBytes;
+            if rightToLeft then pixel := row + (width - 1 - sourceX) * pixelBytes;
             dest^.B := pixel[0];
             dest^.G := pixel[1];
             dest^.R := pixel[2];
             if pixelBytes = 4 then dest^.A := pixel[3]
             else dest^.A := $FF;
             Inc(dest);
+            Inc(sourceX, stepX);
+            Inc(fractionX, remainderX);
+            if fractionX >= destWidth then begin
+                Dec(fractionX, destWidth);
+                Inc(sourceX);
+            end;
         end;
     end;
     kfree(void(row));
@@ -125,11 +161,58 @@ begin
     if buffer <> nil then Parse := Decode(@ReadBuffer, buffer, len, 0, 0);
 end;
 
+function ParseScaledBuffer(buffer : PUInt8; len, width, height : uint32) : PTexture;
+begin
+    ParseScaledBuffer := nil;
+    if buffer <> nil then ParseScaledBuffer := ParseScaled(@ReadBuffer, buffer, len, width, height);
+end;
+
 function ParseScaled(reader : TTargaRead; context : Pointer; len, width, height : uint32) : PTexture;
 begin
     ParseScaled := nil;
     if (width <> 0) and (height <> 0) then
         ParseScaled := Decode(reader, context, len, width, height);
+end;
+
+procedure UnitTest;
+const
+    BottomUp32 : array[0..33] of uint8 = (
+        0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 8,
+        3, 0, 0, 17, 4, 0, 0, 18, 1, 0, 0, 19, 2, 0, 0, 20
+    );
+    RightToLeft24 : array[0..23] of uint8 = (
+        0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 24, $30,
+        2, 0, 0, 1, 0, 0
+    );
+var
+    context : TTestContext;
+    texture : PTexture;
+begin
+    test.harness.Start(@context, 'core.fmt.targa');
+    texture := Parse(@BottomUp32[0], SizeOf(BottomUp32));
+    test.harness.Assert(@context, texture <> nil, 'decode unscaled BGRA rows');
+    if texture <> nil then begin
+        test.harness.Assert(@context, (texture^.Pixels[0].B = 1) and (texture^.Pixels[0].A = 19) and (texture^.Pixels[3].B = 4), 'preserve alpha and flip bottom-up rows');
+        kfree(void(texture^.Pixels));
+        kfree(void(texture));
+    end;
+
+    texture := ParseScaledBuffer(@BottomUp32[0], SizeOf(BottomUp32), 3, 3);
+    test.harness.Assert(@context, texture <> nil, 'decode scaled BGRA image');
+    if texture <> nil then begin
+        test.harness.Assert(@context, (texture^.Pixels[0].B = 1) and (texture^.Pixels[1].B = 1) and (texture^.Pixels[2].B = 2) and (texture^.Pixels[6].B = 3) and (texture^.Pixels[8].B = 4), 'preserve fractional nearest-neighbour mapping');
+        kfree(void(texture^.Pixels));
+        kfree(void(texture));
+    end;
+
+    texture := Parse(@RightToLeft24[0], SizeOf(RightToLeft24));
+    test.harness.Assert(@context, texture <> nil, 'decode right-origin BGR image');
+    if texture <> nil then begin
+        test.harness.Assert(@context, (texture^.Pixels[0].B = 1) and (texture^.Pixels[1].B = 2) and (texture^.Pixels[0].A = $FF), 'reverse columns and supply opaque alpha');
+        kfree(void(texture^.Pixels));
+        kfree(void(texture));
+    end;
+    test.harness.Finish(@context);
 end;
 
 end.

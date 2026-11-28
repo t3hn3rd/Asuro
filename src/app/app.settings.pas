@@ -8,14 +8,19 @@ implementation
 
 uses
     app.filepicker,
+    arch.x86.bda,
+    arch.x86.isr.tmr0,
     core.ds.hashmap,
     core.strings,
+    core.util,
     driver.storage.types,
     driver.storage.fs.registry,
+    driver.storage.fs.service,
     driver.storage.vfs,
     driver.video,
     driver.video.lvgl,
     driver.video.windows,
+    io.syslog,
     memory.heap,
     proc.mgr,
     proc.types;
@@ -74,15 +79,165 @@ begin
     kfree(void(prefix));
 end;
 
+var
+    catalog : PUInt8;
+    catalogLength : uint32;
+    liveValues : PUInt8;
+    liveValuesLength : uint32;
+
+procedure ReleaseCatalog(handle : void);
+begin
+    kfree(handle);
+    catalog := nil;
+    catalogLength := 0;
+end;
+
+procedure ReleaseLiveValues(handle : void);
+begin
+    kfree(handle);
+    liveValues := nil;
+    liveValuesLength := 0;
+end;
+
+procedure LoadLiveValues(context : PProcessContext);
+var
+    paths, entry : PUInt8;
+    target : PChar;
+    position, nameLength, valueLength, used : uint32;
+begin
+    if catalogLength = 0 then exit;
+    paths := PUInt8(kalloc(catalogLength));
+    if paths = nil then exit;
+    bindResource(context, rkCustom, void(paths), @kfree);
+    used := 0;
+    position := 0;
+    while position < catalogLength do begin
+        entry := catalog + position;
+        nameLength := PUInt32(entry + 4)^;
+        valueLength := PUInt32(entry + 8)^;
+        inc(position, 13 + nameLength + valueLength);
+        if (PUInt32(entry)^ <> REGISTRY_TEXT) or (valueLength <= 5) or
+           (not stringEndsWith(PChar(entry + 12), '/target.txt') and
+            not stringEndsWith(PChar(entry + 12), '/source.txt')) then continue;
+        target := PChar(entry + 13 + nameLength);
+        memcpy(uint32(target), uint32(paths + used), valueLength);
+        PChar(paths + used)[valueLength] := #0;
+        target := PChar(paths + used);
+        if (stringSize(target) <> valueLength) or
+           not stringStartsWith(target, '/cfg/') then continue;
+        inc(used, valueLength + 1);
+    end;
+    if used <> 0 then begin
+        liveValues := PUInt8(kalloc(REGISTRY_SNAPSHOT_CAPACITY));
+        if liveValues <> nil then begin
+            bindResource(context, rkCustom, void(liveValues), @ReleaseLiveValues);
+            if ReadRegistryBatch(paths, used, liveValues, REGISTRY_SNAPSHOT_CAPACITY,
+                                 liveValuesLength) <> eNone then
+                unbindResource(context, void(liveValues));
+        end;
+    end;
+    unbindResource(context, void(paths));
+end;
+
+function CatalogContains(path : PChar) : Boolean;
+begin
+    CatalogContains := (catalog <> nil) and
+        (stringEquals(path, SETTINGS_ROOT) or stringStartsWith(path, '/cfg/settings/'));
+end;
+
+function SnapshotValue(path : PChar; snapshot : PUInt8; snapshotLength : uint32;
+                       var length : uint32; var kind : uint32) : PUInt8;
+var
+    position, nameLength : uint32;
+    entry : PUInt8;
+begin
+    position := 0;
+    SnapshotValue := nil;
+    while position < snapshotLength do begin
+        entry := snapshot + position;
+        nameLength := PUInt32(entry + 4)^;
+        length := PUInt32(entry + 8)^;
+        if stringEquals(path, PChar(entry + 12)) then begin
+            kind := PUInt32(entry)^;
+            exit(entry + 13 + nameLength);
+        end;
+        inc(position, 13 + nameLength + length);
+    end;
+    length := 0;
+end;
+
+function SettingsDirectory(path : PChar) : Boolean;
+var
+    length, kind : uint32;
+begin
+    if not CatalogContains(path) then exit(PathValid(path) = pvDirectory);
+    if stringEquals(path, SETTINGS_ROOT) then exit(true);
+    SettingsDirectory := (SnapshotValue(path, catalog, catalogLength, length, kind) <> nil) and (kind = 0);
+end;
+
+function ListSettingsDirectory(path : PChar) : PHashMap;
+var
+    entries : PHashMap;
+    position, pathLength, nameLength, valueLength, kind : uint32;
+    entry : PUInt8;
+    name : PChar;
+    objectInfo : PVFSObject;
+begin
+    if not CatalogContains(path) then exit(GetDirectoryListingFrom(path, '/'));
+    if not SettingsDirectory(path) then exit(nil);
+    entries := core.ds.hashmap.new;
+    pathLength := stringSize(path);
+    position := 0;
+    while position < catalogLength do begin
+        entry := catalog + position;
+        nameLength := PUInt32(entry + 4)^;
+        valueLength := PUInt32(entry + 8)^;
+        inc(position, 13 + nameLength + valueLength);
+        name := PChar(entry + 12);
+        if (nameLength <= pathLength + 1) or not stringStartsWith(name, path) or
+           (name[pathLength] <> '/') then continue;
+        inc(name, pathLength + 1);
+        if stringIndexOf(name, '/') >= 0 then continue;
+        kind := PUInt32(entry)^;
+        objectInfo := PVFSObject(kalloc(SizeOf(TVFSObject)));
+        if objectInfo = nil then begin
+            FreeDirectoryListing(entries);
+            exit(nil);
+        end;
+        if kind = 0 then objectInfo^.ObjectType := otDIRECTORY
+        else objectInfo^.ObjectType := otFILE;
+        objectInfo^.FileSize := valueLength;
+        core.ds.hashmap.add(entries, stringCopy(name), void(objectInfo));
+    end;
+    ListSettingsDirectory := entries;
+end;
+
 function ReadLimitedValue(path : PChar; limit : uint32;
                          var length : uint32) : PChar;
 var
     handle : TFileHandle;
     error : TError;
     buffer : PChar;
+    cached : PUInt8;
+    kind : uint32;
 begin
     ReadLimitedValue := nil;
     length := 0;
+    if CatalogContains(path) then
+        cached := SnapshotValue(path, catalog, catalogLength, length, kind)
+    else
+        cached := SnapshotValue(path, liveValues, liveValuesLength, length, kind);
+    if cached <> nil then begin
+        if (kind <> 0) and (length <= limit) then begin
+            buffer := stringNew(length);
+            if buffer <> nil then begin
+                memcpy(uint32(cached), uint32(buffer), length);
+                ReadLimitedValue := buffer;
+            end;
+        end;
+        exit;
+    end;
+    if CatalogContains(path) then exit;
     handle := OpenFile(path, omRead, @error);
     if handle = 0 then exit;
     length := FileSizeFromHandle(handle);
@@ -182,7 +337,7 @@ var
 begin
     scan.Path := path;
     scan.Entries := nil;
-    listing := GetDirectoryListingFrom(path, '/');
+    listing := ListSettingsDirectory(path);
     if listing <> nil then begin
         core.ds.hashmap.forEach(listing, @CollectDirectory, void(@scan));
         FreeDirectoryListing(listing);
@@ -214,7 +369,7 @@ var
 begin
     ReadChange := false;
     if not stringStartsWith(change^.Target, '/cfg/') then exit;
-    listing := GetDirectoryListingFrom(change^.Path, '/');
+    listing := ListSettingsDirectory(change^.Path);
     if listing = nil then exit;
     lookup.Target := change^.Target;
     lookup.Name := nil;
@@ -538,7 +693,7 @@ var
     choice, next, last : PEntry;
 begin
     path := JoinPath(item^.Path, 'choices-source');
-    if PathValid(path) = pvDirectory then begin
+    if SettingsDirectory(path) then begin
         ReadSourcedChoices(item, path);
         kfree(void(path));
         item^.SelectedChoice := item^.OriginalChoice;
@@ -941,6 +1096,29 @@ begin
     end;
 end;
 
+procedure PostApplied(sectionID, itemID : PChar);
+var
+    handle : TFileHandle;
+    payload : array[0..SETTINGS_MESSAGE_SIZE - 1] of Char;
+    sectionLength, itemLength, length, index : uint32;
+begin
+    sectionLength := stringSize(sectionID);
+    itemLength := stringSize(itemID);
+    length := sectionLength + 1 + itemLength;
+    if (sectionLength = 0) or (itemLength = 0) or (length >= SizeOf(payload)) then exit;
+    for index := 0 to sectionLength - 1 do payload[index] := sectionID[index];
+    payload[sectionLength] := #0;
+    for index := 0 to itemLength - 1 do payload[sectionLength + 1 + index] := itemID[index];
+    handle := OpenFile(SETTINGS_POST, omWrite, nil);
+    if handle = 0 then begin
+        io.syslog.logln('settings', 'Could not open the Settings notification mailbox.');
+        exit;
+    end;
+    if WriteFile(handle, 0, PUInt8(@payload[0]), length) <> length then
+        io.syslog.logln('settings', 'Could not queue the Settings Apply notification.');
+    CloseFile(handle);
+end;
+
 procedure ApplyClicked(event : Plv_event); cdecl;
 var
     section, item : PEntry;
@@ -980,6 +1158,7 @@ begin
     while section <> nil do begin
         item := section^.Children;
         while item <> nil do begin
+            if IsDirty(item) then PostApplied(section^.ID, item^.ID);
             item^.OriginalChoice := item^.SelectedChoice;
             item^.OriginalNumber := item^.Number;
             if item^.Draft <> nil then begin
@@ -992,7 +1171,7 @@ begin
         section := section^.Next;
     end;
     UpdateApply;
-    lv_label_set_text(statusLabel, 'Applied to the registry. Existing components may need a restart.');
+    lv_label_set_text(statusLabel, 'Applied to the registry.');
     RefreshResults;
 end;
 
@@ -1141,13 +1320,39 @@ begin
     lv_group_focus_obj(searchBox);
 end;
 
+function SettingsMilliseconds(ticks : uint32) : uint32;
+begin
+    SettingsMilliseconds := uint32(uint64(ticks) * PIT_DIVISOR * 1000 div PIT_INPUT_HZ);
+end;
+
 procedure SettingsMain(context : PProcessContext);
 var
     width, height, screenWidth, screenHeight : sint32;
     loaded : PEntry;
     pid : uint32;
+    registry : TFileHandle;
+    started, loadedAt, readyAt : uint32;
 begin
+    started := Counters.c32;
+    registry := OpenDirectory('/cfg', nil);
+    if registry <> 0 then CloseFile(registry)
+    else if CreateDirectory('/dev/event/app.settings', nil) = eNone then begin
+        WaitRegistryDiscovery('/dev/event/app.settings', ChangeDeadlineAfter(1000));
+        DeleteDirectory('/dev/event/app.settings', nil);
+    end;
+    readyAt := Counters.c32;
+    catalog := PUInt8(kalloc(REGISTRY_SNAPSHOT_CAPACITY));
+    if catalog <> nil then begin
+        bindResource(context, rkCustom, void(catalog), @ReleaseCatalog);
+        if ReadRegistrySnapshot(SETTINGS_ROOT, catalog, REGISTRY_SNAPSHOT_CAPACITY,
+                                catalogLength) <> eNone then
+            unbindResource(context, void(catalog));
+    end;
+    if catalog <> nil then LoadLiveValues(context);
     loaded := LoadSections;
+    if liveValues <> nil then unbindResource(context, void(liveValues));
+    if catalog <> nil then unbindResource(context, void(catalog));
+    loadedAt := Counters.c32;
     pid := context^.ProcessID;
 
     lvgl_lock;
@@ -1169,6 +1374,14 @@ begin
     end else
         FreeEntries(loaded);
     lvgl_unlock;
+
+    io.syslog.log('settings', 'Open timings: readiness ');
+    io.syslog.writeint(SettingsMilliseconds(readyAt - started));
+    io.syslog.writestring(' ms, load ');
+    io.syslog.writeint(SettingsMilliseconds(loadedAt - readyAt));
+    io.syslog.writestring(' ms, window ');
+    io.syslog.writeint(SettingsMilliseconds(Counters.c32 - loadedAt));
+    io.syslog.writestringln(' ms');
 
     while windowOwner = pid do proc.mgr.proc_sleep_ms(25);
     proc.mgr.proc_exit(0);

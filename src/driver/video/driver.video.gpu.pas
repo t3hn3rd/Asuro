@@ -85,6 +85,7 @@ procedure init;
 implementation
 
 uses
+    driver.video,
     driver.storage.vfs,
     driver.storage.types,
     memory.heap;
@@ -395,16 +396,28 @@ procedure ApplyRegistryMode;
 const
     MODE_PATH = '/cfg/asuro/driver/video/gpu';
 var
-    width, height, bpp : uint32;
+    width, height, bpp, attempt : uint32;
+    directory : TFileHandle;
+    version, currentVersion : uint64;
     complete : boolean;
     info : TGPUModeInfo;
 begin
     if PathValid(MODE_PATH) <> pvDirectory then exit;
-    complete := ReadModeValue(MODE_PATH, '/resolution/width.u32',
-                              '/resolution/width', 4, width) and
-                ReadModeValue(MODE_PATH, '/resolution/height.u32',
-                              '/resolution/height', 4, height) and
-                ReadModeValue(MODE_PATH, '/bpp.u8', '/bpp', 1, bpp);
+    directory := OpenDirectory('/cfg', nil);
+    if directory = 0 then exit;
+    complete := false;
+    for attempt := 1 to 3 do begin
+        if GetChangeRevision(directory, csSubtree, version) <> eNone then break;
+        complete := ReadModeValue(MODE_PATH, '/resolution/width.u32',
+                                  '/resolution/width', 4, width) and
+                    ReadModeValue(MODE_PATH, '/resolution/height.u32',
+                                  '/resolution/height', 4, height) and
+                    ReadModeValue(MODE_PATH, '/bpp.u8', '/bpp', 1, bpp);
+        if (GetChangeRevision(directory, csSubtree, currentVersion) = eNone) and
+           (version = currentVersion) then break;
+        complete := false;
+    end;
+    CloseFile(directory);
 
     if not complete then begin
         io.syslog.logln('GPU', 'Registry display mode is missing or incomplete.');
@@ -415,6 +428,8 @@ begin
         exit;
     end;
 
+    if (width = driver.video.frontBufferWidth) and (height = driver.video.frontBufferHeight) and
+       (bpp = driver.video.frontBufferBpp) then exit;
     if not setMode(width, height, uint8(bpp), info) then
         io.syslog.logln('GPU', 'Could not apply the registry display mode.');
 end;

@@ -1,10 +1,39 @@
 # Settings Service
 
-The Settings Service (`svc.settings`) is the planned layer that interprets
-settings definitions and will notify consumers when settings change. The
-Settings app currently reads these definitions and applies edits. The
-[registry service](svc.registry.md) provides the CBOR-backed database,
+The Settings Service (`svc.cfgd`) runs as `cfgd` and publishes changes made through the
+Settings app. The app reads settings definitions and applies edits. The
+[registry service](svc.regd.md) provides the CBOR-backed database,
 typed values, and VFS access used by both.
+
+## Service loop
+
+The daemon subscribes to the retained registry discovery event and waits
+for it through VFS. After declaring its topics, it opens its Settings
+notification inbox and waits for Apply messages with `AwaitChange`.
+The Settings app writes the section and item IDs to the mailbox after
+a successful registry commit. Stopping the daemon closes the inbox and
+its publisher endpoint. See the [service mailbox filesystem](../driver/storage/fs/driver.storage.fs.service.md).
+
+## Change events
+
+After registry discovery, the service declares one transient topic per menu
+item under `/dev/event/svc.cfgd/pub`. Subscribe to
+`svc.cfgd:<section>.<item>.changed`. For example, applying a resolution
+change publishes `svc.cfgd:display.resolution.changed` once, even when
+the control writes several registry values in one batch.
+
+The app queues changes for the publisher only after the registry accepts the
+entire Apply operation. Rejected batches and writes made directly through
+`/cfg` produce no Settings events. Subscribers reread the current values
+from `/cfg`. The event carries only the topic name.
+
+Topic names preserve ASCII letters, digits, and hyphens in each ID. Other
+bytes are escaped as `_HH` so an ID containing a dot cannot collide with
+the section separator. Local topic names can contain up to 63 bytes. The
+service logs menu items it cannot declare, and their settings remain editable.
+
+The shipped Display mode and Background image controls update the running
+desktop through `svc.gfxd`. See the [graphics daemon](svc.gfxd.md#live-settings).
 
 ## Schema
 
@@ -58,7 +87,7 @@ Slider = {
 - `Text` and `UInt32` are registry value types. The grammar uses CBOR keys
   and values. The registry reference defines their representation in the
   database and their VFS filenames.
-  [Registry value types](svc.registry.md#value-types-and-writes)
+  [Registry value types](svc.regd.md#value-types-and-writes)
 - A `TypedTarget` is a Text value containing the full absolute VFS filename
   of an existing typed setting under `/cfg`, including its suffix.
   `BoolTarget`, `TextTarget`, and `UInt32Target` require `.bool`, `.txt`,
@@ -331,3 +360,11 @@ change set for each choice. An unmatched current value appears as
 validates the entire batch and publishes the in-memory values together.
 Each target can appear once per batch. The registry saves applied values after one quiet second when a writable
 volume is available. Without one, changes last for the session.
+
+## Startup reads
+
+Settings loads the registry definitions under `/cfg/settings` with a
+subtree snapshot, then batch-reads the `/cfg` paths referenced by target
+and source fields. The startup loader reads both snapshots locally and
+releases them after building the Settings model. External files and
+requests that do not fit in a bounded reply use ordinary VFS reads.
