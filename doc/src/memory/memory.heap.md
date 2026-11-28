@@ -145,3 +145,5 @@ When `DEBUG_LMM` is defined, `kalloc` allocates one additional unit and writes `
 Double-free detection uses `bitmap_all_set`: if any bit in the allocation's range is already clear at free time, the allocator logs an error and GPFs rather than silently corrupting the bitmap.
 
 Fully empty pages (other than the root page) are returned to the VMM by `try_release_page`, which unlinks the page from the doubly-linked list and calls `arch.x86.memory.virtual.free_page_at_address`.
+
+Small allocations search from the last successful page, wrap to the root, and visit every existing page before requesting another arena.

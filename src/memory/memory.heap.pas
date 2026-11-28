@@ -249,7 +249,7 @@ end;
 function tryAlloc(size: SizeUInt): void;
 var
     units_needed : uint32;
-    hp           : PHeapPageHeader;
+    hp, startPage: PHeapPageHeader;
     bmp          : PuInt32;
     idx          : sInt32;
     alloc_base   : PtrUInt;
@@ -273,6 +273,7 @@ begin
 
     saved_flags := arch.platform.cpu.lock;
     hp := Search_Page;
+    startPage := hp;
     while true do begin
         { Only try pages with enough free units }
         if hp^.FreeUnits >= units_needed then begin
@@ -312,8 +313,10 @@ begin
             end;
         end;
 
-        { Move to next page or allocate a new one }
-        if hp^.NextPage = nil then begin
+        hp := hp^.NextPage;
+        if hp = nil then hp := Root_Page;
+        if hp = startPage then begin
+            { Every existing page has been searched under IRQ exclusion. }
             arch.platform.cpu.unlock(saved_flags);
             hp := new_heap_page;
             if hp = nil then exit;
@@ -323,10 +326,8 @@ begin
             hp^.NextPage := Root_Page^.NextPage;
             if hp^.NextPage <> nil then hp^.NextPage^.PrevPage := hp;
             Root_Page^.NextPage := hp;
-        end else begin
-            hp := hp^.NextPage;
+            startPage := hp;
         end;
-        Search_Page := hp;
     end;
 
     arch.platform.cpu.unlock(saved_flags);
@@ -478,6 +479,15 @@ begin
     a := kalloc(1);
     Assert(PUInt8(a)^ = 0, 'PASS: heap reused storage zeroed');
     kfree(a);
+    { Each request fits a small-allocation page, but two cannot share one. }
+    a := kalloc(3 * 1024 * 1024);
+    b := kalloc(3 * 1024 * 1024);
+    kfree(a);
+    a := kalloc(3 * 1024 * 1024);
+    Assert((lmm_page_count = 2) and (Search_Page = Root_Page),
+        'PASS: heap wraps to free space on the root page before growing');
+    kfree(a);
+    kfree(b);
     large := kalloc(PAGE_SIZE_LMM + 17);
     Assert((large <> nil) and ((PtrUInt(large) and 15) = 0), 'PASS: heap large allocation aligned');
     PUInt8(large)^ := 87;
