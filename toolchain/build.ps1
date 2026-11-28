@@ -89,6 +89,8 @@ function Get-ArchitectureTable {
             Assemble       = ${function:Build-X86Assembly}
             StubSource     = 'src/arch/x86_64/boot/stub.asm'
             InterruptSource = 'src/arch/x86_64/isr/entry.asm'
+            SplashSource   = 'src/boot/splash_tga.asm'
+            SplashAssets   = @('assets/embedded/asuro.tga', 'assets/embedded/teapot.tga')
 
             Linker         = 'ld'
             LinkerFlags    = @('-m', 'elf_x86_64')

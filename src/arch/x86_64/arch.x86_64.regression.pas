@@ -22,7 +22,7 @@ procedure validateStorage;
 implementation
 
 uses
-    test.harness, debug.tracer, arch.platform.diagnostics, io.stdio, arch.platform.interrupts, driver.storage.ctl.ahci, driver.bus.usb.ohci, arch.platform.cpu, driver.bus.pci, driver.bus.usb.core,
+    boot.splash, test.harness, debug.tracer, arch.platform.diagnostics, io.stdio, arch.platform.interrupts, driver.storage.ctl.ahci, driver.bus.usb.ohci, arch.platform.cpu, driver.bus.pci, driver.bus.usb.core,
     driver.io.serial, driver.storage.types, driver.storage.fs.mgr, driver.storage.mgr, driver.storage.vfs,
     driver.storage.perftest, memory.heap, proc.mgr, debug.early,
     {$ifdef ASURO_TEST_STORAGE}arch.x86_64.irq, driver.dma,{$endif}
@@ -112,6 +112,7 @@ begin
     testCompilerRuntime(ctx);
     test.harness.Finish(@ctx);
     {$ifdef UNIT_TESTS}
+    boot.splash.UnitTest;
     test.harness.Start(@ctx, 'arch.x86_64.memory.physical');
     test.harness.Assert(@ctx, testSparseFrames, 'PMM excludes high framebuffer frames and preserves sparse DMA32 boundaries');
     test.harness.Assert(@ctx, testBootModuleGap, 'PMM fits bitmaps between firmware, modules and an unaligned framebuffer');

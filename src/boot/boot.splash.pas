@@ -25,8 +25,10 @@ procedure update(percent: uint32; status: pchar);
 
 { Remove all boot.splash LVGL objects and load the default screen. }
 procedure teardown;
+{$ifdef UNIT_TESTS}procedure UnitTest;{$endif}
 
 implementation
+{$ifdef UNIT_TESTS}uses test.harness;{$endif}
 
 const
     { LVGL image header magic number. }
@@ -95,6 +97,9 @@ var
 begin
     dsc := PLVImageDsc(kalloc(sizeof(TLVImageDsc)));
 
+    buildImageDsc := nil;
+    if dsc = nil then exit;
+
     { Pack the bitfield header: magic | cf | flags=0 }
     dsc^.header.magic_cf_flags := uint32(LV_IMAGE_HEADER_MAGIC)
                                OR (uint32(LV_CF_ARGB8888) SHL 8);
@@ -109,46 +114,6 @@ begin
     dsc^.reserved  := nil;
 
     buildImageDsc := dsc;
-end;
-
-{ Crude busy-wait delay.  Reads the PIT counter (channel 0) in a
-  tight loop.  The PIT is clocked at 1.193182 MHz with divisor 149
-  (8 kHz rate), so each rollover is ~125 µs.  ~4000 rollovers ≈ 500 ms.
-  This works even before STI because we read the hardware directly.
-  DEBUG ONLY — remove once boot.splash timing is no longer needed. }
-procedure busywait_500ms;
-var
-    rollovers : uint32;
-    prev, cur : uint16;
-begin
-    rollovers := 0;
-    asm
-        PUSH EAX
-        MOV  AL, $00
-        OUT  $43, AL
-        IN   AL, $40
-        MOV  AH, AL
-        IN   AL, $40
-        XCHG AH, AL
-        MOV  prev, AX
-        POP  EAX
-    end;
-    while rollovers < 4000 do begin
-        asm
-            PUSH EAX
-            MOV  AL, $00
-            OUT  $43, AL
-            IN   AL, $40
-            MOV  AH, AL
-            IN   AL, $40
-            XCHG AH, AL
-            MOV  cur, AX
-            POP  EAX
-        end;
-        if cur > prev then
-            Inc(rollovers);
-        prev := cur;
-    end;
 end;
 
 { Push a single rendered frame to the display.
@@ -166,6 +131,7 @@ end;
 
 procedure init;
 begin
+    if Initialized or (lv_display_get_default = nil) then exit;
     { Remember whatever screen was active so we can restore it later. }
     previousScreen := lv_screen_active;
 
@@ -192,7 +158,7 @@ begin
     logoImage := lv_image_create(splashScreen);
     if logoTexture <> nil then begin
         logoDsc := buildImageDsc(logoTexture);
-        lv_image_set_src(logoImage, logoDsc);
+        if logoDsc <> nil then lv_image_set_src(logoImage, logoDsc);
         lv_image_set_scale(logoImage, 128);  { 128/256 = 50% }
         lv_image_set_inner_align(logoImage, LV_IMAGE_ALIGN_CENTER);
     end;
@@ -238,8 +204,6 @@ begin
 
     redraw;
 
-    { DEBUG: pause so each step is visible on screen }
-    //busywait_500ms;
 end;
 
 procedure teardown;
@@ -271,8 +235,24 @@ begin
     Initialized := false;
 end;
 
+{$ifdef UNIT_TESTS}
+procedure UnitTest;
+var ctx: TTestContext;
+begin
+    test.harness.Start(@ctx, 'boot.splash');
+    test.harness.Assert(@ctx, Initialized and (lv_screen_active = splashScreen), 'splash screen active');
+    test.harness.Assert(@ctx, (logoDsc <> nil) and (lv_image_get_src(logoImage) = logoDsc), 'embedded logo attached');
+    test.harness.Assert(@ctx, (progressBar <> nil) and (lv_bar_get_value(progressBar) > 0), 'boot progress advanced');
+    test.harness.Finish(@ctx);
+end;
+{$endif}
+
 Initialization
+    {$ifdef CPUX86_64}
+    boot.mgr.registerBoot('boot.splash', @init, 'Boot Splash Screen', BOOT_MGR_BARRIER_IMMEDIATE);
+    {$else}
     boot.mgr.registerBoot('boot.splash', @init, 'Boot Splash Screen', 'core.panic');
+    {$endif}
     boot.mgr.registerBoot('boot.splash.teardown', @teardown, 'Stop Splash Screen', BOOT_MGR_BARRIER_FINAL);
 
 end.

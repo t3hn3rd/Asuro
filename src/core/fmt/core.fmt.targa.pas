@@ -55,6 +55,8 @@ begin
 
     tex := core.gfx.texture.newTexture(header^.Width, header^.Height);
 
+    if tex = nil then exit;
+
     for y := 0 to header^.Height - 1 do begin
         { Flip vertically when origin is bottom-left (the TGA default). }
         if topDown then

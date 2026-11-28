@@ -166,7 +166,7 @@ begin
     {$ifdef ASURO_TEST_STORAGE}
     boot.mgr.registerBoot('storage.verify', @arch.x86_64.regression.validateStorage, 'Storage checks', 'driver.bus.usb.hosts');
     {$endif}
-    boot.mgr.registerBoot('driver.video.desktop', @initDesktop, 'Desktop', BOOT_MGR_BARRIER_LATE);
+    boot.mgr.registerBoot('driver.video.desktop', @initDesktop, 'Desktop', 'boot.splash.teardown');
     boot.mgr.registerBoot('app.mgr', @app.mgr.init, 'Applications', 'driver.video.desktop');
     boot.mgr.registerBoot('svc.gfxd', @finishDesktop, 'Graphics service', 'app.mgr');
     if not boot.mgr.runChecked then begin

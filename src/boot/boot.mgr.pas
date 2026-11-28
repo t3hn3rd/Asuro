@@ -72,8 +72,7 @@ function runChecked: boolean;
 implementation
 
 uses
-    io.syslog
-    {$ifndef CPUX86_64}, boot.splash{$endif}
+    io.syslog, boot.splash
     {$INCLUDE dangling_units.inc}
     ;
 
@@ -457,9 +456,7 @@ begin
         idx := SortedOrder[i];
         io.syslog.logln('BOOT', Entries[idx].Name);
         if Entries[idx].InitProc <> nil then begin
-            {$ifndef CPUX86_64}
             boot.splash.update((100 * i) div Sorted, Entries[idx].Status);
-            {$endif}
             Entries[idx].InitProc();
         end;
     end;
