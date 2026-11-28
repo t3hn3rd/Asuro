@@ -318,9 +318,10 @@ function Write-Version {
         [Text.Encoding]::UTF8.GetBytes($hashes + "`n")
     )).ToLowerInvariant()
     $now = Get-Date
-    $fpcVersion = Invoke-Tool $target.PascalCompiler @('-iV')
-    $nasmVersion = (Invoke-Tool $target.Assembler @('-v') -split ' ')[2]
-    $makeVersion = ((Invoke-Tool make @('--version'))[0] -split ' ')[2]
+    if ($config.NASM -notmatch '^NASM\s+version\s+(\d+(?:\.\d+)+[^\s]*)') {
+        throw "Unrecognized NASM version banner: $($config.NASM)"
+    }
+    $nasmVersion = $Matches[1]
     Write-BuildFile "$buildPath/source/src/core/core.version.pas" @"
 unit core.version;
 
@@ -336,9 +337,9 @@ const
     LINE_COUNT = $lines;
     FILE_COUNT = $($sources.Count);
     DRIVER_COUNT = $drivers;
-    FPC_VERSION = '$fpcVersion';
+    FPC_VERSION = '$($config.Compiler)';
     NASM_VERSION = '$nasmVersion';
-    MAKE_VERSION = '$makeVersion';
+    NINJA_VERSION = '$($config.Ninja)';
     COMPILE_DATE = '$($now.ToString('dd/MM/yy'))';
     COMPILE_TIME = '$($now.ToString('HH:mm:ss'))';
     CHECKSUM = '$checksum';
@@ -584,7 +585,7 @@ function Write-Graph([string[]]$Pascal, [string[]]$Native, [bool]$DocsOnly) {
             '  depfile = $out.d'
             '  deps = gcc'
         ))
-        Add-Edge @($version) @($config, $units, "$buildPath/revision") 'version'
+        Add-Edge @($version) @($config, $units, $pascalInputs, "$buildPath/revision") 'version'
         Add-Edge @($dangling) (@($units, $version, $pascalInputs) + $Pascal) 'boot-units'
         Add-Edge @($stamp, $objects) (@($units, $config, $dangling, $version, $pascalInputs) + $Pascal) 'compile-pascal'
         Add-Edge @("$buildPath/stub.o") @($target.StubSource, $config) 'stub'
@@ -771,6 +772,7 @@ function Invoke-Build {
         Compiler = Invoke-Tool $target.PascalCompiler @('-iV')
         PascalOptions = @(Get-PascalOptions)
         GCC = Invoke-Tool $target.CCompiler @('-dumpfullversion')
+        Ninja = Invoke-Tool ninja @('--version')
         NASM = Invoke-Tool $target.Assembler @('-v')
     }
     Write-BuildFile "$buildPath/toolchain.json" ($config | ConvertTo-Json)

@@ -32,8 +32,8 @@ begin
     bufWriteStrLn(stdout_buf, core.version.NASM_VERSION);
     bufWriteStr(stdout_buf, '    FPC  - Version: ');
     bufWriteStrLn(stdout_buf, core.version.FPC_VERSION);
-    bufWriteStr(stdout_buf, '    MAKE - Version: ');
-    bufWriteStrLn(stdout_buf, core.version.MAKE_VERSION);
+    bufWriteStr(stdout_buf, '    Ninja - Version: ');
+    bufWriteStrLn(stdout_buf, core.version.NINJA_VERSION);
     bufWriteStr(stdout_buf, '  ');
     bufWriteInt(stdout_buf, core.version.LINE_COUNT);
     bufWriteStr(stdout_buf, ' lines, across ');

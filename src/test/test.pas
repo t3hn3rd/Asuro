@@ -56,7 +56,7 @@ uses
     core.ds.cfifols,
     core.ds.lifo,
     core.ds.circ,
-    {$ifdef UNIT_TESTS}io.stdio,{$endif}
+    {$ifdef UNIT_TESTS}core.version, io.stdio,{$endif}
     {$if defined(UNIT_TESTS) and (defined(TEST_ONLY) or not defined(CPUX86_64))}
     app.wasm, wasm.test, wasm.test.framework, arch.platform.memory,
     {$endif}
@@ -157,6 +157,9 @@ begin
     {$ifdef UNIT_TESTS}
     test.harness.Start(@ctx, 'io.console.commands');
     test.harness.Assert(@ctx, commandPrints('VERSION', 'Asuro Version:'), 'VERSION output');
+    test.harness.Assert(@ctx, stringContains(core.version.NASM_VERSION, '.') and
+        commandPrints('VERSION', 'NASM - Version: ' + core.version.NASM_VERSION), 'VERSION prints complete NASM version');
+    test.harness.Assert(@ctx, commandPrints('VERSION', 'Ninja - Version: ' + core.version.NINJA_VERSION), 'VERSION prints build runner');
     test.harness.Assert(@ctx, commandPrints('TIME', 'Weekday:'), 'TIME output');
     test.harness.Assert(@ctx, findCommand('REBOOT') <> nil, 'REBOOT registered');
     test.harness.Assert(@ctx, commandPrints('CPU', 'CPU Capabilities:'), 'CPU output');

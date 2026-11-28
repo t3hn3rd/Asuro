@@ -311,7 +311,7 @@ begin
     addInfoRow(content, 'Driver Count', intToString(core.version.DRIVER_COUNT));
     addInfoRow(content, 'FPC Version', core.version.FPC_VERSION);
     addInfoRow(content, 'NASM Version', core.version.NASM_VERSION);
-    addInfoRow(content, 'Make Version', core.version.MAKE_VERSION);
+    addInfoRow(content, 'Ninja Version', core.version.NINJA_VERSION);
     addInfoRow(content, 'GUI Toolkit', 'LVGL 9.2.2');
     addInfoRow(content, 'Compilation Time', core.version.COMPILE_TIME);
     addInfoRow(content, 'Compilation Date', core.version.COMPILE_DATE);

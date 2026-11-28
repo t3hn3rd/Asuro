@@ -4,7 +4,7 @@ Auto-generated kernel version and build metadata constants.
 
 ## Overview
 
-`core.version` is a generated unit updated by the build system on every compilation. It provides string and integer constants describing the current kernel version, build toolchain versions, source statistics, and the build timestamp. Other units reference these constants for display in boot messages, the kernel panic screen, and any context where version identification is required.
+`core.version` is a generated unit generated for the selected build profile. It provides string and integer constants describing the current kernel version, build toolchain versions, source statistics, and the build timestamp. Other units reference these constants for display in boot messages, the kernel panic screen, and any context where version identification is required.
 
 ## Dependencies
 
@@ -45,18 +45,18 @@ Free Pascal Compiler version used to build the kernel: `'3.2.2'`.
 ### NASM_VERSION
 NASM assembler version used to assemble architecture-specific stubs: `'2.16.01'`.
 
-### MAKE_VERSION
-GNU Make version used to drive the build: `'4.3'`.
+### NINJA_VERSION
+Ninja version used to run the build graph.
 
 ### COMPILE_DATE
-Compilation date in MM/DD/YY format: `'08/03/26'`.
+Compilation date in DD/MM/YY format: `'08/03/26'`.
 
 ### COMPILE_TIME
 Compilation time in HH:MM:SS format: `'17:23:28'`.
 
 ### CHECKSUM
-MD5 checksum of the compiled kernel image computed by the build system: `'c30f33c48e462403420808146b9075e1'`.
+MD5 checksum of the source checksum manifest computed by the build system: `'c30f33c48e462403420808146b9075e1'`.
 
 ## Notes
 
-This file is regenerated on every build. Manual edits will be overwritten. The unit has no implementation section.
+The build regenerates the profile copy when its inputs change. System Information and the VERSION command read the same constants.
