@@ -49,6 +49,8 @@ Application modules initialized (each registers its own command internally): `ap
 
 Finally initializes the RAM storage controller, file dispatch subsystem, WASM runner, and display resolution command.
 
+The file browser displays one breadcrumb per directory segment. For `/one/two/three`, the button labeled `two` navigates to `/one/two`. The shared test runner checks the label and its owned navigation path.
+
 ## Notes
 
 Initialization order is significant: `driver.storage.ctl.ram.init()` and `driver.storage.filedispatch.init()` must precede `app.wasm.runner.init()` because the WASM runner registers a file-type handler with the dispatch subsystem.

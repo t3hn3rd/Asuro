@@ -12,11 +12,12 @@ unit app.filebrowser;
 interface
 
 procedure init();
+procedure UnitTest;
 
 implementation
 
 uses
-    driver.video.desktop,
+    test.harness, driver.video.desktop,
     driver.video.windows,
     driver.video.lvgl,
     driver.video,
@@ -1349,6 +1350,32 @@ begin
         schedule_refresh(state);
 end;
 
+function breadcrumbPrefix(path: pchar; segStart, segEnd: uint32; var labelText: pchar): pchar;
+var prefix: pchar;
+begin
+    prefix := stringNew(segEnd);
+    labelText := nil;
+    if prefix <> nil then begin
+        memcpy(PtrUInt(path), PtrUInt(prefix), segEnd);
+        labelText := @prefix[segStart];
+    end;
+    breadcrumbPrefix := prefix;
+end;
+
+procedure UnitTest;
+var ctx: TTestContext;
+    path, prefix, labelText: pchar;
+begin
+    test.harness.Start(@ctx, 'app.filebrowser.breadcrumbs');
+    path := stringCopy('/one/two/three');
+    prefix := breadcrumbPrefix(path, 5, 8, labelText);
+    kfree(void(path));
+    test.harness.Assert(@ctx, stringEquals(prefix, '/one/two'), 'button owns the nested path prefix');
+    test.harness.Assert(@ctx, stringEquals(labelText, 'two'), 'label contains only the selected segment');
+    kfree(void(prefix));
+    test.harness.Finish(@ctx);
+end;
+
 { ============================================================
   build_breadcrumbs — parse cur_path into clickable segments
   ============================================================ }
@@ -1363,7 +1390,7 @@ var
     segStart : uint32;
     segEnd   : uint32;
     prefix   : pchar;
-    segBuf   : pchar;
+    labelText: pchar;
     n      : uint32;
 begin
     bar := state^.breadcrumb;
@@ -1419,6 +1446,9 @@ begin
             continue;
         end;
 
+        prefix := breadcrumbPrefix(path, segStart, segEnd, labelText);
+        if prefix = nil then exit;
+
         { Separator label }
         sep := lv_label_create(bar);
         lv_label_set_text(sep, '>');
@@ -1439,20 +1469,11 @@ begin
         lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
 
         { Segment name label }
-        segBuf := pchar(kalloc(segEnd - segStart + 1));
-        memcpy(PtrUInt(@path[segStart]), uint32(segBuf), segEnd - segStart);
-        segBuf[segEnd - segStart] := char(0);
         lbl := lv_label_create(btn);
-        lv_label_set_text(lbl, segBuf);
+        lv_label_set_text(lbl, labelText);
         lv_obj_set_style_text_color(lbl, lv_color_make(210, 215, 230), 0);
         lv_obj_set_style_text_font(lbl, @lv_font_montserrat_14, 0);
         lv_obj_center(lbl);
-        kfree(void(segBuf));
-
-        { Build prefix path for this segment }
-        prefix := pchar(kalloc(segEnd + 1));
-        memcpy(uint32(path), uint32(prefix), segEnd);
-        prefix[segEnd] := char(0);
         lv_obj_set_user_data(btn, prefix);
         lv_obj_add_event_cb(btn, @fb_crumb_cb, LV_EVENT_CLICKED, g_state);
 
