@@ -45,7 +45,7 @@ procedure registerProgram(name: string; launcher: procedure);
 Adds an application to the program list. The `launcher` callback is invoked when the user activates the program from the search results or dock.
 
 ### openSysInfo (internal)
-Creates a windowed system information panel displaying: CPU identification string, total and used memory, display resolution, active GPU driver name, OS version string, and CPU feature badges (SSE, SSE2, AVX, etc.).
+Shows the CPU vendor, clock frequency and source, total physical memory in MiB, resolution and active graphics driver. The window shares its clock formatter and CPU feature names with the CPU command. Its build details include the FPC, NASM and Ninja versions from the running kernel.
 
 ### desktopModeChanged (internal callback)
 Registered with the GPU framework. Calls `relayout` when the display mode changes.
@@ -53,7 +53,7 @@ Registered with the GPU framework. Calls `relayout` when the display mode change
 ## Notes
 
 - The fixed-size application menu opens above the taskbar. Its scrollable list shows registered applications that match the search text, using case-insensitive substring matching.
-- Either Windows key opens the application menu and focuses the taskbar search field.
+- Either Windows key opens the application menu and focuses the taskbar search field. Enter opens the first match and consumes the key release before focus passes to the new window.
 - The footer contains a disabled Shutdown placeholder, a Restart button, and a Console shortcut that opens Terminal.
 - The dock uses LVGL's flex layout with a fixed height; icon buttons are added programmatically for each registered program.
 - The mouse cursor is an LVGL object that is repositioned each frame by reading `driver.hid.mouse.MouseX`/`MouseY`.

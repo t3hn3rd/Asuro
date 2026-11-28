@@ -31,7 +31,7 @@ procedure relayout;
 implementation
 
 uses
-    io.syslog, core.ds.lists, memory.heap, driver.hid.keyboard, app.tasks;
+    io.stdio, io.console.commands, io.syslog, core.ds.lists, memory.heap, driver.hid.keyboard, app.tasks;
 
 const
     DOCK_HEIGHT   = 48;
@@ -244,11 +244,27 @@ var
     max_h        : sint32;
     content      : Plv_obj;
     instr_box    : Plv_obj;
-    mem_str, res_str, cpu_str, clk_str : pchar;
+    output       : POutBuf;
     frame        : Plv_obj;
     registers, features: TCPURegisters;
     vendor: array[0..12] of char;
-    maxLeaf: uint32;
+    i: uint32;
+
+    procedure showValue(key: pchar);
+    begin
+        if output = nil then addInfoRow(content, key, 'unavailable')
+        else begin
+            addInfoRow(content, key, output^.buf);
+            bufClear(output);
+        end;
+    end;
+
+    procedure showNumber(key: pchar; value: uint64);
+    begin
+        bufWriteUInt64(output, value);
+        showValue(key);
+    end;
+
 begin
     if driver.video.windows.isWindowOpen(sysinfo_win_id) then exit;
 
@@ -276,28 +292,23 @@ begin
     addSectionHeader(content, 'System Information');
 
     queryCPU(0, 0, registers);
-    maxLeaf := registers.eax;
+    output := createOutBuf(48);
     puint32(@vendor[0])^ := registers.ebx;
     puint32(@vendor[4])^ := registers.edx;
     puint32(@vendor[8])^ := registers.ecx;
     vendor[12] := #0;
-    cpu_str := @vendor[0];
-    queryCPU(1, 0, features);
-    addInfoRow(content, 'CPU Vendor', cpu_str);
-    clk_str := 'Not reported';
-    if maxLeaf >= $16 then begin
-        queryCPU($16, 0, registers);
-        if registers.eax <> 0 then clk_str := stringConcat(intToString(registers.eax), ' MHz');
-    end;
-    addInfoRow(content, 'CPU Clock', clk_str);
-    mem_str := intToString(arch.platform.memory.totalPhysicalBytes div (1024 * 1024));
-    addInfoRow(content, 'Memory (MiB)', mem_str);
-    kfree(void(mem_str));
-    res_str := stringConcat(intToString(driver.video.frontBufferWidth), 'x');
-    res_str := stringConcat(res_str, intToString(driver.video.frontBufferHeight));
-    res_str := stringConcat(res_str, 'x');
-    res_str := stringConcat(res_str, intToString(driver.video.frontBufferBpp));
-    addInfoRow(content, 'Resolution', res_str);
+    addInfoRow(content, 'CPU Vendor', @vendor[0]);
+    zero(@features, sizeof(features));
+    if registers.eax >= 1 then queryCPU(1, 0, features);
+    writeCPUClock(output);
+    showValue('CPU Clock');
+    showNumber('Memory (MiB)', arch.platform.memory.totalPhysicalBytes div (1024 * 1024));
+    bufWriteUInt64(output, driver.video.frontBufferWidth);
+    bufWriteChar(output, 'x');
+    bufWriteUInt64(output, driver.video.frontBufferHeight);
+    bufWriteChar(output, 'x');
+    bufWriteUInt64(output, driver.video.frontBufferBpp);
+    showValue('Resolution');
     addInfoRow(content, 'Graphics', driver.video.gpu.activeDriverName);
 
     addSeparator(content);
@@ -306,9 +317,10 @@ begin
     addSectionHeader(content, 'OS Information');
 
     addInfoRow(content, 'Kernel Version', core.version.VERSION);
-    addInfoRow(content, 'Line Count', intToString(core.version.LINE_COUNT));
-    addInfoRow(content, 'File Count', intToString(core.version.FILE_COUNT));
-    addInfoRow(content, 'Driver Count', intToString(core.version.DRIVER_COUNT));
+    showNumber('Line Count', core.version.LINE_COUNT);
+    showNumber('File Count', core.version.FILE_COUNT);
+    showNumber('Driver Count', core.version.DRIVER_COUNT);
+    freeOutBuf(output);
     addInfoRow(content, 'FPC Version', core.version.FPC_VERSION);
     addInfoRow(content, 'NASM Version', core.version.NASM_VERSION);
     addInfoRow(content, 'Ninja Version', core.version.NINJA_VERSION);
@@ -319,7 +331,7 @@ begin
     addSeparator(content);
 
     { ---- Supported CPU Instructions ---- }
-    addSectionHeader(content, 'Supported CPU Instructions');
+    addSectionHeader(content, 'CPU Features');
 
     instr_box := lv_obj_create(content);
     lv_obj_remove_style_all(instr_box);
@@ -330,66 +342,12 @@ begin
     lv_obj_set_style_pad_column(instr_box, 4, 0);
     lv_obj_remove_flag(instr_box, LV_OBJ_FLAG_SCROLLABLE);
 
-    { Old capabilities (EDX) }
-    if (features.edx and (uint32(1) shl 0) <> 0)     then addBadge(instr_box, 'FPU');
-    if (features.edx and (uint32(1) shl 1) <> 0)     then addBadge(instr_box, 'VME');
-    if (features.edx and (uint32(1) shl 2) <> 0)      then addBadge(instr_box, 'DE');
-    if (features.edx and (uint32(1) shl 3) <> 0)     then addBadge(instr_box, 'PSE');
-    if (features.edx and (uint32(1) shl 4) <> 0)     then addBadge(instr_box, 'TSC');
-    if (features.edx and (uint32(1) shl 5) <> 0)     then addBadge(instr_box, 'MSR');
-    if (features.edx and (uint32(1) shl 6) <> 0)     then addBadge(instr_box, 'PAE');
-    if (features.edx and (uint32(1) shl 7) <> 0)     then addBadge(instr_box, 'arch.x86.fault.mce');
-    if (features.edx and (uint32(1) shl 8) <> 0)     then addBadge(instr_box, 'CX8');
-    if (features.edx and (uint32(1) shl 9) <> 0)    then addBadge(instr_box, 'APIC');
-    if (features.edx and (uint32(1) shl 11) <> 0)     then addBadge(instr_box, 'SEP');
-    if (features.edx and (uint32(1) shl 12) <> 0)    then addBadge(instr_box, 'MTRR');
-    if (features.edx and (uint32(1) shl 13) <> 0)     then addBadge(instr_box, 'PGE');
-    if (features.edx and (uint32(1) shl 14) <> 0)     then addBadge(instr_box, 'MCA');
-    if (features.edx and (uint32(1) shl 15) <> 0)    then addBadge(instr_box, 'CMOV');
-    if (features.edx and (uint32(1) shl 16) <> 0)     then addBadge(instr_box, 'PAT');
-    if (features.edx and (uint32(1) shl 17) <> 0)   then addBadge(instr_box, 'PSE36');
-    if (features.edx and (uint32(1) shl 18) <> 0)     then addBadge(instr_box, 'PSN');
-    if (features.edx and (uint32(1) shl 19) <> 0)     then addBadge(instr_box, 'CLF');
-    if (features.edx and (uint32(1) shl 21) <> 0)    then addBadge(instr_box, 'DTES');
-    if (features.edx and (uint32(1) shl 22) <> 0)    then addBadge(instr_box, 'ACPI');
-    if (features.edx and (uint32(1) shl 23) <> 0)     then addBadge(instr_box, 'MMX');
-    if (features.edx and (uint32(1) shl 24) <> 0)    then addBadge(instr_box, 'FXSR');
-    if (features.edx and (uint32(1) shl 25) <> 0)     then addBadge(instr_box, 'SSE');
-    if (features.edx and (uint32(1) shl 26) <> 0)    then addBadge(instr_box, 'SSE2');
-    if (features.edx and (uint32(1) shl 27) <> 0)      then addBadge(instr_box, 'SS');
-    if (features.edx and (uint32(1) shl 28) <> 0)     then addBadge(instr_box, 'HTT');
-    if (features.edx and (uint32(1) shl 29) <> 0)     then addBadge(instr_box, 'TM1');
-    if (features.edx and (uint32(1) shl 30) <> 0)    then addBadge(instr_box, 'IA64');
-    if (features.edx and (uint32(1) shl 31) <> 0)     then addBadge(instr_box, 'PBE');
-
-    { New capabilities (ECX) }
-    if (features.ecx and (uint32(1) shl 0) <> 0)    then addBadge(instr_box, 'SSE3');
-    if (features.ecx and (uint32(1) shl 1) <> 0)  then addBadge(instr_box, 'PCLMUL');
-    if (features.ecx and (uint32(1) shl 2) <> 0)  then addBadge(instr_box, 'DTES64');
-    if (features.ecx and (uint32(1) shl 3) <> 0) then addBadge(instr_box, 'MONITOR');
-    if (features.ecx and (uint32(1) shl 4) <> 0)  then addBadge(instr_box, 'DS_CPL');
-    if (features.ecx and (uint32(1) shl 5) <> 0)     then addBadge(instr_box, 'VMX');
-    if (features.ecx and (uint32(1) shl 6) <> 0)     then addBadge(instr_box, 'SMX');
-    if (features.ecx and (uint32(1) shl 7) <> 0)     then addBadge(instr_box, 'EST');
-    if (features.ecx and (uint32(1) shl 8) <> 0)     then addBadge(instr_box, 'TM2');
-    if (features.ecx and (uint32(1) shl 9) <> 0)   then addBadge(instr_box, 'SSSE3');
-    if (features.ecx and (uint32(1) shl 10) <> 0)     then addBadge(instr_box, 'CID');
-    if (features.ecx and (uint32(1) shl 12) <> 0)     then addBadge(instr_box, 'FMA');
-    if (features.ecx and (uint32(1) shl 13) <> 0)    then addBadge(instr_box, 'CX16');
-    if (features.ecx and (uint32(1) shl 14) <> 0)   then addBadge(instr_box, 'ETPRD');
-    if (features.ecx and (uint32(1) shl 15) <> 0)    then addBadge(instr_box, 'PDCM');
-    if (features.ecx and (uint32(1) shl 17) <> 0)   then addBadge(instr_box, 'PCIDE');
-    if (features.ecx and (uint32(1) shl 18) <> 0)     then addBadge(instr_box, 'DCA');
-    if (features.ecx and (uint32(1) shl 19) <> 0)  then addBadge(instr_box, 'SSE4.1');
-    if (features.ecx and (uint32(1) shl 20) <> 0)  then addBadge(instr_box, 'SSE4.2');
-    if (features.ecx and (uint32(1) shl 21) <> 0)  then addBadge(instr_box, 'x2APIC');
-    if (features.ecx and (uint32(1) shl 22) <> 0)   then addBadge(instr_box, 'MOVBE');
-    if (features.ecx and (uint32(1) shl 23) <> 0)  then addBadge(instr_box, 'POPCNT');
-    if (features.ecx and (uint32(1) shl 25) <> 0)     then addBadge(instr_box, 'AES');
-    if (features.ecx and (uint32(1) shl 26) <> 0)   then addBadge(instr_box, 'XSAVE');
-    if (features.ecx and (uint32(1) shl 27) <> 0) then addBadge(instr_box, 'OSXSAVE');
-    if (features.ecx and (uint32(1) shl 28) <> 0)     then addBadge(instr_box, 'AVX');
-    if (features.ecx and (uint32(1) shl 30) <> 0)  then addBadge(instr_box, 'RDRAND');
+    for i := 0 to 31 do
+        if (CPUFeaturesEDX[i] <> nil) and ((features.edx and (uint32(1) shl i)) <> 0) then
+            addBadge(instr_box, CPUFeaturesEDX[i]);
+    for i := 0 to 31 do
+        if (CPUFeaturesECX[i] <> nil) and ((features.ecx and (uint32(1) shl i)) <> 0) then
+            addBadge(instr_box, CPUFeaturesECX[i]);
 
     driver.video.windows.fitWindowHeight(sysinfo_win_id, max_h);
     frame := driver.video.windows.getWindowFrame(sysinfo_win_id);
@@ -638,8 +596,12 @@ begin
             filterResults;
         end;
     end
-    else if code = LV_EVENT_READY then
+    else if (code = LV_EVENT_READY) and (first_result <> nil) then begin
+        { The launch moves keyboard focus. Consume the matching Enter release
+          before it can activate a control in the newly opened window. }
+        lv_indev_wait_release(lv_indev_active);
         launchResult(first_result);
+    end;
 end;
 
 { ============================================================
