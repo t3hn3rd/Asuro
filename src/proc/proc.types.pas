@@ -91,6 +91,7 @@ type
 
         { State }
         State       : TProcessState;
+        Finalizing  : boolean; { Only the kernel exit routine may run on this stack. }
         ExitCode    : uint32;
 
         { StdIO - per-process I/O buffers }

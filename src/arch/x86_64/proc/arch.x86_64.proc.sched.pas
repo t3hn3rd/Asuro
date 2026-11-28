@@ -30,6 +30,7 @@ var
     commandValid, sleepValid, asyncRetained: boolean;
     asyncEntry: PFileDescriptor;
     fdReleased: uint32;
+    closedWhileRunnable, closeContextValid: boolean;
 
 function selectProcess(saved: PtrUInt): PtrUInt;
 begin
@@ -81,6 +82,10 @@ end;
 
 function closeChildFD(data: pointer): TError;
 begin
+    closeContextValid := (CurrentProcess^.ProcessID = childID) and
+        (findByID(childID) = CurrentProcess) and (findByName('lifecycle child') = CurrentProcess);
+    kill(childID);
+    proc_yield;
     closeChildFD := eNone;
     inc(fdReleased);
     kfree(void(data));
@@ -102,6 +107,9 @@ begin
         while (PState(@held^.State)^ <> psFinished) and (ticks - start < 1000) do proc_yield;
         asyncRetained := (held^.State = psFinished) and fd_has_async(asyncEntry);
         fd_end_async(asyncEntry);
+        start := ticks;
+        while (PUInt32(@fdReleased)^ = 0) and (ticks - start < 1000) do proc_yield;
+        closedWhileRunnable := PUInt32(@fdReleased)^ = 1;
     end;
 end;
 
@@ -135,6 +143,7 @@ begin
     passed := 0;
     beforeFree := lmm_total_free;
     baseCount := processCount;
+    Assert((baseCount = 1) and (CurrentProcess = IdleProcess), 'idle is the only process at scheduler startup');
     list := DL_New(sizeof(PtrUInt));
     for i := 0 to 79 do begin
         slot := pointer(DL_Add(list));
@@ -162,9 +171,11 @@ begin
     killed := createSuspended('never run', @forbiddenWorker, nil, 1);
     parentID := parent^.ProcessID;
     childID := child^.ProcessID;
+    Assert((childID <> 0) and (parentID <> 0) and (childID <> parentID), 'live process IDs are nonzero and distinct');
     child^.ParentID := parentID;
     asyncRetained := false;
     fdReleased := 0;
+    closedWhileRunnable := false;
     asyncEntry := @PFDTable(child^.FDTable)^.Entries[0];
     asyncEntry^.InUse := true;
     asyncEntry^.FSPrivate := pointer(kalloc(11));
@@ -210,10 +221,11 @@ begin
     Assert((returned = 1) and (exited = 1) and (forbidden = 0), 'return and explicit exit never resume finished processes');
     Assert(woke = 1, 'child completion wakes awaiting parent');
     Assert(cleaned = 1, 'resource callback runs exactly once under reentry');
-    Assert((processCount = baseCount) and (CurrentProcess = IdleProcess), 'reaper removes finished processes and retains system tasks');
+    Assert((processCount = baseCount) and (CurrentProcess = IdleProcess), 'scheduler releases finished processes after switching stacks');
+    Assert((findByID(childID) = nil) and (findByID(parentID) = nil), 'reclaimed PIDs leave the registry');
     Assert(commandValid, 'command arguments and streams installed before execution');
     Assert(sleepValid, 'process sleep uses the programmed PIT rate');
-    Assert(asyncRetained and (fdReleased = 1), 'reaper waits for async FD completion then closes exactly once');
+    Assert(asyncRetained and closedWhileRunnable and closeContextValid and (fdReleased = 1), 'child closes once on its own stack after async completion under runnable load');
     Assert(stringEquals(commandBuffer^.buf, 'scheduled '#10), 'shared ECHO executes through scheduler');
     freeParams(commandParams);
     freeOutBuf(commandBuffer);

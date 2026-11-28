@@ -72,9 +72,6 @@ function  getProcessByIndex(idx : uint32) : PProcessContext;
 { Scheduler - called from context switch ISR }
 function  scheduler_pick_next : PProcessContext;
 
-{ Reap dead processes - called from scheduler }
-procedure reapFinished;
-
 { Init (called from kernel.pas) }
 procedure init;
 
@@ -97,6 +94,8 @@ var
     SchedulerIndex : uint32;
 
 implementation
+
+uses core.rand;
 
 type PProcessSlot = ^PtrUInt;
      PProcessState = ^TProcessState;
@@ -138,43 +137,12 @@ begin
     end;
 end;
 var
-    nextProcessID: uint32;
-    reaperProcess: PProcessContext;
     reapPending: boolean;
 
 procedure requestReap;
 begin
-    { Called with IRQs excluded. Coalesces completed tasks into one worker wake. }
+    { Exit, kill and final FD completion publish work under IRQ exclusion. }
     reapPending := true;
-    if (reaperProcess <> nil) and (reaperProcess^.State = psAwaiting) then
-        reaperProcess^.State := psReady;
-end;
-
-procedure reaperEntry(ctx: PProcessContext);
-var
-    flags: PtrUInt;
-begin
-    while true do begin
-        flags := arch.platform.cpu.lock;
-        reapPending := false;
-        arch.platform.cpu.unlock(flags);
-        reapFinished;
-        flags := arch.platform.cpu.lock;
-        if not reapPending then ctx^.State := psAwaiting;
-        arch.platform.cpu.unlock(flags);
-        proc_await;
-    end;
-end;
-
-function newProcessID: uint32;
-var
-    flags: PtrUInt;
-begin
-    flags := arch.platform.cpu.lock;
-    { IDs are never recycled; reject exhaustion rather than aliasing live IDs. }
-    newProcessID := nextProcessID;
-    if nextProcessID <> 0 then inc(nextProcessID);
-    arch.platform.cpu.unlock(flags);
 end;
 
 { ---- Internal helpers ---- }
@@ -222,6 +190,7 @@ var
     slotPtr  : PProcessSlot;
     stack    : void;
     prio     : uint8;
+    attempt  : uint8;
     savedFlags: PtrUInt;
 begin
     push_trace('proc.mgr.create');
@@ -241,12 +210,6 @@ begin
     end;
 
     { Identity }
-    ctx^.ProcessID := newProcessID;
-    if ctx^.ProcessID = 0 then begin
-        kfree(void(ctx));
-        pop_trace;
-        exit;
-    end;
     copyName(@ctx^.Name[0], name, 32);
     ctx^.ParentID := 0;
     if CurrentProcess <> nil then
@@ -306,6 +269,17 @@ begin
 
     { Add to process table }
     savedFlags := arch.platform.cpu.lock;
+    { Reserve a nonzero random PID atomically with table insertion. }
+    for attempt := 1 to 8 do begin
+        ctx^.ProcessID := core.rand.rand32;
+        if (ctx^.ProcessID <> 0) and (findByID(ctx^.ProcessID) = nil) then break;
+        ctx^.ProcessID := 0;
+    end;
+    if ctx^.ProcessID = 0 then begin
+        arch.platform.cpu.unlock(savedFlags);
+        failProcessCreation(ctx, 'Failed to allocate a unique process ID.');
+        exit;
+    end;
     slotPtr := PProcessSlot(DL_Add(Processes));
     if slotPtr = nil then begin
         arch.platform.cpu.unlock(savedFlags);
@@ -407,7 +381,7 @@ var
 begin
     savedFlags := arch.platform.cpu.lock;
     ctx := findByID(pid);
-    if ctx <> nil then begin
+    if (ctx <> nil) and not ctx^.Finalizing then begin
         ctx^.MsgData := data;
         ctx^.PendingMsg := msg;
         if (ctx^.State = psAwaiting) or
@@ -419,7 +393,6 @@ end;
 procedure terminate(pid : uint32);
 begin
     if pid = 0 then exit;  { Cannot terminate idle }
-    if (reaperProcess <> nil) and (pid = reaperProcess^.ProcessID) then exit;
     sendMessage(pid, smTerminate, nil);
 end;
 
@@ -431,7 +404,7 @@ begin
     if pid = 0 then exit;
     savedFlags := arch.platform.cpu.lock;
     ctx := findByID(pid);
-    if (ctx <> nil) and (ctx <> reaperProcess) then begin
+    if (ctx <> nil) and not ctx^.Finalizing then begin
         ctx^.State := psFinished;
         ctx^.ExitCode := High(uint32);
         requestReap;
@@ -655,36 +628,45 @@ begin
 end;
 
 { ---- Reaping ---- }
-procedure reapFinished;
-var
-    i: sint32;
-    ctx: PProcessContext;
-    savedFlags: PtrUInt;
+{ Run potentially blocking close hooks on the exiting process's own stack,
+  with interrupts enabled. Its application entry point can never resume. }
+procedure finishProcess;
+var ctx: PProcessContext;
 begin
-    { The reaper calls this in process context, never from the timer ISR.
-      Detach under IRQ exclusion before callbacks can re-enter the registry. }
-    i := sint32(DL_Size(Processes)) - 1;
-    while i >= 0 do begin
-        savedFlags := arch.platform.cpu.lock;
+    ctx := CurrentProcess;
+    releaseFileTable(ctx);
+    unbindAllResources(ctx);
+    ctx^.State := psFinished;
+    while true do arch.platform.cpu.idle;
+end;
+
+{ Called by the scheduler with IRQs excluded. Only touch inactive stacks. }
+procedure reapFinished;
+var i: sint32;
+    ctx: PProcessContext;
+begin
+    reapPending := false;
+    for i := sint32(DL_Size(Processes)) - 1 downto 0 do begin
         ctx := getProcessByIndex(uint32(i));
-        if (ctx <> nil) and (ctx <> CurrentProcess) and (ctx^.ProcessID <> 0) and
-           ((ctx^.State = psFinished) or (ctx^.State = psError)) then
-            if not fd_table_begin_close(PFDTable(ctx^.FDTable)) then begin
-                ctx := nil; { final FD completion wakes the reaper }
-            end;
-        if (ctx <> nil) and (ctx <> CurrentProcess) and (ctx^.ProcessID <> 0) and
-           ((ctx^.State = psFinished) or (ctx^.State = psError)) then begin
+        if (ctx = nil) or (ctx = IdleProcess) then continue;
+        if (ctx^.State <> psFinished) and (ctx^.State <> psError) then continue;
+        if ctx = CurrentProcess then begin
+            reapPending := true;
+            continue;
+        end;
+        if ctx^.Finalizing then begin
             DL_Delete(Processes, uint32(i));
-            arch.platform.cpu.unlock(savedFlags);
-            releaseFileTable(ctx);
-            if ctx^.Cwd <> nil then kfree(void(ctx^.Cwd));
-            unbindAllResources(ctx);
-            if ctx^.StackBase <> nil then kfree(ctx^.StackBase);
             if ctx^.ParentID <> 0 then
                 sendMessage(ctx^.ParentID, smChildExited, void(PtrUInt(ctx^.ProcessID)));
+            if ctx^.Cwd <> nil then kfree(void(ctx^.Cwd));
+            kfree(ctx^.StackBase);
             kfree(void(ctx));
-        end else arch.platform.cpu.unlock(savedFlags);
-        dec(i);
+        end else if fd_table_begin_close(PFDTable(ctx^.FDTable)) then begin
+            ctx^.Finalizing := true;
+            ctx^.SavedExceptAddr := nil;
+            ctx^.SavedStack := arch.platform.process.prepare(ctx^.StackBase, PROCESS_STACK_SIZE, @finishProcess);
+            ctx^.State := psReady;
+        end;
     end;
 end;
 
@@ -693,6 +675,7 @@ function scheduler_pick_next : PProcessContext;
 begin
     inc(CurrentProcess^.CpuTicks);
     if (CurrentProcess^.State = psFinished) or (CurrentProcess^.State = psError) then requestReap;
+    if reapPending then reapFinished;
     scheduler_pick_next := proc.scheduler.pickNext(CurrentProcess, IdleProcess,
         DL_Size(Processes), SchedulerIndex, @getProcessByIndex);
 end;
@@ -823,7 +806,6 @@ begin
     push_trace('proc.mgr.init');
     log('INIT BEGIN.');
 
-    nextProcessID := 1;
     fd_set_idle_hook(@requestReap);
     { Create process table }
     Processes := DL_New(SizeOf(PtrUInt));
@@ -845,8 +827,6 @@ begin
     slotPtr^ := PtrUInt(IdleProcess);
     CurrentProcess := IdleProcess;
     reapPending := false;
-    reaperProcess := createInternal('reaper', @reaperEntry, nil, 1, false);
-    if reaperProcess <> nil then reaperProcess^.State := psAwaiting;
 
     log('Idle process created (PID 0).');
 

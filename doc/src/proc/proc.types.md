@@ -36,7 +36,7 @@ TProcessState = (
 );
 ```
 
-Lifecycle state of a process. `psFinished` and `psError` are terminal states; the scheduler's reaper will free the process context on the next scheduling cycle.
+Lifecycle state of a process. `psFinished` and `psError` are terminal states; the scheduler arranges cleanup after outstanding asynchronous file operations finish and releases the context after its final switch.
 
 ### TProcessSysMsg
 
