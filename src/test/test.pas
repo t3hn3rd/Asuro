@@ -40,7 +40,7 @@ uses
     core.ds.lists,
     core.ds.hashmap,
     driver.storage.iorequest, driver.storage.path, driver.storage.fs.mgr,
-    app.diskutil,
+    app.diskutil, app.base64,
     driver.bus.usb.types,
     driver.bus.usb.core,
     driver.bus.usb.uhci,
@@ -97,6 +97,7 @@ begin
     driver.storage.path.UnitTest;
     driver.storage.fs.mgr.UnitTest;
     app.diskutil.UnitTest;
+    app.base64.UnitTest;
     driver.bus.usb.types.UnitTest;
     driver.bus.usb.core.UnitTest;
     driver.bus.usb.uhci.UnitTest;

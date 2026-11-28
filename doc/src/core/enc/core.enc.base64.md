@@ -25,7 +25,7 @@ A 64-element character array containing the standard Base64 alphabet (`A`–`Z`,
 ```pascal
 function b64_encode(src : PuInt8; len : uInt32; out_len : PuInt32) : PuInt8;
 ```
-Encodes `len` bytes from `src` into a heap-allocated Base64 string. If `out_len` is not `nil`, the output length (including the trailing null byte) is written there. Returns `nil` if the output length calculation overflows.
+Encodes `len` bytes from `src` into a heap-allocated Base64 string. If `out_len` is not `nil`, the output length (including line feeds and excluding the terminating NUL) is written there. Returns `nil` if the output length calculation overflows.
 
 ### b64_decode
 ```pascal
@@ -49,8 +49,6 @@ Convenience wrapper: decodes the null-terminated Base64 string `src` and returns
 
 The encoder output includes newlines after every 72 characters. Consumers that do not expect line breaks should strip them or use `b64_encode` directly and handle the output buffer themselves.
 
-The decoder builds a 256-entry decode table on the stack at each call. Unknown characters are mapped to `$80` (the sentinel for "skip"). Padding characters (`=`) are mapped to `0` and their count is tracked to trim the output length.
-
-If the input to `b64_decode` is not a multiple of 4 valid Base64 characters, the function currently enters an unhandled branch (silent error). Callers should validate input length before decoding.
+The decoder accepts complete four-character groups, ignores ASCII whitespace, and permits up to two trailing padding characters. Empty, malformed, or incomplete input returns `nil`. Both routines clear the optional output length on failure. The decoded buffer has an extra terminating NUL after its binary payload.
 
 Both `b64_encode` and `b64_decode` return heap-allocated buffers that must be freed by the caller with `kfree`.

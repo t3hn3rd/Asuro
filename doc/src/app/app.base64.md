@@ -35,6 +35,10 @@ Command entry point. The first parameter selects the operation (`encode` or `dec
 
 Usage: `BASE64 encode <text...>` or `BASE64 decode <base64string>`
 
+For example, `BASE64 encode hello` prints `aGVsbG8=`. The shared test runner checks both this command and multiword encoding with heap-backed arguments.
+
 ## Notes
+
+Malformed Base64 input produces an error on stderr. Encoded output wraps at 72 characters per line.
 
 The encoded or decoded result is heap-allocated by the `core.enc.base64` routines and freed by this unit after writing to the output buffer. Passing an invalid operation string (anything other than `encode` or `decode`) prints usage information to `stderr_buf`.
