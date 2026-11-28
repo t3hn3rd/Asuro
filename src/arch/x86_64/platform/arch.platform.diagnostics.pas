@@ -20,9 +20,14 @@ implementation
 uses debug.early, debug.tracer, arch.x86_64.panic, arch.x86_64.util;
 
 procedure log(tag, message: pchar);
+var flags: PtrUInt;
 begin
+    flags := lockIRQ;
+    debug.early.puts(tag);
+    debug.early.puts(': ');
     debug.early.puts(message);
     debug.early.puts(#13#10);
+    unlockIRQ(flags);
 end;
 
 procedure push_trace(name: pchar);

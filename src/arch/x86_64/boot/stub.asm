@@ -221,6 +221,24 @@ long_entry:
     mov rsp, stack_top
     mov edi, ebp                ; SysV AMD64: RDI=info, RSI=magic
     xor ebp, ebp
+    ; Enable just x87, SSE and AVX when the processor implements XSAVE and
+    ; AVX. Use CPUID's standard-format size for each saved process context.
+    mov eax, 1
+    cpuid
+    and ecx, (1 << 26) | (1 << 28)
+    cmp ecx, (1 << 26) | (1 << 28)
+    jne .fp_ready
+    mov rax, cr4
+    or eax, 1 << 18
+    mov cr4, rax
+    xor ecx, ecx
+    xor edx, edx
+    mov eax, 7
+    xsetbv
+    mov eax, 0xD
+    cpuid
+    mov [rel x64_fp_bytes], ebx
+.fp_ready:
     fninit
     ldmxcsr [rel initial_mxcsr]
     call kmain
@@ -230,6 +248,9 @@ bootstrap_halt:
     jmp bootstrap_halt
 
 section .data align=8
+global x64_fp_bytes
+x64_fp_bytes: dd 512
+align 8
 gdt:
     dq 0
     dq 0x00CF9A000000FFFF      ; 0x08: 32-bit flat code

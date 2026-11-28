@@ -14,6 +14,7 @@ unit arch.x86_64.isr;
 
 interface
 
+function exceptionName(vector: uint64): pchar;
 procedure init;
 procedure UnitTest;
 procedure testFatal(vector: uint32);
@@ -132,6 +133,43 @@ begin
     puts('ASURO x86_64: IDT/TSS ready; DF/NMI/MC emergency stacks installed'#13#10);
 end;
 
+function onStack(frame, bottom, top: PtrUInt): boolean;
+begin
+    onStack := (frame >= bottom) and (frame < top) and
+               (top - frame >= PtrUInt(sizeof(TFrame)));
+end;
+
+function exceptionName(vector: uint64): pchar;
+begin
+    case vector of
+        0: exceptionName := 'divide error';
+        1: exceptionName := 'debug';
+        2: exceptionName := 'NMI';
+        3: exceptionName := 'breakpoint';
+        4: exceptionName := 'overflow';
+        5: exceptionName := 'bound range exceeded';
+        6: exceptionName := 'invalid opcode';
+        7: exceptionName := 'device not available';
+        8: exceptionName := 'double fault';
+        10: exceptionName := 'invalid TSS';
+        11: exceptionName := 'segment not present';
+        12: exceptionName := 'stack-segment fault';
+        13: exceptionName := 'general protection';
+        14: exceptionName := 'page fault';
+        16: exceptionName := 'x87 floating-point exception';
+        17: exceptionName := 'alignment check';
+        18: exceptionName := 'machine check';
+        19: exceptionName := 'SIMD floating-point exception';
+        20: exceptionName := 'virtualization exception';
+        21: exceptionName := 'control protection';
+        28: exceptionName := 'hypervisor injection exception';
+        29: exceptionName := 'VMM communication exception';
+        30: exceptionName := 'security exception';
+    else
+        exceptionName := 'unexpected vector';
+    end;
+end;
+
 procedure dispatch(frame: PFrame); cdecl; [public, alias: 'x64_exception_dispatch'];
 const
     names: array[0..14] of pchar = (
@@ -185,17 +223,7 @@ begin
     end;
     fatalActive := true;
     puts('FATAL x86_64 exception: ');
-    case frame^.vector of
-        0: reason := 'divide error';
-        2: reason := 'NMI';
-        6: reason := 'invalid opcode';
-        8: reason := 'double fault';
-        13: reason := 'general protection';
-        14: reason := 'page fault';
-        18: reason := 'machine check';
-    else
-        reason := 'unexpected vector';
-    end;
+    reason := exceptionName(frame^.vector);
     puts(reason);
     puts(#13#10);
     field('VECTOR', frame^.vector);
@@ -207,12 +235,11 @@ begin
     field('SS', frame^.ss);
     field('CR2', frame^.cr2);
     field('FRAME', PtrUInt(frame));
-    if (PtrUInt(frame) >= PtrUInt(@dfBottom)) and
-       (PtrUInt(frame) + sizeof(TFrame) <= PtrUInt(@dfTop)) then
+    if onStack(PtrUInt(frame), PtrUInt(@dfBottom), PtrUInt(@dfTop)) then
         puts('STACK=double-fault IST1'#13#10);
-    if (PtrUInt(frame) >= PtrUInt(@nmiBottom)) and (PtrUInt(frame) + sizeof(TFrame) <= PtrUInt(@nmiTop)) then
+    if onStack(PtrUInt(frame), PtrUInt(@nmiBottom), PtrUInt(@nmiTop)) then
         puts('STACK=NMI IST2'#13#10);
-    if (PtrUInt(frame) >= PtrUInt(@mcBottom)) and (PtrUInt(frame) + sizeof(TFrame) <= PtrUInt(@mcTop)) then
+    if onStack(PtrUInt(frame), PtrUInt(@mcBottom), PtrUInt(@mcTop)) then
         puts('STACK=machine-check IST3'#13#10);
     if (frame^.vector = 8) and (frame^.rsp = PtrUInt(@kernelBottom)) and
        (frame^.rip = PtrUInt(@overflowPush)) then
@@ -251,6 +278,7 @@ var
 begin
     passed := 0;
     failed := 0;
+    Assert(not onStack(PtrUInt($FFFF800000001000), PtrUInt(@dfBottom), PtrUInt(@dfTop)), 'high process frame outside IST');
     breakpointValid := false;
     expectedTest := 1;
     result := testBreakpoint;

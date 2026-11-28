@@ -12,6 +12,7 @@
 
 bits 64
 extern x64_exception_dispatch
+extern x64_fp_bytes
 extern x64_select_context
 extern bootstrap_halt
 
@@ -61,17 +62,41 @@ common_entry:
     ; All interrupted registers are saved before changing DF or calling Pascal.
     cld
     mov rbx, rsp
-    sub rsp, 528+15
-    and rsp, -16
-    fxsave64 [rsp]
-    mov [rsp+512], rbx
+    mov eax, [rel x64_fp_bytes]
+    sub rsp, rax
+    sub rsp, 64
+    and rsp, -64
+    mov [rsp], rbx
+    cmp eax, 512
+    je .save_fx
+    ; XSAVE writes XSTATE_BV but XRSTOR also checks reserved header bits.
+    lea rdi, [rsp+64+512]
+    xor eax, eax
+    mov ecx, 8
+    rep stosq
+    mov eax, 7
+    xor edx, edx
+    xsave64 [rsp+64]
+    jmp .saved
+.save_fx:
+    fxsave64 [rsp+64]
+.saved:
     mov r12, rsp
     mov rdi, rbx
     call x64_exception_dispatch
     mov rdi, r12
     call x64_select_context
-    fxrstor64 [rax]
-    mov rsp, [rax+512]
+    mov rbx, rax
+    cmp dword [rel x64_fp_bytes], 512
+    je .restore_fx
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [rbx+64]
+    jmp .restored
+.restore_fx:
+    fxrstor64 [rbx+64]
+.restored:
+    mov rsp, [rbx]
     add rsp, 8                  ; captured CR2
     pop r15
     pop r14
@@ -237,6 +262,10 @@ x64_test_context_registers:
     add r14d, 9
     movq xmm15, rsi
     punpcklqdq xmm15, xmm15
+    cmp dword [rel x64_fp_bytes], 512
+    je .seeded
+    vinsertf128 ymm15, ymm15, xmm15, 1
+.seeded:
     mov eax, esi
     inc eax
     mov [rsp+512], eax
@@ -259,6 +288,14 @@ x64_test_context_registers:
     movq rdx, xmm0
     cmp rdx, [rsp+520]
     jne .done
+    cmp dword [rel x64_fp_bytes], 512
+    je .checked
+    vextractf128 xmm0, ymm15, 1
+    movq rdx, xmm0
+    cmp rdx, [rsp+520]
+    jne .done
+    vzeroupper
+.checked:
     fistp dword [rsp+516]
     mov edx, [rsp+512]
     cmp edx, [rsp+516]

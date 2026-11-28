@@ -11,8 +11,8 @@
 // limitations under the License.
 
 { Architecture context mechanism only. Scheduling policy stays in proc.*.
-  A saved context points at an aligned 512-byte FX image followed by the
-  normalized interrupt-frame pointer. Only kernel contexts are supported. }
+  A saved context starts with the interrupt-frame pointer and contains a
+  64-byte-aligned FX or XSAVE image at offset 64. Only kernel contexts are supported. }
 unit arch.x86_64.context;
 
 interface
@@ -36,6 +36,7 @@ procedure UnitTest;
 implementation
 uses proc.types, proc.scheduler, arch.x86_64.util, arch.x86_64.irq, arch.common.legacyirq, memory.heap, debug.early;
 var
+    fpBytes: uint32; external name 'x64_fp_bytes';
     choose: TSelectContext;
     schedulerVector: uint8;
     testProcesses: array[0..2] of PProcessContext;
@@ -57,7 +58,7 @@ var
     frame: PFrame;
 begin
     selectContext := saved;
-    frame := PFrame(PNative(saved + 512)^);
+    frame := PFrame(PNative(saved)^);
     if (frame^.vector = schedulerVector) and assigned(choose) then
         selectContext := choose(saved);
 end;
@@ -68,14 +69,14 @@ var
     frame: PFrame;
 begin
     prepare := 0;
-    if (stack = nil) or (entry = nil) or (bytes < 2048) or
+    if (stack = nil) or (entry = nil) or (bytes < SizeUInt(fpBytes) + sizeof(TFrame) + 256) or
        (PtrUInt(stack) > High(PtrUInt) - bytes) then exit;
     top := (PtrUInt(stack) + bytes) and not PtrUInt(15);
     { SysV entry has RSP mod 16 = 8, as if CALL pushed a return address. }
     top := top - 8;
     PNative(top)^ := PtrUInt(@bootstrap_halt);
     frameAddress := top - sizeof(TFrame);
-    fx := (frameAddress - 528) and not PtrUInt(15);
+    fx := (frameAddress - fpBytes - 64) and not PtrUInt(63);
     zero(pointer(fx), top - fx);
     frame := PFrame(frameAddress);
     frame^.rdi := argument;
@@ -84,9 +85,10 @@ begin
     frame^.ss := $10;
     frame^.flags := $202;
     frame^.rsp := top;
-    PUInt16(fx)^ := $037F; { initial x87 control word; empty tag word }
-    PUInt32(fx + 24)^ := $1F80; { initial MXCSR }
-    PNative(fx + 512)^ := frameAddress;
+    PUInt16(fx + 64)^ := $037F; { initial x87 control word; empty tag word }
+    PUInt32(fx + 64 + 24)^ := $1F80; { initial MXCSR }
+    if fpBytes > 512 then PUInt64(fx + 64 + 512)^ := 3; { x87 and SSE present }
+    PNative(fx)^ := frameAddress;
     prepare := fx;
 end;
 
@@ -148,8 +150,8 @@ var
 begin
     beforeFree := lmm_total_free;
     fakeFrame := PFrame(kalloc(sizeof(TFrame)));
-    fakeContext := kalloc(512 + sizeof(PtrUInt));
-    PNative(PtrUInt(fakeContext) + 512)^ := PtrUInt(fakeFrame);
+    fakeContext := kalloc(sizeof(PtrUInt));
+    PNative(PtrUInt(fakeContext))^ := PtrUInt(fakeFrame);
     setSelector(@testVectorSelect, 64);
     fakeFrame^.vector := 32;
     if selectContext(PtrUInt(fakeContext)) <> PtrUInt(fakeContext) then bootstrap_halt;
@@ -211,6 +213,8 @@ begin
         puts('FAIL: preemptive kernel contexts'#13#10);
         bootstrap_halt;
     end;
+    if fpBytes > 512 then puts('PASS: AVX YMM state survives preemption'#13#10)
+    else puts('SKIP: CPU uses legacy FX state'#13#10);
     puts('PASS: two kernel contexts preserve registers/x87/SSE, allocate and release stacks'#13#10);
 end;
 end.
