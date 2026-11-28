@@ -17,6 +17,7 @@ type
     TDMAReach = (dmaInvalid, dmaDirect, dmaHigh);
 function reach32(address: PtrUInt; bytes: uint32): TDMAReach;
 function allocate(bytes, alignment: uint32; lowOnly: boolean): pointer;
+{$ifdef CPUX86_64}function allocateLowPages(bytes, alignment: uint32): pointer;{$endif}
 function allocateBounce(bytes: uint32): pointer;
 procedure release(buffer: pointer);
 
@@ -58,6 +59,8 @@ var raw, aligned: PtrUInt;
     owner: POwner;
 begin
     allocateLowPages := nil;
+    if (bytes = 0) or (alignment = 0) or (alignment > 4096) or
+       ((alignment and (alignment - 1)) <> 0) then exit;
     pages := (PtrUInt(bytes) + alignment - 1 + sizeof(TOwner) + 4095) div 4096;
     raw := PtrUInt(alloc_low_run(pages));
     if raw = 0 then exit;

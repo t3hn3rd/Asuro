@@ -35,8 +35,8 @@ procedure UnitTest;
 implementation
 
 uses
-    {$ifdef CPUX86_64}arch.x86_64.memory.physical,{$endif}
-    test.harness;
+    {$ifdef CPUX86_64}arch.platform.cpu, arch.x86_64.memory.virtual, arch.x86_64.memory.physical,{$endif}
+    driver.dma, test.harness;
 
 { ========================= Stage 1: Constants & Types ========================= }
 
@@ -493,14 +493,12 @@ begin
                       (address <= limit) and (bytes - 1 <= limit - address);
 end;
 
-function xhci_dma_alloc(bytes, alignment : uint32; limit : uint64) : Pointer;
+function xhci_dma_take_candidate(buffer : Pointer; bytes, alignment : uint32; limit : uint64) : Pointer;
 var
-    buffer : Pointer;
     first : uint64;
     offset : uint32;
 begin
-    xhci_dma_alloc := nil;
-    buffer := kalloc_aligned(bytes, alignment);
+    xhci_dma_take_candidate := nil;
     if buffer <> nil then begin
         first := physicalAddress(PtrUInt(buffer));
         if xhci_dma_range(first, bytes, limit) then begin
@@ -510,30 +508,27 @@ begin
                 inc(offset, 4096);
             end;
             if offset >= bytes then begin
-                xhci_dma_alloc := buffer;
+                xhci_dma_take_candidate := buffer;
                 exit;
             end;
         end;
-        kfree_aligned(buffer);
+        driver.dma.release(buffer);
     end;
     {$ifdef CPUX86_64}
-    if (bytes <= 4096) and (alignment <= 4096) and (limit = $FFFFFFFF) then
-        xhci_dma_alloc := pointer(PtrUInt(arch.x86_64.memory.physical.alloc_page(true)));
+    if limit >= uint64($FFFFFFFF) then
+        xhci_dma_take_candidate := driver.dma.allocateLowPages(bytes, alignment);
     {$endif}
+end;
+
+function xhci_dma_alloc(bytes, alignment : uint32; limit : uint64) : Pointer;
+begin
+    xhci_dma_alloc := xhci_dma_take_candidate(driver.dma.allocate(bytes, alignment, false),
+        bytes, alignment, limit);
 end;
 
 procedure xhci_dma_free(buffer : Pointer);
 begin
-    if buffer = nil then exit;
-    {$ifdef CPUX86_64}
-    { Heap allocations use the high virtual arena. Low fallback pages are
-      returned through their bootstrap identity mapping. }
-    if PtrUInt(buffer) <= $FFFFFFFF then begin
-        arch.x86_64.memory.physical.free_page(PtrUInt(buffer));
-        exit;
-    end;
-    {$endif}
-    kfree_aligned(buffer);
+    driver.dma.release(buffer);
 end;
 
 { Allocate a TRB ring with Link TRB at the last entry.
@@ -2361,9 +2356,39 @@ begin
     xhci_free_ring(ring);
 end;
 
+{$ifdef CPUX86_64}
+procedure testFragmentedDMA64(var context : TTestContext);
+var
+    candidate, replacement : Pointer;
+    address, saved : PtrUInt;
+    first, second : uint64;
+begin
+    { Both pages are entirely test payload. Swapping their owned frames
+      preserves heap ownership while forcing a physical discontinuity. }
+    candidate := driver.dma.allocate(8192, 4096, false);
+    test.harness.Assert(@context, candidate <> nil, 'DMA64 fragmented fixture allocation');
+    if candidate = nil then exit;
+    address := PtrUInt(candidate);
+    if physicalAddress(address + 4096) = physicalAddress(address) + 4096 then begin
+        saved := arch.platform.cpu.lock;
+        if not unmap_page(address, first) then bootstrap_halt;
+        if not unmap_page(address + 4096, second) then bootstrap_halt;
+        if not map_page(address, second, true) then bootstrap_halt;
+        if not map_page(address + 4096, first, true) then bootstrap_halt;
+        arch.platform.cpu.unlock(saved);
+    end;
+    replacement := xhci_dma_take_candidate(candidate, 513 * 8, 64, High(uint64));
+    test.harness.Assert(@context, (replacement <> nil) and ((PtrUInt(replacement) and 63) = 0)
+        and (physicalAddress(PtrUInt(replacement) + 4096) = physicalAddress(PtrUInt(replacement)) + 4096),
+        'DMA64 replaces fragmented scratchpad array with contiguous frames');
+    xhci_dma_free(replacement);
+end;
+{$endif}
+
 procedure UnitTest;
 var
     context : TTestContext;
+    {$ifdef CPUX86_64}ctx: pointer;{$endif}
     trb  : TXHCI_TRB;
     ring : TXHCI_Ring;
     dest : PXHCI_TRB;
@@ -2382,6 +2407,13 @@ begin
 
     test.harness.Assert(@context, xhci_trb_span(@bytes, 4, $FFFE) = 2, 'split at physical 64 KiB boundary');
     {$ifdef CPUX86_64}
+    testFragmentedDMA64(context);
+    ctx := xhci_dma_alloc(513 * 8, 64, $FFFFFFFF);
+    test.harness.Assert(@context, (ctx <> nil) and ((PtrUInt(ctx) and 63) = 0) and
+        xhci_dma_range(physicalAddress(PtrUInt(ctx)), 513 * 8, $FFFFFFFF) and
+        (physicalAddress(PtrUInt(ctx) + 4096) = physicalAddress(PtrUInt(ctx)) + 4096),
+        'multi-page DMA32 scratchpad array is contiguous');
+    xhci_dma_free(ctx);
     bounce := nil;
     bytes[0] := 71;
     bytes[1] := 19;
