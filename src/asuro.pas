@@ -24,7 +24,7 @@ interface
  
 uses
     {$ifdef CPUX86_64}
-    arch.x86_64.boot,
+    arch.x86_64.startup,
     {$endif}
     boot.mgr,
     io.syslog

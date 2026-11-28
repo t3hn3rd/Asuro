@@ -10,7 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-unit arch.x86_64.boot;
+unit arch.x86_64.startup;
 
 interface
 
@@ -58,7 +58,7 @@ uses
     driver.storage.fdtable,
     arch.x86_64.proc.sched,
     proc.mgr,
-    arch.x86_64.context,
+    arch.x86_64.proc.context,
     arch.x86_64.irq,
     memory.heap,
     debug.early,
@@ -241,14 +241,14 @@ begin
     arch.x86_64.irq.init;
     {$ifdef UNIT_TESTS}
     arch.x86_64.irq.UnitTest;
-    arch.x86_64.context.UnitTest;
+    arch.x86_64.proc.context.UnitTest;
     driver.storage.fdtable.UnitTest;
     {$endif}
     proc.mgr.init;
     {$ifdef UNIT_TESTS}
     arch.x86_64.proc.sched.init;
     arch.x86_64.proc.sched.UnitTest;
-    arch.x86_64.context.setSelector(nil, 0);
+    arch.x86_64.proc.context.setSelector(nil, 0);
     {$endif}
     driver.storage.mgr.init;
     driver.storage.vol.mgr.init;

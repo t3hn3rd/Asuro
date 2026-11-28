@@ -21,7 +21,7 @@ procedure testFatal(vector: uint32);
 
 implementation
 
-uses debug.early, arch.x86_64.panic, arch.x86_64.irq, arch.x86_64.context;
+uses debug.early, arch.x86_64.panic, arch.x86_64.irq, arch.x86_64.proc.context;
 
 type
     TGate = packed record

@@ -13,7 +13,7 @@
 unit arch.x86_64.panic;
 
 interface
-uses arch.x86_64.context;
+uses arch.x86_64.proc.context;
 procedure panic(reason, detail: pchar; frame: PFrame);
 
 implementation

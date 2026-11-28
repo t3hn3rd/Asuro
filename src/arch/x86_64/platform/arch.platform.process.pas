@@ -17,11 +17,11 @@ interface
 {$i ../../common/platform.process.inc}
 
 implementation
-uses arch.x86_64.context, arch.x86_64.irq;
+uses arch.x86_64.proc.context, arch.x86_64.irq;
 
 function prepare(stack: pointer; bytes: SizeUInt; entry: pointer): PtrUInt;
 begin
-    prepare := arch.x86_64.context.prepare(stack, bytes, entry, 0);
+    prepare := arch.x86_64.proc.context.prepare(stack, bytes, entry, 0);
 end;
 
 function timerTicks: uint32;

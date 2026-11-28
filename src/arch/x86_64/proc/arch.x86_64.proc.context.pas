@@ -13,7 +13,7 @@
 { Architecture context mechanism only. Scheduling policy stays in proc.*.
   A saved context starts with the interrupt-frame pointer and contains a
   64-byte-aligned FX or XSAVE image at offset 64. Only kernel contexts are supported. }
-unit arch.x86_64.context;
+unit arch.x86_64.proc.context;
 
 interface
 type

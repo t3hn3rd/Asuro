@@ -91,7 +91,7 @@ var
     retained: boolean;
 const marker: pchar = 'trace adapter test';
 begin
-    test.harness.Start(@ctx, 'arch.x86_64.boot');
+    test.harness.Start(@ctx, 'arch.x86_64.startup');
     test.harness.Assert(@ctx, (CurrentProcess <> nil) and (CurrentProcess = IdleProcess),
         'boot graph runs on the original kernel stack');
     test.harness.Finish(@ctx);
