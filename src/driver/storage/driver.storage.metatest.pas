@@ -6,7 +6,7 @@ procedure UnitTest;
 procedure init;
 
 implementation
-uses driver.storage.vfs, driver.storage.fs.mgr, driver.storage.fs.fat32, driver.storage.fs.fat32.core, arch.platform.diagnostics, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
+uses proc.mgr, proc.types, driver.storage.vfs, driver.storage.fs.mgr, driver.storage.fs.fat32, driver.storage.fs.fat32.core, arch.platform.diagnostics, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
      driver.storage.types, driver.storage.mgr, driver.storage.vol.mbr,
      driver.storage.vol.mgr, driver.storage.fs.fat32.types,
      driver.storage.fs.fat32.vol, driver.storage.fs.fat32.labels, core.strings, test.harness;
@@ -50,6 +50,12 @@ procedure completion(error : TError; data : pointer);
 var m : PMock;
 begin m := PMock(data); Inc(m^.Callbacks); m^.Error := error; end;
 
+procedure metadataWaiter(ctx: PProcessContext);
+var status: uint32;
+begin
+    FAT32DeleteFile(PStorage_Volume(ctx^.Local), 'ABSENT.BIN', @status);
+end;
+
 { Only heap-backed synthetic storage is used. Never registers a hardware device,
   never accesses a host/guest disk, and every fake request completes inline. }
 procedure RunTests(scheduled: boolean);
@@ -65,6 +71,30 @@ var
     oldCount, writes, i : uint32;
     err : TError;
     context : TTestContext;
+
+    procedure testKilledWaiter;
+    var volCtx: PFATVolumeCtx;
+        waiter: PProcessContext;
+        attempt, status: uint32;
+    begin
+        if (CurrentProcess = nil) or (CurrentProcess = IdleProcess) then exit;
+        volCtx := FAT32GetVolumeCtx(volume);
+        volCtx^.MetadataBusy := true;
+        waiter := proc.mgr.create('FAT lock waiter', @metadataWaiter, void(volume), 1);
+        test.harness.Assert(@context, waiter <> nil, 'create metadata lock waiter');
+        if waiter <> nil then begin
+            attempt := 0;
+            while (puint8(@volCtx^.MetadataContended)^ = 0) and (attempt < 256) do begin
+                proc_yield;
+                inc(attempt);
+            end;
+            test.harness.Assert(@context, volCtx^.MetadataContended, 'waiter reached held metadata lock');
+            proc.mgr.kill(waiter^.ProcessID);
+        end;
+        volCtx^.MetadataBusy := false;
+        FAT32DeleteFile(volume, 'ABSENT.BIN', @status);
+        test.harness.Assert(@context, status = ord(eFileDoesNotExist), 'metadata lookup completes after killing waiter');
+    end;
 
     procedure TestFATDirectoryErrors;
     var root: PDirectory;
@@ -103,6 +133,7 @@ var
         makeEntry(1, 'TWO     BIN', 4, 0);
         makeEntry(2, 'DIR        ', 5, $10);
         mock^.Data[35 * 512] := $A7;
+        testKilledWaiter;
         beforeWrites := mock^.Writes;
         FAT32RenameFile(volume, 'ONE.BIN', 'two.bin', @status);
         test.harness.Assert(@context, (status = ord(eAlreadyExists)) and (mock^.Writes = beforeWrites),
@@ -193,10 +224,16 @@ var
             test.harness.Assert(@context, error = eNone, 'round-trip create');
             if error = eNone then begin
                 test.harness.Assert(@context, WriteFile(handle, 0, data, 8192) = 8192, 'write across filesystem blocks');
+                if stringEquals(name, 'FAT32') then
+                    test.harness.Assert(@context, driver.storage.vfs.DeleteFile('/__storage_roundtrip__/ROUND.BIN', nil) = eFileInUse,
+                        'unlink rejects dirty writer before close');
                 test.harness.Assert(@context, CloseFile(handle) = eNone, 'close written file');
                 handle := OpenFile('/__storage_roundtrip__/ROUND.BIN', omRead, @error);
                 test.harness.Assert(@context, error = eNone, 'reopen written file');
                 if error = eNone then begin
+                    if stringEquals(name, 'FAT32') then
+                        test.harness.Assert(@context, driver.storage.vfs.DeleteFile('/__storage_roundtrip__/ROUND.BIN', nil) = eFileInUse,
+                            'unlink rejects read-only handle');
                     memset(PtrUInt(data), 0, 8192);
                     test.harness.Assert(@context, ReadFile(handle, 37, data, 4096) = 4096, 'unaligned cross-block read');
                     matches := true;
@@ -208,6 +245,19 @@ var
                 end;
             end;
             if stringEquals(name, 'FAT32') then begin
+                test.harness.Assert(@context, driver.storage.vfs.DeleteFile('/__storage_roundtrip__/ROUND.BIN', nil) = eNone,
+                    'unlink succeeds after last handle closes');
+                for j := 1 to 2 do begin
+                    mock^.FailWrite := mock^.Writes + j;
+                    FAT32CreateDirectory(volume, '/', 'CHILD', $10, @writes);
+                    test.harness.Assert(@context, writes = ord(eIOError), 'mkdir reports child sector failure');
+                    mock^.FailWrite := 0;
+                    FAT32DeleteDir(volume, 'CHILD', @writes);
+                    test.harness.Assert(@context, writes = ord(eDirectoryDoesNotExist),
+                        'failed child initialization leaves name absent');
+                end;
+                FAT32CreateDirectory(volume, '/', 'CHILD', $10, @writes);
+                test.harness.Assert(@context, writes = ord(eNone), 'mkdir succeeds on retry');
                 handle := OpenFile('/__storage_roundtrip__/FAULT.BIN', omCreate, @error);
                 test.harness.Assert(@context, error = eNone, 'open writeback failure fixture');
                 if error = eNone then begin

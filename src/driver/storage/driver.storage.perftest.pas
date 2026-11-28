@@ -93,7 +93,7 @@ begin
     if vc<>nil then begin
         ofi^.Volume := volume; ofi^.VolumeInfo := @vc^.Info; ofi^.ByteSize := 4096;
         ofi^.AllocClusters := 8; ofi^.RunMap.Count := 4; ofi^.RunMap.Capacity := 4;
-        ofi^.RunMap.TotalClusters := 8; ofi^.Exists := true; ofi^.Registered := true; ofi^.DirLoc.Valid := true;
+        ofi^.RunMap.TotalClusters := 8; ofi^.Exists := true; ofi^.IsWriter := true; ofi^.DirLoc.Valid := true;
         ofi^.ScratchSector := puint32(kalloc(512)); ofi^.ScratchSize := 512;
         for i := 0 to 3 do begin
             ofi^.RunMap.Runs[i].StartCluster := 10+i*10;

@@ -76,7 +76,6 @@ const
     FAT_WRITE_PREALLOC_MAX_CLUSTERS = 2048;
     FAT_WRITE_PREALLOC_MIN_CLUSTERS = 64;
     FAT_MAX_IO_SECTORS = 2048 * 2;    
-    FAT_OPEN_HANDLE_SLOTS = 65000;
 type
     TFATCacheLine = record
         SectorIdx : uint32;
@@ -162,13 +161,8 @@ type
         Exists        : boolean;
         FatDirty      : boolean;
         MetaDirty     : boolean;
-        Registered    : boolean;  { true once registered in the volume write-ref table }
-    end;
-
-    TFATWriteRef = record
-        SectorLBA : uint32;
-        EntryIdx  : uint32;
-        Count     : uint32;  { number of write handles with this dir entry open }
+        PrevOpen, NextOpen : PFATOpenFile;
+        IsWriter : boolean;
     end;
 
     TFATTransferMode = (ftmRead, ftmWrite);
@@ -224,7 +218,7 @@ type
     end;
 
     TFATVolumeCtx = record
-        NextMetadataTicket, ServingMetadataTicket: uint32;
+        MetadataBusy, MetadataContended: boolean;
         Cache             : TFATCache;
         Info              : TFATVolumeInfo;
         InfoValid         : boolean;
@@ -234,7 +228,7 @@ type
         HintStamp         : uint32;
         AllocHints        : array[0..FAT_ALLOC_HINT_SLOTS - 1] of TFATAllocHint;
         DirHints          : array[0..FAT_DIR_HINT_SLOTS - 1] of TFATDirHint;
-        WriteRefs         : array[0..FAT_OPEN_HANDLE_SLOTS - 1] of TFATWriteRef;
+        OpenFiles         : PFATOpenFile;
     end;
 
 { Exclusive cluster bound, constrained by both data area and FAT capacity. }

@@ -82,7 +82,7 @@ end;
 function readFat(volume : PStorage_Volume; cluster : uint32; bootRecord : PBootRecord) : uint32; forward;
 function writeFat(volume : PStorage_Volume; cluster : uint32; value : uint32; bootRecord : PBootRecord): TError; forward;
 function fatFreeClusterChain(volume : PStorage_Volume; info : PFATVolumeInfo; startCluster : uint32): TError; forward;
-function fatInitDirectoryCluster(volume : PStorage_Volume; info : PFATVolumeInfo; cluster : uint32; parentCluster : uint32) : boolean; forward;
+function fatInitDirectoryCluster(volume : PStorage_Volume; info : PFATVolumeInfo; cluster : uint32; parentCluster : uint32) : TError; forward;
 
 function isEndOfChain(value : uint32) : boolean;
 begin
@@ -126,61 +126,10 @@ begin
         fatClustersForBytes := (byteCount + bytesPerCluster - 1) div bytesPerCluster;
 end;
 
-{ Register ofi in the volume write-ref table (call once DirLoc is valid). }
-procedure fatRegisterWriteHandle(volCtx : PFATVolumeCtx; ofi : PFATOpenFile);
-var
-    savedIRQ: PtrUInt;
-
-    i        : uint32;
-    freeSlot : sint32;
+function sameEntry(const left, right: TFATDirEntryLocation): boolean;
 begin
-    if (volCtx = nil) or (ofi = nil) or ofi^.Registered then exit;
-    savedIRQ := arch.platform.cpu.lock;
-    freeSlot := -1;
-    for i := 0 to FAT_OPEN_HANDLE_SLOTS - 1 do begin
-        if (volCtx^.WriteRefs[i].Count > 0) and
-           (volCtx^.WriteRefs[i].SectorLBA = ofi^.DirLoc.SectorLBA) and
-           (volCtx^.WriteRefs[i].EntryIdx  = ofi^.DirLoc.EntryIdx) then begin
-            volCtx^.WriteRefs[i].Count := volCtx^.WriteRefs[i].Count + 1;
-            ofi^.Registered := true;
-            arch.platform.cpu.unlock(savedIRQ);
-            exit;
-        end;
-        if (freeSlot < 0) and (volCtx^.WriteRefs[i].Count = 0) then
-            freeSlot := sint32(i);
-    end;
-    if freeSlot >= 0 then begin
-        volCtx^.WriteRefs[uint32(freeSlot)].SectorLBA := ofi^.DirLoc.SectorLBA;
-        volCtx^.WriteRefs[uint32(freeSlot)].EntryIdx  := ofi^.DirLoc.EntryIdx;
-        volCtx^.WriteRefs[uint32(freeSlot)].Count     := 1;
-        ofi^.Registered := true;
-    end;
-    { If all slots are full, Registered stays false → truncation skipped for safety }
-    arch.platform.cpu.unlock(savedIRQ);
-end;
-
-{ Unregister ofi and return the count that was present before decrement. }
-function fatUnregisterWriteHandle(volCtx : PFATVolumeCtx; ofi : PFATOpenFile) : uint32;
-var
-    savedIRQ: PtrUInt;
-
-    i : uint32;
-begin
-    fatUnregisterWriteHandle := 0;
-    if (volCtx = nil) or (ofi = nil) or not ofi^.Registered then exit;
-    savedIRQ := arch.platform.cpu.lock;
-    for i := 0 to FAT_OPEN_HANDLE_SLOTS - 1 do begin
-        if (volCtx^.WriteRefs[i].Count > 0) and
-           (volCtx^.WriteRefs[i].SectorLBA = ofi^.DirLoc.SectorLBA) and
-           (volCtx^.WriteRefs[i].EntryIdx  = ofi^.DirLoc.EntryIdx) then begin
-            fatUnregisterWriteHandle := volCtx^.WriteRefs[i].Count;
-            volCtx^.WriteRefs[i].Count := volCtx^.WriteRefs[i].Count - 1;
-            ofi^.Registered := false;
-            arch.platform.cpu.unlock(savedIRQ);
-            exit;
-        end;
-    end;
-    arch.platform.cpu.unlock(savedIRQ);
+    sameEntry := left.Valid and right.Valid and
+        (left.SectorLBA = right.SectorLBA) and (left.EntryIdx = right.EntryIdx);
 end;
 
 function fatPreallocClusterCount(bytesPerCluster : uint32) : uint32;
@@ -782,26 +731,37 @@ begin
     if FAT32GetVolumeCtx <> ctx then fatCtxFree(ctx);
 end;
 
-{ Task-context metadata transactions span blocking disk I/O. Mask IRQs
-  only to assign a ticket; queued writers yield with interrupts enabled. }
+{ Waiters retain no claim on the volume while they yield. }
 function lockMetadata(volume: PStorage_Volume): PFATVolumeCtx;
 var ctx: PFATVolumeCtx;
     flags: PtrUInt;
-    ticket: uint32;
 begin
     ctx := FAT32GetVolumeCtx(volume);
     lockMetadata := ctx;
     if ctx = nil then exit;
-    flags := arch.platform.cpu.lock;
-    ticket := ctx^.NextMetadataTicket;
-    inc(ctx^.NextMetadataTicket);
-    arch.platform.cpu.unlock(flags);
-    while puint32(@ctx^.ServingMetadataTicket)^ <> ticket do proc_yield;
+    repeat
+        flags := arch.platform.cpu.lock;
+        if not ctx^.MetadataBusy then begin
+            ctx^.MetadataBusy := true;
+            arch.platform.cpu.unlock(flags);
+            exit;
+        end;
+        ctx^.MetadataContended := true;
+        arch.platform.cpu.unlock(flags);
+        proc_yield;
+    until false;
 end;
 
 procedure unlockMetadata(ctx: PFATVolumeCtx);
+var flags: PtrUInt;
+    contended: boolean;
 begin
-    inc(ctx^.ServingMetadataTicket);
+    flags := arch.platform.cpu.lock;
+    contended := ctx^.MetadataContended;
+    ctx^.MetadataContended := false;
+    ctx^.MetadataBusy := false;
+    arch.platform.cpu.unlock(flags);
+    if contended then proc_yield;
 end;
 
 function FAT32GetVolumeInfo(volume : PStorage_Volume) : PFATVolumeInfo;
@@ -1624,9 +1584,7 @@ begin
     if ensureCapacityLocked <> eNone then
         exit;
 
-    { Register as a writer the first time we extend this file (DirLoc is now valid) }
-    if not ofi^.Registered then
-        fatRegisterWriteHandle(FAT32GetVolumeCtx(ofi^.Volume), ofi);
+    ofi^.IsWriter := true;
 
     newEnd := offset + byteCount;
     needClusters := fatClustersForBytes(newEnd, ofi^.VolumeInfo^.BytesPerCluster);
@@ -1773,7 +1731,15 @@ begin
     arch.platform.cpu.unlock(savedIRQ);
 end;
 
-function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
+procedure freeOpenFile(ofi: PFATOpenFile);
+begin
+    runMapFree(ofi^.RunMap);
+    if ofi^.ExtPart <> nil then kfree(void(ofi^.ExtPart));
+    if ofi^.ScratchSector <> nil then kfree(ofi^.ScratchSector);
+    kfree(void(ofi));
+end;
+
+function openFileLocked(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
 var
     ofi           : PFATOpenFile;
     info          : PFATVolumeInfo;
@@ -1784,7 +1750,7 @@ var
     parentCluster : uint32;
 begin
     fileSize := 0;
-    FAT32OpenFile := nil;
+    openFileLocked := nil;
     info := FAT32GetVolumeInfo(volume);
     if info = nil then exit;
 
@@ -1811,7 +1777,7 @@ begin
     if not resolveDirectoryCluster(volume, info, directory, parentCluster) then begin
         if namePart <> nil then kfree(void(namePart));
         if extPart <> nil then kfree(void(extPart));
-        FAT32CloseFile(ofi);
+        freeOpenFile(ofi);
         exit;
     end;
     ofi^.DirLoc.ParentCluster := parentCluster;
@@ -1821,7 +1787,7 @@ begin
         { OOM: cannot probe the directory — fail rather than silently treating an existing file as new }
         if namePart <> nil then kfree(void(namePart));
         if extPart <> nil then kfree(void(extPart));
-        FAT32CloseFile(ofi);
+        freeOpenFile(ofi);
         exit;
     end;
     if sectorBuf <> nil then begin
@@ -1833,7 +1799,7 @@ begin
                 kfree(sectorBuf);
                 if namePart <> nil then kfree(void(namePart));
                 if extPart <> nil then kfree(void(extPart));
-                FAT32CloseFile(ofi);
+                freeOpenFile(ofi);
                 exit;
             end;
             ofi^.AllocClusters := ofi^.RunMap.TotalClusters;
@@ -1844,6 +1810,24 @@ begin
     if namePart <> nil then kfree(void(namePart));
     if extPart <> nil then kfree(void(extPart));
     fileSize := ofi^.ByteSize;
+    openFileLocked := ofi;
+end;
+
+function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
+var mutation: PFATVolumeCtx;
+    ofi: PFATOpenFile;
+begin
+    fileSize := 0;
+    FAT32OpenFile := nil;
+    mutation := lockMetadata(volume);
+    if mutation = nil then exit;
+    ofi := PFATOpenFile(openFileLocked(volume, directory, fileName, fileSize));
+    if ofi <> nil then begin
+        ofi^.NextOpen := mutation^.OpenFiles;
+        if ofi^.NextOpen <> nil then ofi^.NextOpen^.PrevOpen := ofi;
+        mutation^.OpenFiles := ofi;
+    end;
+    unlockMetadata(mutation);
     FAT32OpenFile := ofi;
 end;
 
@@ -1857,26 +1841,28 @@ var
     tailCluster  : uint32;
     nextCluster  : uint32;
     runOff       : uint32;
-    volCtx       : PFATVolumeCtx;
-    oldCount     : uint32;
+    other        : PFATOpenFile;
     isLastWriter : boolean;
     mutation: PFATVolumeCtx;
 begin
     FAT32CloseFile := eNone;
     if ctx = nil then exit;
     ofi := PFATOpenFile(ctx);
-    mutation := nil;
-    if ofi^.Registered or ofi^.FatDirty or ofi^.MetaDirty then
-        mutation := lockMetadata(ofi^.Volume);
+    mutation := lockMetadata(ofi^.Volume);
+    if ofi^.PrevOpen = nil then mutation^.OpenFiles := ofi^.NextOpen
+    else ofi^.PrevOpen^.NextOpen := ofi^.NextOpen;
+    if ofi^.NextOpen <> nil then ofi^.NextOpen^.PrevOpen := ofi^.PrevOpen;
 
-
-    { Determine whether this is the last writer for this file.
-      Unregister unconditionally so the slot is freed even when we skip truncation. }
     isLastWriter := true;
-    if ofi^.Registered then begin
-        volCtx := FAT32GetVolumeCtx(ofi^.Volume);
-        oldCount := fatUnregisterWriteHandle(volCtx, ofi);
-        isLastWriter := (oldCount <= 1);
+    if ofi^.FatDirty then begin
+        other := mutation^.OpenFiles;
+        while other <> nil do begin
+            if other^.IsWriter and sameEntry(other^.DirLoc, ofi^.DirLoc) then begin
+                isLastWriter := false;
+                break;
+            end;
+            other := other^.NextOpen;
+        end;
     end;
 
     { Truncate pre-allocated tail clusters back to ByteSize before flushing.
@@ -1941,13 +1927,8 @@ begin
         end;
     end;
 
-    if mutation <> nil then unlockMetadata(mutation);
-    runMapFree(ofi^.RunMap);
-    if ofi^.ExtPart <> nil then
-        kfree(void(ofi^.ExtPart));
-    if ofi^.ScratchSector <> nil then
-        kfree(ofi^.ScratchSector);
-    kfree(void(ofi));
+    unlockMetadata(mutation);
+    freeOpenFile(ofi);
 end;
 
 procedure fatFreeGenericEntries(entries : PLinkedListBase);
@@ -2102,17 +2083,20 @@ begin
     statusOut := eNone;
 end;
 
-function fatInitDirectoryCluster(volume : PStorage_Volume; info : PFATVolumeInfo; cluster : uint32; parentCluster : uint32) : boolean;
+function fatInitDirectoryCluster(volume : PStorage_Volume; info : PFATVolumeInfo; cluster : uint32; parentCluster : uint32) : TError;
 var
     buffer   : puint32;
     ds       : uint32;
     clusterLBA : uint32;
     dir      : PDirectory;
 begin
-    fatInitDirectoryCluster := false;
+    fatInitDirectoryCluster := eInvalidArgument;
     if (volume = nil) or (info = nil) or (cluster < 2) then exit;
     buffer := puint32(kalloc(info^.BootRecord.sectorSize));
-    if buffer = nil then exit;
+    if buffer = nil then begin
+        fatInitDirectoryCluster := eOutOfMemory;
+        exit;
+    end;
     clusterLBA := FAT32ClusterToLBA(info, cluster);
 
     for ds := 0 to info^.BootRecord.spc - 1 do begin
@@ -2142,11 +2126,11 @@ begin
             dir^.attributes := $10;
             setDirFirstCluster(dir, parentCluster);
         end;
-        driver.storage.mgr.storage_write(volume^.device, clusterLBA + ds, 1, buffer);
+        fatInitDirectoryCluster := storage_write(volume^.device, clusterLBA + ds, 1, buffer);
+        if fatInitDirectoryCluster <> eNone then break;
     end;
 
     kfree(buffer);
-    fatInitDirectoryCluster := true;
 end;
 
 function FAT32ReadDirectory(volume : PStorage_Volume; directory : pchar; statusOut : puint32) : PLinkedListBase;
@@ -2343,10 +2327,10 @@ begin
         if extPart <> nil then kfree(void(extPart));
         exit;
     end;
-    if not fatInitDirectoryCluster(volume, info, cluster, parentCluster) then begin
-        { OOM in fatInitDirectoryCluster: free the allocated cluster and bail out }
+    lookupError := fatInitDirectoryCluster(volume, info, cluster, parentCluster);
+    if lookupError <> eNone then begin
         fatFreeClusterChain(volume, info, cluster);
-        if statusOut <> nil then statusOut^ := ord(eOutOfMemory);
+        if statusOut <> nil then statusOut^ := ord(lookupError);
         kfree(sectorBuf);
         if namePart <> nil then kfree(void(namePart));
         if extPart <> nil then kfree(void(extPart));
@@ -2388,9 +2372,19 @@ function unlinkEntry(volume: PStorage_Volume; info: PFATVolumeInfo; parent: uint
     var loc: TFATDirEntryLocation; sector: puint32): TError;
 var entry: PDirectory;
     first: uint32;
+    ofi: PFATOpenFile;
 begin
     entry := @PDirectory(sector)[loc.EntryIdx];
     first := dirFirstCluster(entry);
+    ofi := FAT32GetVolumeCtx(volume)^.OpenFiles;
+    while ofi <> nil do begin
+        if sameEntry(ofi^.DirLoc, loc) or (((entry^.attributes and $10) <> 0) and
+            (ofi^.DirLoc.ParentCluster = first)) then begin
+            unlinkEntry := eFileInUse;
+            exit;
+        end;
+        ofi := ofi^.NextOpen;
+    end;
     entry^.fileName[0] := char($E5);
     unlinkEntry := storage_write(volume^.device, loc.SectorLBA, 1, sector);
     if unlinkEntry <> eNone then exit;
