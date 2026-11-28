@@ -57,3 +57,5 @@ The x86-64 driver maps the adapter registers through the platform memory interfa
 
 The `E1000` command prints the RX and TX descriptor ring bases as virtual
 addresses, using the full pointer width of the running kernel.
+
+For an I/O BAR, the driver selects the register at the base port and transfers its 32-bit value at base + 4. Interrupt exclusion protects each index/data pair. Without an EEPROM the driver reads the MAC from RAL0 and RAH0 through the same register interface. The shared test runner checks both operations with simulated ports.
