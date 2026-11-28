@@ -20,3 +20,5 @@ that rate from the CPUID crystal ratio or a bounded PIT channel 2 measurement.
 Opening the window reads the cached result. The scheduler uses PIT channel 0.
 
 The boot graph runs on the original kernel stack. Device interrupts are enabled during device discovery. The kernel installs the normal process selector after the graph returns, then enters the idle loop. Test builds temporarily exercise context switching in an isolated early lifecycle test.
+
+Both architectures register FlatFS and the `STORMETA` console command through `boot.services`. The native complex suite invokes the registered command and checks that the filesystem registry recognizes a formatted, memory-backed FlatFS partition. FlatFS requires 512-byte logical sectors.

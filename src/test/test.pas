@@ -217,12 +217,16 @@ end;
 
 {$ifdef SCHEDULED_STORAGE_TESTS}
 procedure runStorageTests(ctx: PProcessContext);
+{$ifdef UNIT_TESTS_COMPLEX}var commandContext: TTestContext;{$endif}
 begin
     {$ifdef ASURO_TEST_STORAGE}
     arch.x86_64.regression.validateStorage;
     {$endif}
     {$ifdef UNIT_TESTS_COMPLEX}
-    driver.storage.metatest.UnitTest;
+    test.harness.Start(@commandContext, 'storage.commands');
+    test.harness.Assert(@commandContext, commandPrints('STORMETA', 'results written to serial log'),
+                        'registered STORMETA command runs the storage metadata suite');
+    test.harness.Finish(@commandContext);
     arch.x86_64.test.storage.run;
     {$endif}
     finish;

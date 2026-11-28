@@ -125,6 +125,7 @@ begin
       The remaining device services use the same phase graph as i386. }
     boot.services.registerDevices;
     boot.mgr.registerBoot('driver.storage.mgr', nil, 'Storage manager ready', nil);
+    boot.mgr.registerBoot('driver.storage.fs.mgr', nil, 'Filesystem manager ready', nil);
     boot.mgr.registerBoot('io.syslog', nil, 'Early serial ready', nil);
     boot.mgr.registerBoot('driver.video.bga', @driver.video.bga.init, 'Display adapter', BOOT_MGR_BARRIER_EARLY);
     boot.mgr.registerBoot('driver.bus.usb.core', @driver.bus.usb.core.init, 'USB core', BOOT_MGR_BARRIER_EARLY);

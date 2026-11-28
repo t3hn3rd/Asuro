@@ -28,7 +28,6 @@ uses
     driver.hid.usb.mouse,
     driver.hid.ps2.keyboard, driver.hid.ps2.mouse,
     driver.storage.ctl.usb,
-    driver.storage.metatest,
     driver.storage.bench,
     driver.mgr,
     driver.bus.pci,
@@ -36,7 +35,6 @@ uses
     driver.storage.mgr,
     driver.storage.vfs,
     driver.storage.vol.mgr,
-    driver.storage.fs.flatfs,
     driver.storage.fs.iso9660,
     driver.storage.fs.ext2,
     driver.storage.fs.fat32,
@@ -92,7 +90,6 @@ initialization
     boot.mgr.registerBoot('driver.video_late', @lateInit, 'Video Driver Late Initialization', 'driver.video.*');
     driver.video.lvgl.onDebugToggle := @app.uidebug.toggle;
     driver.hid.usb.keyboard.onAttach := @driver.hid.ps2.keyboard.disable;
-    boot.mgr.registerBoot('driver.storage.metatest', @driver.storage.metatest.init, 'Storage Metadata Tests', BOOT_MGR_BARRIER_MID);
     boot.mgr.registerBoot('driver.mgr', @driver.mgr.init, 'Driver Manager Initialization', BOOT_MGR_BARRIER_MID);
     boot.mgr.registerBoot('driver.bus.pci', @driver.bus.pci.Init, 'PCI Bus Driver', BOOT_MGR_BARRIER_BUS_LATE);
     boot.mgr.registerBoot('driver.storage.ctl.ahci', @driver.storage.ctl.ahci.init, 'AHCI Controller', 'driver.storage.fs.*');
@@ -100,7 +97,6 @@ initialization
     boot.mgr.registerBoot('driver.storage.vfs', @driver.storage.vfs.init, 'Virtual File System', BOOT_MGR_BARRIER_STORAGE);
     boot.mgr.registerBoot('driver.storage.vol.mount', @driver.storage.vfs.auto_mount_volumes, 'Mount Storage Volumes', BOOT_MGR_BARRIER_LATE);
     boot.mgr.registerBoot('driver.storage.vol.mgr', @driver.storage.vol.mgr.init, 'Volume Manager', 'driver.storage.mgr*');
-    boot.mgr.registerBoot('driver.storage.fs.flatfs', @driver.storage.fs.flatfs.init, 'FlatFS Filesystem', 'driver.storage.fs.mgr');
     boot.mgr.registerBoot('driver.storage.fs.iso9660', @driver.storage.fs.iso9660.Init, 'IS9660 File System', 'driver.storage.fs.mgr');
     boot.mgr.registerBoot('driver.storage.fs.ext2',@driver.storage.fs.ext2.init,'Ext2 Filesystem','driver.storage.fs.mgr');
     boot.mgr.registerBoot('driver.storage.ext2.worker',@driver.storage.fs.ext2.StartWorker,'Ext2 I/O Worker','proc.mgr');

@@ -564,15 +564,13 @@ end;
 procedure detect_volumes(disk : PStorage_Device);
 var
     buffer : puint32;
-    bufSize : uint32;
     volume : PStorage_volume;
 begin
     push_trace('driver.storage.fs.flatfs.detectVolumes()');
 
-    bufSize := disk^.sectorSize;
-    if bufSize < 512 then bufSize := 512;
-    buffer := puint32(kalloc(bufSize));
-    memset(PtrUInt(buffer), 0, bufSize);
+    if disk^.sectorSize <> 512 then exit;
+    buffer := puint32(kalloc(512));
+    memset(PtrUInt(buffer), 0, 512);
 
     if disk^.dispatchRead = nil then begin
         io.syslog.writestringln('FlatFS: detect_volumes: device has no read dispatch.');
@@ -735,7 +733,6 @@ end;
 function identify_volume(volume : PStorage_Volume) : boolean;
 var
     buffer   : puint32;
-    bufSize  : uint32;
     mbr      : PMaster_Boot_Record;
     freeMbr  : boolean;
     slot     : sint32;
@@ -743,7 +740,7 @@ var
 begin
     push_trace('driver.storage.fs.flatfs.identify_volume');
     identify_volume := false;
-    if volume^.device^.dispatchRead = nil then exit;
+    if (volume^.device^.sectorSize <> 512) or (volume^.device^.dispatchRead = nil) then exit;
 
     mbr := driver.storage.mgr.get_cached_mbr(volume^.device);
     freeMbr := false;
@@ -766,10 +763,8 @@ begin
         end;
     end;
 
-    bufSize := volume^.device^.sectorSize;
-    if bufSize < 512 then bufSize := 512;
-    buffer := puint32(kalloc(bufSize));
-    memset(PtrUInt(buffer), 0, bufSize);
+    buffer := puint32(kalloc(512));
+    memset(PtrUInt(buffer), 0, 512);
 
     driver.storage.mgr.storage_read(volume^.device, volume^.sectorStart, 1, buffer);
 

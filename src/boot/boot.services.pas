@@ -18,7 +18,7 @@ procedure registerDevices;
 implementation
 uses boot.mgr, driver.net, driver.hid.ps2.keyboard, driver.hid.ps2.mouse,
      driver.hid.usb.keyboard, driver.hid.usb.mouse, driver.storage.ctl.usb,
-     driver.storage.bench, driver.storage.perftest;
+     driver.storage.bench, driver.storage.perftest, driver.storage.metatest, driver.storage.fs.flatfs;
 
 procedure registerDevices;
 begin
@@ -29,6 +29,8 @@ begin
     boot.mgr.registerBoot('driver.hid.usb.mouse', @driver.hid.usb.mouse.init, 'USB Mouse Driver', BOOT_MGR_BARRIER_DEVICE);
     boot.mgr.registerBoot('driver.storage.ctl.usb', @driver.storage.ctl.usb.init, 'USB Mass Storage Driver', BOOT_MGR_BARRIER_DEVICE);
     boot.mgr.registerBoot('driver.storage.perftest', @driver.storage.perftest.init, 'Storage Performance Tests', BOOT_MGR_BARRIER_MID);
+    boot.mgr.registerBoot('driver.storage.metatest', @driver.storage.metatest.init, 'Storage Metadata Tests', BOOT_MGR_BARRIER_MID);
+    boot.mgr.registerBoot('driver.storage.fs.flatfs', @driver.storage.fs.flatfs.init, 'FlatFS Filesystem', 'driver.storage.fs.mgr');
     boot.mgr.registerBoot('driver.storage.bench', @driver.storage.bench.init, 'Storage Benchmark', BOOT_MGR_BARRIER_LATE);
 end;
 

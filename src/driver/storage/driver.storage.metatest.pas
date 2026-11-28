@@ -172,6 +172,29 @@ var
         FAT32ReleaseVolumeCtx(volume);
     end;
 
+    procedure TestFlatFSProbe;
+    var fs: PFilesystem;
+    begin
+        fs := find_filesystem_by_id($02);
+        test.harness.Assert(@context, fs <> nil, 'FlatFS registered at boot');
+        if fs = nil then exit;
+        memset(PtrUInt(volume), 0, sizeof(TStorage_Volume));
+        volume^.device := device;
+        volume^.sectorStart := 1;
+        volume^.sectorCount := 256;
+        volume^.sectorSize := 512;
+        test.harness.Assert(@context, fs^.createCallback(volume, 256, 1, nil) = eNone,
+                            'format memory-backed FlatFS partition');
+        probe_volume(volume);
+        test.harness.Assert(@context, volume^.filesystem = fs, 'registry recognizes formatted FlatFS partition');
+        device^.sectorSize := 4096;
+        mock^.MaxReadSectors := 0;
+        fs^.detectCallback(device);
+        test.harness.Assert(@context, not fs^.identifyCallback(volume) and (mock^.MaxReadSectors = 0),
+                            'FlatFS rejects unsupported sector sizes before reading');
+        device^.sectorSize := 512;
+    end;
+
     procedure FileRoundTrip(name: pchar);
     var
         fs, sourceFS: PFilesystem;
@@ -483,6 +506,7 @@ begin
         TestFATDirectoryErrors;
         FileRoundTrip('FAT32');
         FileRoundTrip('EXT2');
+        TestFlatFSProbe;
     end else test.harness.Assert(@context, false,'allocate multi-batch FAT fixture');
     kfree(device^.cachedMBR); CFIFO_Free(device^.requestQueue);
     kfree(void(mock^.Data)); kfree(void(mock)); kfree(void(volume)); kfree(void(device)); kfree(void(br));
