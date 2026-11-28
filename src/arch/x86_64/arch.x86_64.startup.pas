@@ -20,41 +20,9 @@ implementation
 
 uses
     {$if defined(ASURO_TEST_STORAGE) and not defined(UNIT_TESTS)}arch.x86_64.regression,{$endif}
-    app.mgr, app.bsod, app.divzero,
-    driver.net, app.wasm.runner,
-    driver.hid.ps2.keyboard, driver.hid.ps2.mouse,
-    driver.video.desktop, driver.timer.rtc, svc.gfxd, app.uidebug,
-    driver.video.lvgl,
-    driver.video.bga, driver.video, driver.video.gpu, driver.video.doublebuffer,
-    core.gfx.color, arch.platform.cpu, arch.platform.memory,
-    proc.types,
-    driver.hid.usb.keyboard,
-    driver.hid.usb.mouse,
-    driver.storage.ctl.usb,
-    driver.bus.usb.types,
-    driver.bus.usb.core,
-    driver.bus.usb.hub,
-    driver.bus.usb.uhci, driver.bus.usb.ehci,
-    driver.bus.usb.ohci,
-    driver.bus.usb.xhci,
-    driver.storage.metatest,
-    driver.storage.bench, driver.storage.perftest,
-    driver.storage.types,
-    arch.common.legacyirq,
-    driver.mgr,
-    driver.bus.pci,
-    driver.storage.ctl.ahci,
-    driver.storage.fs.fat32,
-    driver.storage.fs.ext2,
-    driver.storage.vfs,
-    driver.storage.mgr,
-    driver.storage.vol.mgr,
-    driver.storage.fs.iso9660,
-    io.syslog,
-    driver.io.serial,
-    debug.tracer,
-    driver.storage.fs.mgr,
-    io.stdio, io.console.commands,
+    app.wasm.runner, driver.timer.rtc, driver.video.lvgl, driver.video,
+    driver.video.doublebuffer, core.gfx.color, arch.platform.cpu, arch.platform.memory,
+    proc.types, arch.common.legacyirq, io.syslog, driver.io.serial,
     driver.storage.fdtable,
     arch.x86_64.proc.sched,
     proc.mgr,
@@ -79,11 +47,13 @@ asm
     and eax, 1
 end;
 
-procedure init_video(info: Pmultiboot_info_t);
+procedure init_video;
 var
+    info: Pmultiboot_info_t;
     framebuffer: pointer;
     bytes: SizeUInt;
 begin
+    info := boot.multiboot.multibootinfo;
     if (info^.flags and (1 shl 12) = 0) or
        (info^.framebuffer_bpp <> 32) or
        (info^.framebuffer_width = 0) or (info^.framebuffer_height = 0) or
@@ -97,8 +67,6 @@ begin
         puts('FAIL: boot framebuffer mapping'#13#10);
         exit;
     end;
-    driver.video.gpu.init;
-    driver.video.init;
     driver.video.doublebuffer.init(@driver.video.register);
     driver.video.reinit(PtrUInt(framebuffer), info^.framebuffer_width,
         info^.framebuffer_height, info^.framebuffer_pitch, info^.framebuffer_bpp);
@@ -108,38 +76,6 @@ begin
     driver.video.lvgl.lvgl_handler;
     driver.video.Flush;
     puts('PASS: native framebuffer and double buffer initialized'#13#10);
-end;
-
-procedure init_usb_hosts;
-begin
-    driver.bus.usb.uhci.load;
-    driver.bus.usb.ehci.load;
-    driver.bus.usb.ohci.load;
-    driver.bus.usb.xhci.load;
-end;
-
-procedure registerNativeServices;
-begin
-    driver.hid.usb.keyboard.onAttach := @driver.hid.ps2.keyboard.disable;
-    { Early CPU, memory and framebuffer setup precedes the shared boot graph.
-      The remaining device services use the same phase graph as i386. }
-    boot.services.registerDevices;
-    boot.mgr.registerBoot('driver.storage.mgr', nil, 'Storage manager ready', nil);
-    boot.mgr.registerBoot('driver.storage.fs.mgr', nil, 'Filesystem manager ready', nil);
-    boot.mgr.registerBoot('io.syslog', nil, 'Early serial ready', nil);
-    boot.mgr.registerBoot('driver.video.bga', @driver.video.bga.init, 'Display adapter', BOOT_MGR_BARRIER_EARLY);
-    boot.mgr.registerBoot('driver.bus.usb.core', @driver.bus.usb.core.init, 'USB core', BOOT_MGR_BARRIER_EARLY);
-    boot.mgr.registerBoot('driver.bus.usb.hub', @driver.bus.usb.hub.init, 'USB hubs', 'driver.bus.usb.core');
-    boot.mgr.registerBoot('driver.bus.pci', @driver.bus.pci.init, 'PCI devices', BOOT_MGR_BARRIER_BUS_LATE);
-    boot.mgr.registerBoot('driver.storage.vol.mount', @driver.storage.vfs.auto_mount_volumes, 'Mount volumes', 'driver.bus.pci');
-    boot.mgr.registerBoot('driver.bus.usb.hosts', @init_usb_hosts, 'USB host controllers', 'driver.bus.pci');
-    boot.mgr.registerBoot('driver.timer.rtc', @driver.timer.rtc.init, 'Real time clock', 'driver.bus.usb.hosts');
-end;
-
-procedure initDesktop;
-begin
-    driver.video.lvgl.onDebugToggle := @app.uidebug.toggle;
-    driver.video.desktop.init;
 end;
 
 procedure finishDesktop;
@@ -158,7 +94,6 @@ begin
     {$ifdef ASURO_TEST_DF}
     arch.x86_64.isr.testFatal(8);
     {$endif}
-    svc.gfxd.init;
 end;
 
 {$if defined(ASURO_TEST_STORAGE) and not defined(UNIT_TESTS)}
@@ -170,18 +105,32 @@ end;
 
 procedure finish_boot;
 begin
-    registerNativeServices;
-    {$ifndef TEST_ONLY}
-    boot.mgr.registerBoot('driver.video.desktop', @initDesktop, 'Desktop', 'boot.splash.teardown');
-    boot.mgr.registerBoot('app.mgr', @app.mgr.init, 'Applications', 'driver.video.desktop');
-    boot.mgr.registerBoot('svc.gfxd', @finishDesktop, 'Graphics service', 'app.mgr');
-    {$endif}
     if not boot.mgr.runChecked then begin
         puts('FAIL: unresolved native boot dependency'#13#10);
         bootstrap_halt;
     end;
     {$ifndef TEST_ONLY}
+    finishDesktop;
     puts('ASURO x86_64: desktop ready'#13#10);
+    {$endif}
+end;
+
+procedure initProcesses;
+{$ifdef UNIT_TESTS}
+var flags: PtrUInt;
+    masterMask, slaveMask: uint8;
+{$endif}
+begin
+    proc.mgr.init;
+    {$ifdef UNIT_TESTS}
+    flags := arch.platform.cpu.lock;
+    masterMask := arch.platform.cpu.inb($21);
+    slaveMask := arch.platform.cpu.inb($A1);
+    arch.x86_64.proc.sched.init;
+    arch.x86_64.proc.sched.UnitTest;
+    arch.x86_64.proc.context.setSelector(nil, 0);
+    arch.common.legacyirq.masks(masterMask, slaveMask);
+    arch.platform.cpu.unlock(flags);
     {$endif}
 end;
 
@@ -232,12 +181,6 @@ begin
     {$ifdef UNIT_TESTS}
     memory.heap.UnitTest;
     {$endif}
-    driver.storage.fs.mgr.init;
-    io.stdio.init;
-    io.console.commands.init;
-    debug.tracer.init;
-    app.bsod.init;
-    app.divzero.init;
     arch.platform.cpu.initCPUClock;
     arch.x86_64.irq.init;
     {$ifdef UNIT_TESTS}
@@ -245,23 +188,6 @@ begin
     arch.x86_64.proc.context.UnitTest;
     driver.storage.fdtable.UnitTest;
     {$endif}
-    proc.mgr.init;
-    {$ifdef UNIT_TESTS}
-    arch.x86_64.proc.sched.init;
-    arch.x86_64.proc.sched.UnitTest;
-    arch.x86_64.proc.context.setSelector(nil, 0);
-    {$endif}
-    driver.storage.mgr.init;
-    driver.storage.vol.mgr.init;
-    driver.storage.fs.iso9660.init;
-    driver.storage.fs.ext2.init;
-    driver.storage.fs.fat32.init;
-    driver.storage.fs.ext2.StartWorker;
-    driver.storage.vfs.init;
-    driver.storage.vfs.auto_mount_volumes;
-    init_video(Pmultiboot_info_t(info));
-    driver.mgr.init;
-    driver.storage.ctl.ahci.init;
     { Device initialization needs IRQ delivery. Install the process selector
       only after the boot graph returns, just as i386 does. }
     arch.common.legacyirq.masks($FE, $FF);
@@ -291,5 +217,9 @@ end;
 
 initialization
     inc(initializationCount);
+    boot.mgr.registerBoot('memory.heap', nil, 'Heap ready', BOOT_MGR_BARRIER_EARLY);
+    boot.mgr.registerBoot('io.syslog', nil, 'Early serial ready', nil);
+    boot.mgr.registerBoot('driver.timer.rtc', @driver.timer.rtc.init, 'Real Time Clock Driver', BOOT_MGR_BARRIER_EARLY);
 
+    boot.services.registerServices(@init_video, @initProcesses);
 end.

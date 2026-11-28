@@ -18,7 +18,7 @@
 	@author(Kieron Morris <kjm@kieronmorris.me>)
 }
 unit driver.bus.usb;
-{$DEFINE NOT_DANGLING} { Selected by i386 startup; requires the i386 platform. }
+{$DEFINE NOT_DANGLING} { Selected by the shared boot services. }
 
 interface
 
@@ -28,9 +28,6 @@ uses
     io.syslog,
     driver.bus.pci,
     driver.types,
-    arch.x86.memory.physical,
-    arch.x86.memory.virtual,
-    core.util, arch.x86.util,
     driver.mgr,
     driver.bus.usb.types,
     driver.bus.usb.core,
@@ -47,28 +44,28 @@ implementation
 function loadXHCI(ptr : void) : boolean;
 begin
     push_trace('USB.loadXHCI');
-    loadXHCI:= driver.bus.usb.xhci.load;
+    loadXHCI:= driver.bus.usb.xhci.load(PPCI_Device(ptr)^);
     pop_trace;
 end;
 
 function loadEHCI(ptr : void) : boolean;
 begin
     push_trace('USB.loadEHCI');
-    loadEHCI:= driver.bus.usb.ehci.load;
+    loadEHCI:= driver.bus.usb.ehci.load(PPCI_Device(ptr)^);
     pop_trace;
 end;
 
 function loadOHCI(ptr : void) : boolean;
 begin
     push_trace('USB.loadOHCI');
-    loadOHCI:= driver.bus.usb.ohci.load;
+    loadOHCI:= driver.bus.usb.ohci.load(PPCI_Device(ptr)^);
     pop_trace;
 end;
 
 function loadUHCI(ptr : void) : boolean;
 begin
     push_trace('USB.loadUHCI');
-    loadUHCI:= driver.bus.usb.uhci.load;
+    loadUHCI:= driver.bus.usb.uhci.load(PPCI_Device(ptr)^);
     pop_trace;
 end;
 

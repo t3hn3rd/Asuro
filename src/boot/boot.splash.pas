@@ -249,7 +249,7 @@ end;
 
 Initialization
     {$ifdef CPUX86_64}
-    boot.mgr.registerBoot('boot.splash', @init, 'Boot Splash Screen', BOOT_MGR_BARRIER_IMMEDIATE);
+    boot.mgr.registerBoot('boot.splash', @init, 'Boot Splash Screen', 'driver.video_late');
     {$else}
     boot.mgr.registerBoot('boot.splash', @init, 'Boot Splash Screen', 'core.panic');
     {$endif}

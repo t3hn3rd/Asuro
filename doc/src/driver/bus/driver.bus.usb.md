@@ -4,9 +4,9 @@ USB bus entry point and host controller driver registration.
 
 ## Overview
 
-This unit is the top-level initialiser for the USB subsystem. It initialises the USB core and hub driver, then registers four host controller drivers with `driver.mgr` — one for each supported USB host controller standard. Each registration uses PCI class `$0C` (Serial Bus), subclass `$03` (USB), with the programming interface byte distinguishing the controller type.
+This unit is the top-level initialiser for the USB subsystem. It initialises the USB core and hub driver, then registers four host controller drivers with `driver.mgr` â€” one for each supported USB host controller standard. Both kernel targets use the same registrations. Each load callback initializes the PCI function supplied by the driver manager, so discovering another controller preserves earlier instances. Each registration uses PCI class `$0C` (Serial Bus), subclass `$03` (USB), with the programming interface byte distinguishing the controller type.
 
-HID class drivers (keyboard, mouse) and the USB mass storage class driver are no longer initialised by this unit — they self-register with `boot.mgr` at the `device` barrier and run after the `bus` phase completes.
+HID class drivers (keyboard, mouse) and the USB mass storage class driver are no longer initialised by this unit â€” they self-register with `boot.mgr` at the `device` barrier and run after the `bus` phase completes.
 
 ## Boot Registration
 

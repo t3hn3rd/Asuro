@@ -34,7 +34,8 @@ procedure runAllTests();
 implementation
 
 uses
-    {$ifdef SCHEDULED_STORAGE_TESTS}proc.mgr, proc.types, arch.platform.diagnostics,{$endif}
+    proc.mgr,
+    {$ifdef SCHEDULED_STORAGE_TESTS}proc.types, arch.platform.diagnostics,{$endif}
     {$IFDEF TEST_ONLY}
     arch.common.power,
     {$ENDIF}
@@ -160,6 +161,10 @@ begin
     core.ds.lifo.UnitTest;
     core.ds.circ.UnitTest;
     {$ifdef UNIT_TESTS}
+    test.harness.Start(@ctx, 'boot.services');
+    test.harness.Assert(@ctx, (findCommand('PS') <> nil) and (proc.mgr.findByName('gfxd') <> nil),
+                        'application commands and graphics process are ready during late boot');
+    test.harness.Finish(@ctx);
     test.harness.Start(@ctx, 'io.console.commands');
     test.harness.Assert(@ctx, commandPrints('VERSION', 'Asuro Version:'), 'VERSION output');
     test.harness.Assert(@ctx, stringContains(core.version.NASM_VERSION, '.') and
@@ -242,7 +247,7 @@ end;
 initialization
     {$IFDEF UNIT_TESTS}
         boot.mgr.registerBoot('asuro.test.init', @init, 'Initialize Test Framework', BOOT_MGR_BARRIER_MID);
-        boot.mgr.registerBoot('asuro.test.run.standard', @runAllTests, 'Run Unit Tests', BOOT_MGR_BARRIER_LATE);
+        boot.mgr.registerBoot('asuro.test.run.standard', @runAllTests, 'Run Unit Tests', 'svc.gfxd');
         {$IFDEF UNIT_TESTS_COMPLEX}
             boot.mgr.registerBoot('asuro.test.run.complex', @runComplexTests, 'Run Complex Unit Tests', 'asuro.test.run.standard');
         {$ENDIF}

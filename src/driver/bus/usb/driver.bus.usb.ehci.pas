@@ -45,7 +45,7 @@ uses
     core.ds.lists,
     core.strings;
 
-function load : boolean;
+function load(const device: TPCI_Device): boolean;
 procedure UnitTest;
 
 implementation
@@ -1371,7 +1371,7 @@ var
     EHCIInstances     : array[0..EHCI_MAX_INSTANCES-1] of PUSBHCDriver;
     EHCIInstanceCount : uint32;
 
-{ ISR handler — registered on the driver.bus.pci interrupt line. }
+{ ISR handler â€” registered on the driver.bus.pci interrupt line. }
 procedure ehci_isr;
 var
     i      : uint32;
@@ -1391,7 +1391,7 @@ begin
 
         { Acknowledge interrupt status NOW to de-assert level-triggered driver.bus.pci line.
           Must happen before ehci_poll, because PollBusy guard may skip the
-          acknowledge inside poll — leaving the line asserted = interrupt storm. }
+          acknowledge inside poll â€” leaving the line asserted = interrupt storm. }
         ehci_writel(priv^.OpBase, EHCI_OP_USBSTS, usbsts AND $3F);
 
         { Process completions (walks QH core.ds.lists) }
@@ -1525,11 +1525,8 @@ end;
 
 { ========================= Load / Init ========================= }
 
-function load : boolean;
+function load(const device: TPCI_Device): boolean;
 var
-    devices  : TDeviceArray;
-    count    : uint32;
-    i        : uint32;
     priv     : PEHCI_PrivData;
     hc       : TUSBHCDriver;
     hcEntry  : PUSBHCDriver;
@@ -1541,157 +1538,140 @@ var
     hccparams : uint32;
     hciver   : uint16;
 begin
-    push_trace('driver.bus.usb.ehci.load');
     load := false;
-    EHCIInstanceCount := 0;
+    if EHCIInstanceCount >= EHCI_MAX_INSTANCES then exit;
+    if not arch.platform.interrupts.supportsPCILine(device.interrupt_line) then exit;
+    io.syslog.log('driver.bus.usb.ehci', 'Controller[');
+    io.syslog.writeint(EHCIInstanceCount);
+    io.syslog.writestring(']: VID=');
+    io.syslog.writehex(device.vendor_id);
+    io.syslog.writestring(' DID=');
+    io.syslog.writehex(device.device_id);
+    io.syslog.writestring(' BAR0=');
+    io.syslog.writehexln(device.address0);
 
-    devices := driver.bus.pci.getDeviceInfo($0C, $03, $20, count);
-    io.syslog.log('driver.bus.usb.ehci', 'Found ');
-    io.syslog.writeint(count);
-    io.syslog.writestringln(' driver.bus.usb.ehci controller(s).');
-
-    if count = 0 then begin
-        load := true;
-        pop_trace;
+    bar := driver.bus.pci.memoryBAR(device.address0, device.address1);
+    mmioBase := PtrUInt(mapDevice(bar, 4096));
+    if mmioBase = 0 then begin
+        io.syslog.logln('driver.bus.usb.ehci', 'Invalid MMIO base (BAR0=0), skipping.');
         exit;
     end;
 
-    for i := 0 to count - 1 do begin
-        if not arch.platform.interrupts.supportsPCILine(devices[i].interrupt_line) then continue;
-        io.syslog.log('driver.bus.usb.ehci', 'Controller[');
-        io.syslog.writeint(i);
-        io.syslog.writestring(']: VID=');
-        io.syslog.writehex(devices[i].vendor_id);
-        io.syslog.writestring(' DID=');
-        io.syslog.writehex(devices[i].device_id);
-        io.syslog.writestring(' BAR0=');
-        io.syslog.writehexln(devices[i].address0);
+    { Enable bus mastering for DMA }
+    driver.bus.pci.setBusMaster(device.bus, device.slot, device.func, true);
 
-        bar := driver.bus.pci.memoryBAR(devices[i].address0, devices[i].address1);
-        mmioBase := PtrUInt(mapDevice(bar, 4096));
-        if mmioBase = 0 then begin
-            io.syslog.logln('driver.bus.usb.ehci', 'Invalid MMIO base (BAR0=0), skipping.');
-            continue;
-        end;
+    { Read capability registers }
+    capLen := ehci_readb(mmioBase, EHCI_CAP_CAPLENGTH);
+    hciver := ehci_readw(mmioBase, EHCI_CAP_HCIVERSION);
+    hcsparams := ehci_readl(mmioBase, EHCI_CAP_HCSPARAMS);
+    hccparams := ehci_readl(mmioBase, EHCI_CAP_HCCPARAMS);
+    opBase := mmioBase + capLen;
 
-        { Enable bus mastering for DMA }
-        driver.bus.pci.setBusMaster(devices[i].bus, devices[i].slot, devices[i].func, true);
+    io.syslog.log('driver.bus.usb.ehci', 'HCI Version: ');
+    io.syslog.writehexln(hciver);
+    io.syslog.log('driver.bus.usb.ehci', 'CAPLENGTH=');
+    io.syslog.writehex(capLen);
+    io.syslog.writestring(' HCSPARAMS=');
+    io.syslog.writehex(hcsparams);
+    io.syslog.writestring(' HCCPARAMS=');
+    io.syslog.writehexln(hccparams);
 
-        { Read capability registers }
-        capLen := ehci_readb(mmioBase, EHCI_CAP_CAPLENGTH);
-        hciver := ehci_readw(mmioBase, EHCI_CAP_HCIVERSION);
-        hcsparams := ehci_readl(mmioBase, EHCI_CAP_HCSPARAMS);
-        hccparams := ehci_readl(mmioBase, EHCI_CAP_HCCPARAMS);
-        opBase := mmioBase + capLen;
+    { Allocate private data }
+    priv := PEHCI_PrivData(kalloc(sizeof(TEHCI_PrivData)));
+    if priv = nil then begin
+        io.syslog.logln('driver.bus.usb.ehci', 'Failed to allocate private data!');
+        exit;
+    end;
+    memset(PtrUInt(priv), 0, sizeof(TEHCI_PrivData));
+    priv^.MMIOBase   := mmioBase;
+    priv^.OpBase     := opBase;
+    priv^.HCSPARAMS  := hcsparams;
+    priv^.HCCPARAMS  := hccparams;
+    priv^.NumPorts   := uint8(hcsparams AND EHCI_HCS_N_PORTS_MASK);
+    priv^.NumCC      := uint8((hcsparams AND EHCI_HCS_N_CC_MASK) SHR EHCI_HCS_N_CC_SHIFT);
+    priv^.PortsPerCC := uint8((hcsparams AND EHCI_HCS_N_PCC_MASK) SHR EHCI_HCS_N_PCC_SHIFT);
+    priv^.Has64Bit   := (hccparams AND EHCI_HCC_64BIT) <> 0;
+    priv^.PCIBus     := device.bus;
+    priv^.PCISlot    := device.slot;
+    priv^.PCIFunc    := device.func;
 
-        io.syslog.log('driver.bus.usb.ehci', 'HCI Version: ');
-        io.syslog.writehexln(hciver);
-        io.syslog.log('driver.bus.usb.ehci', 'CAPLENGTH=');
-        io.syslog.writehex(capLen);
-        io.syslog.writestring(' HCSPARAMS=');
-        io.syslog.writehex(hcsparams);
-        io.syslog.writestring(' HCCPARAMS=');
-        io.syslog.writehexln(hccparams);
+    io.syslog.log('driver.bus.usb.ehci', 'Ports=');
+    io.syslog.writeint(priv^.NumPorts);
+    io.syslog.writestring(' CC=');
+    io.syslog.writeint(priv^.NumCC);
+    io.syslog.writestring(' PPC=');
+    io.syslog.writeintln(priv^.PortsPerCC);
 
-        { Allocate private data }
-        priv := PEHCI_PrivData(kalloc(sizeof(TEHCI_PrivData)));
-        if priv = nil then begin
-            io.syslog.logln('driver.bus.usb.ehci', 'Failed to allocate private data!');
-            continue;
-        end;
-        memset(PtrUInt(priv), 0, sizeof(TEHCI_PrivData));
-        priv^.MMIOBase   := mmioBase;
-        priv^.OpBase     := opBase;
-        priv^.HCSPARAMS  := hcsparams;
-        priv^.HCCPARAMS  := hccparams;
-        priv^.NumPorts   := uint8(hcsparams AND EHCI_HCS_N_PORTS_MASK);
-        priv^.NumCC      := uint8((hcsparams AND EHCI_HCS_N_CC_MASK) SHR EHCI_HCS_N_CC_SHIFT);
-        priv^.PortsPerCC := uint8((hcsparams AND EHCI_HCS_N_PCC_MASK) SHR EHCI_HCS_N_PCC_SHIFT);
-        priv^.Has64Bit   := (hccparams AND EHCI_HCC_64BIT) <> 0;
-        priv^.PCIBus     := devices[i].bus;
-        priv^.PCISlot    := devices[i].slot;
-        priv^.PCIFunc    := devices[i].func;
+    { Take over from BIOS if needed }
+    ehci_bios_handoff(priv, device);
 
-        io.syslog.log('driver.bus.usb.ehci', 'Ports=');
-        io.syslog.writeint(priv^.NumPorts);
-        io.syslog.writestring(' CC=');
-        io.syslog.writeint(priv^.NumCC);
-        io.syslog.writestring(' PPC=');
-        io.syslog.writeintln(priv^.PortsPerCC);
+    { Set up HC driver record }
+    usb_hc_init_record(@hc);
+    hc.Name         := 'driver.bus.usb.ehci';
+    hc.HCType       := USB_HC_EHCI;
+    hc.NumPorts     := priv^.NumPorts;
+    hc.PCIDev       := device;
+    hc.BaseAddr     := mmioBase;
+    hc.PrivData     := Pointer(priv);
+    hc.Devices      := LL_New(sizeof(TUSBDevice));
+    hc.NextAddress  := 1;
+    hc.fnReset      := TUSBHCReset(@ehci_reset);
+    hc.fnStart      := TUSBHCStart(@ehci_start);
+    hc.fnStop       := TUSBHCStop(@ehci_stop);
+    hc.fnSubmit     := TUSBHCSubmit(@ehci_submit);
+    hc.fnBulkLimit  := @ehci_bulk_limit;
+    hc.BulkWindowBytes := 1024 * 1024; { 64 qTDs on a high-speed bulk endpoint. }
+    hc.fnPoll       := TUSBHCPoll(@ehci_poll);
+    hc.fnPortReset  := TUSBHCPortReset(@ehci_port_reset);
+    hc.fnPortStatus := TUSBHCPortStatus(@ehci_port_status);
+    hc.fnPortSpeed := TUSBHCPortSpeed(@ehci_port_speed);
 
-        { Take over from BIOS if needed }
-        ehci_bios_handoff(priv, devices[i]);
-
-        { Set up HC driver record }
-        usb_hc_init_record(@hc);
-        hc.Name         := 'driver.bus.usb.ehci';
-        hc.HCType       := USB_HC_EHCI;
-        hc.NumPorts     := priv^.NumPorts;
-        hc.PCIDev       := devices[i];
-        hc.BaseAddr     := mmioBase;
-        hc.PrivData     := Pointer(priv);
-        hc.Devices      := LL_New(sizeof(TUSBDevice));
-        hc.NextAddress  := 1;
-        hc.fnReset      := TUSBHCReset(@ehci_reset);
-        hc.fnStart      := TUSBHCStart(@ehci_start);
-        hc.fnStop       := TUSBHCStop(@ehci_stop);
-        hc.fnSubmit     := TUSBHCSubmit(@ehci_submit);
-        hc.fnBulkLimit  := @ehci_bulk_limit;
-        hc.BulkWindowBytes := 1024 * 1024; { 64 qTDs on a high-speed bulk endpoint. }
-        hc.fnPoll       := TUSBHCPoll(@ehci_poll);
-        hc.fnPortReset  := TUSBHCPortReset(@ehci_port_reset);
-        hc.fnPortStatus := TUSBHCPortStatus(@ehci_port_status);
-        hc.fnPortSpeed := TUSBHCPortSpeed(@ehci_port_speed);
-
-        { Reset the controller }
-        if not ehci_reset(@hc) then begin
-            io.syslog.logln('driver.bus.usb.ehci', 'Reset failed, skipping controller.');
-            kfree(void(priv));
-            continue;
-        end;
-
-        { Set up the schedule (frame list, async QH, interrupt QH) }
-        ehci_setup_schedule(@hc);
-
-        { Start the controller }
-        if not ehci_start(@hc) then begin
-            io.syslog.logln('driver.bus.usb.ehci', 'Start failed, skipping controller.');
-            if priv^.FrameList <> nil then driver.dma.release(priv^.FrameList);
-            if priv^.AsyncQH <> nil then ehci_free_qh(priv^.AsyncQH);
-            if priv^.IntrQH <> nil then ehci_free_qh(priv^.IntrQH);
-            kfree(void(priv));
-            continue;
-        end;
-
-        { Register with driver.bus.usb core and scan ports }
-        hcEntry := driver.bus.usb.core.register_hc(@hc);
-
-        if hcEntry <> nil then begin
-            { Track instance for ISR dispatch }
-            if EHCIInstanceCount < EHCI_MAX_INSTANCES then begin
-                EHCIInstances[EHCIInstanceCount] := hcEntry;
-                inc(EHCIInstanceCount);
-            end;
-
-            { Register ISR on driver.bus.pci interrupt line }
-            io.syslog.log('driver.bus.usb.ehci', 'Registering ISR on IRQ ');
-            io.syslog.writeintln(devices[i].interrupt_line);
-            arch.platform.interrupts.registerIRQ(32 + devices[i].interrupt_line, @ehci_isr);
-            arch.platform.interrupts.routePCI(devices[i].interrupt_line, 32 + devices[i].interrupt_line);
-
-            { Enable hardware interrupts }
-            ehci_enable_interrupts(hcEntry);
-
-            { Scan for connected devices }
-            driver.bus.usb.core.scan_ports(hcEntry);
-        end else
-            io.syslog.logln('driver.bus.usb.ehci', 'Failed to register HC with driver.bus.usb core.');
-
-        io.syslog.logln('driver.bus.usb.ehci', 'Controller initialized and registered.');
+    { Reset the controller }
+    if not ehci_reset(@hc) then begin
+        io.syslog.logln('driver.bus.usb.ehci', 'Reset failed, skipping controller.');
+        kfree(void(priv));
+        exit;
     end;
 
+    { Set up the schedule (frame list, async QH, interrupt QH) }
+    ehci_setup_schedule(@hc);
+
+    { Start the controller }
+    if not ehci_start(@hc) then begin
+        io.syslog.logln('driver.bus.usb.ehci', 'Start failed, skipping controller.');
+        if priv^.FrameList <> nil then driver.dma.release(priv^.FrameList);
+        if priv^.AsyncQH <> nil then ehci_free_qh(priv^.AsyncQH);
+        if priv^.IntrQH <> nil then ehci_free_qh(priv^.IntrQH);
+        kfree(void(priv));
+        exit;
+    end;
+
+    { Register with driver.bus.usb core and scan ports }
+    hcEntry := driver.bus.usb.core.register_hc(@hc);
+
+    if hcEntry <> nil then begin
+        { Track instance for ISR dispatch }
+        EHCIInstances[EHCIInstanceCount] := hcEntry;
+        inc(EHCIInstanceCount);
+
+        { Register ISR on driver.bus.pci interrupt line }
+        io.syslog.log('driver.bus.usb.ehci', 'Registering ISR on IRQ ');
+        io.syslog.writeintln(device.interrupt_line);
+        arch.platform.interrupts.registerIRQ(32 + device.interrupt_line, @ehci_isr);
+        arch.platform.interrupts.routePCI(device.interrupt_line, 32 + device.interrupt_line);
+
+        { Enable hardware interrupts }
+        ehci_enable_interrupts(hcEntry);
+
+        { Scan for connected devices }
+        driver.bus.usb.core.scan_ports(hcEntry);
+    end else begin
+        io.syslog.logln('driver.bus.usb.ehci', 'Failed to register HC with driver.bus.usb core.');
+        exit;
+    end;
+
+    io.syslog.logln('driver.bus.usb.ehci', 'Controller initialized and registered.');
     load := true;
-    pop_trace;
 end;
 
 { ========================= Unit Tests ========================= }

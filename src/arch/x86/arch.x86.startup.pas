@@ -17,50 +17,11 @@ interface
 
 implementation
 uses
-    app.edit, app.inio, proc.testprocs, driver.bus.usb, driver.storage.test,
-    app.mgr, app.vbeinfo, app.divzero, app.bsod, arch.x86.cpu,
-    driver.net,
-    driver.video.desktop, driver.timer.rtc, svc.gfxd,
-    app.uidebug,
-    driver.video.bga, driver.video, driver.video.gpu, driver.video.vesa,
-    driver.video.doublebuffer, driver.video.lvgl,
-    driver.hid.usb.keyboard,
-    driver.hid.usb.mouse,
-    driver.hid.ps2.keyboard, driver.hid.ps2.mouse,
-    driver.storage.ctl.usb,
-    driver.storage.bench,
-    driver.mgr,
-    driver.bus.pci,
-    driver.storage.ctl.ahci,
-    driver.storage.mgr,
-    driver.storage.vfs,
-    driver.storage.vol.mgr,
-    driver.storage.fs.iso9660,
-    driver.storage.fs.ext2,
-    driver.storage.fs.fat32,
-    driver.io.serial,
-    io.syslog,
-    debug.tracer,
-    driver.storage.fs.mgr,
-    boot.services, boot.mgr,
-    memory.heap,
-    proc.mgr,
-    io.stdio,
-    io.console.commands;
+    app.edit, app.inio, proc.testprocs, driver.storage.test, arch.x86.cpu,
+    driver.video, driver.video.vesa, driver.video.doublebuffer, driver.video.lvgl,
+    driver.io.serial, io.syslog, driver.timer.rtc, memory.heap, proc.mgr,
+    boot.services, boot.mgr;
 
-procedure initApps;
-begin
-    app.mgr.init;
-    app.vbeinfo.init;
-    app.divzero.init;
-    app.bsod.init;
-end;
-
-procedure consoleInit;
-begin
-    io.stdio.init;
-    io.console.commands.init;
-end;
 procedure lateInit();
 begin
     driver.video.vesa.init(@driver.video.register);
@@ -79,34 +40,9 @@ begin
 end;
 
 initialization
-    boot.services.registerDevices;
-    boot.mgr.registerBoot('app.mgr', @initApps, 'Program Manager', BOOT_MGR_BARRIER_LATE);
-    boot.mgr.registerBoot('driver.video.bga', @driver.video.bga.init, 'BGA Display Driver Initialization', 'driver.video');
-    boot.mgr.registerBoot('proc.desktop', @driver.video.desktop.init, 'Initialize Desktop', 'boot.splash.teardown');
-    boot.mgr.registerBoot('svc.gfxd', @svc.gfxd.init, 'GFX Daemon', BOOT_MGR_BARRIER_LATE);
     boot.mgr.registerBoot('driver.timer.rtc', @driver.timer.rtc.init, 'Real Time Clock Driver', 'arch.x86.fault');
-    boot.mgr.registerBoot('driver.video', @driver.video.init, 'Video Driver Initialization', 'driver.video.gpu');
-    boot.mgr.registerBoot('driver.video.gpu', @driver.video.gpu.init, 'GPU Framework', BOOT_MGR_BARRIER_EARLY);
-    boot.mgr.registerBoot('driver.video_late', @lateInit, 'Video Driver Late Initialization', 'driver.video.*');
-    driver.video.lvgl.onDebugToggle := @app.uidebug.toggle;
-    driver.hid.usb.keyboard.onAttach := @driver.hid.ps2.keyboard.disable;
-    boot.mgr.registerBoot('driver.mgr', @driver.mgr.init, 'Driver Manager Initialization', BOOT_MGR_BARRIER_MID);
-    boot.mgr.registerBoot('driver.bus.pci', @driver.bus.pci.Init, 'PCI Bus Driver', BOOT_MGR_BARRIER_BUS_LATE);
-    boot.mgr.registerBoot('driver.storage.ctl.ahci', @driver.storage.ctl.ahci.init, 'AHCI Controller', 'driver.storage.fs.*');
-    boot.mgr.registerBoot('driver.storage.mgr', @driver.storage.mgr.init, 'Storage Manager', 'driver.storage.vfs');
-    boot.mgr.registerBoot('driver.storage.vfs', @driver.storage.vfs.init, 'Virtual File System', BOOT_MGR_BARRIER_STORAGE);
-    boot.mgr.registerBoot('driver.storage.vol.mount', @driver.storage.vfs.auto_mount_volumes, 'Mount Storage Volumes', BOOT_MGR_BARRIER_LATE);
-    boot.mgr.registerBoot('driver.storage.vol.mgr', @driver.storage.vol.mgr.init, 'Volume Manager', 'driver.storage.mgr*');
-    boot.mgr.registerBoot('driver.storage.fs.iso9660', @driver.storage.fs.iso9660.Init, 'IS9660 File System', 'driver.storage.fs.mgr');
-    boot.mgr.registerBoot('driver.storage.fs.ext2',@driver.storage.fs.ext2.init,'Ext2 Filesystem','driver.storage.fs.mgr');
-    boot.mgr.registerBoot('driver.storage.ext2.worker',@driver.storage.fs.ext2.StartWorker,'Ext2 I/O Worker','proc.mgr');
-    boot.mgr.registerBoot('driver.storage.fs.fat32', @driver.storage.fs.fat32.init, 'FAT32 Filesystem', 'driver.storage.fs.mgr');
     boot.mgr.registerBoot('driver.io.serial', @driver.io.serial.init, 'Serial Interface', 'immediate');
     boot.mgr.registerBoot('io.syslog', @io.syslog.init, 'Syslog Interface', 'driver.io.serial');
-    boot.mgr.registerBoot('debug.tracer.freeze', @debug.tracer.freeze, 'Debug Tracer Freeze', 'io.syslog' );
-    boot.mgr.registerBoot('debug.tracer', @debug.tracer.init, 'Debug Tracer Initialization', 'io.stdio' );
-    boot.mgr.registerBoot('driver.storage.fs.mgr', @driver.storage.fs.mgr.init, 'Filesystem Manager', 'driver.storage.vol.mgr');
     boot.mgr.registerBoot('memory.heap', @memory.heap.init, 'Heap Memory Manager', 'arch.*.memory.*');
-    boot.mgr.registerBoot('io.stdio', @consoleInit, 'Standard I/O Abstraction', BOOT_MGR_BARRIER_EARLY);
-    boot.mgr.registerBoot('proc.mgr', @proc.mgr.init, 'Process Manager', 'driver.storage.fs*');
+    boot.services.registerServices(@lateInit, @proc.mgr.init);
 end.

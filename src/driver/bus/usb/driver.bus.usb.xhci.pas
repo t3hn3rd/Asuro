@@ -29,7 +29,7 @@ uses
     core.ds.lists,
     core.strings;
 
-function load : boolean;
+function load(const device: TPCI_Device): boolean;
 procedure UnitTest;
 
 implementation
@@ -322,7 +322,7 @@ const
 { ========================= Packed Record Types ========================= }
 
 type
-    { TRB — 16 bytes, universal transfer/command/event block }
+    { TRB â€” 16 bytes, universal transfer/command/event block }
     PXHCI_TRB = ^TXHCI_TRB;
     TXHCI_TRB = packed record
         Param0  : uint32;  { Parameter low dword }
@@ -341,7 +341,7 @@ type
         CycleBit  : uint8;       { Current producer/consumer cycle state }
     end;
 
-    { Slot Context — 32 bytes }
+    { Slot Context â€” 32 bytes }
     PXHCI_SlotCtx = ^TXHCI_SlotCtx;
     TXHCI_SlotCtx = packed record
         Field0    : uint32;  { Route String, Speed, MTT, Hub, Context Entries }
@@ -351,7 +351,7 @@ type
         Rsvd      : array[0..3] of uint32;
     end;
 
-    { Endpoint Context — 32 bytes }
+    { Endpoint Context â€” 32 bytes }
     PXHCI_EPCtx = ^TXHCI_EPCtx;
     TXHCI_EPCtx = packed record
         Field0    : uint32;  { EP State, Mult, MaxPStreams, LSA, Interval }
@@ -362,7 +362,7 @@ type
         Rsvd      : array[0..2] of uint32;
     end;
 
-    { Input Control Context — 32 bytes }
+    { Input Control Context â€” 32 bytes }
     PXHCI_InputCtrlCtx = ^TXHCI_InputCtrlCtx;
     TXHCI_InputCtrlCtx = packed record
         DropFlags : uint32;
@@ -370,7 +370,7 @@ type
         Rsvd      : array[0..5] of uint32;
     end;
 
-    { Event Ring Segment Table Entry — 16 bytes }
+    { Event Ring Segment Table Entry â€” 16 bytes }
     PXHCI_ERSTE = ^TXHCI_ERSTE;
     TXHCI_ERSTE = packed record
         BaseAddrLo : uint32;
@@ -1137,13 +1137,13 @@ begin
     erstPhys := physicalAddress(PtrUInt(priv^.ERST));
     xhci_writeq(irBase, XHCI_IR_ERSTBA_LO, erstPhys);
 
-    { Polling mode — do NOT enable hardware interrupts (no ISR registered).
+    { Polling mode â€” do NOT enable hardware interrupts (no ISR registered).
       Clear IMAN IP if set, leave IE disabled. }
     xhci_writel(irBase, XHCI_IR_IMAN, 0);
     xhci_writel(irBase, XHCI_IR_IMOD, 0);
     io.syslog.logln('driver.bus.usb.xhci', '  Interrupter 0 programmed (polling).');
 
-    { Step 5: Start controller (RS only — no INTE since we poll) }
+    { Step 5: Start controller (RS only â€” no INTE since we poll) }
     cmd := XHCI_CMD_RS OR XHCI_CMD_HSEE;
     xhci_writel(opbase, XHCI_OP_USBCMD, cmd);
     io.syslog.logln('driver.bus.usb.xhci', '  USBCMD written, waiting for HCH clear...');
@@ -1556,7 +1556,7 @@ begin
     slotCtx^.Field1 :=
         (uint32(priv^.Slots^[slotID - 1].Port + 1) SHL XHCI_SLOT_RHP_SHIFT);
 
-    { Endpoint Context at offset CtxSize * (dci + 1) — ICC is ctx 0, slot is ctx 1,
+    { Endpoint Context at offset CtxSize * (dci + 1) â€” ICC is ctx 0, slot is ctx 1,
       EP contexts start at ctx 2 (DCI 1). Offset = CtxSize * (1 + dci). }
     epCtx := PXHCI_EPCtx(PtrUInt(inputCtx) + uint32(priv^.CtxSize) * uint32(1 + dci));
 
@@ -1911,7 +1911,7 @@ var
     XHCIInstances     : array[0..XHCI_MAX_INSTANCES-1] of PUSBHCDriver;
     XHCIInstanceCount : uint32;
 
-{ ISR handler — registered on the driver.bus.pci interrupt line.
+{ ISR handler â€” registered on the driver.bus.pci interrupt line.
   Checks each driver.bus.usb.xhci instance for pending events, processes completions,
   then fires driver.bus.usb completion hooks (driver.hid.keyboard, driver.hid.mouse, etc.). }
 procedure xhci_isr;
@@ -2073,7 +2073,7 @@ begin
                 io.syslog.writeintln(hpPortId);
                 if hpPortId > 0 then begin
                     { Acknowledge port status change by writing W1C bits.
-                      Do NOT clear PRC or WRC here — those must remain set
+                      Do NOT clear PRC or WRC here â€” those must remain set
                       so that xhci_port_reset can detect reset completion. }
                     hpPortSC := xhci_readl(priv^.OpBase, XHCI_OP_PORTSC_BASE + ((hpPortId - 1) * $10));
                     xhci_writel(priv^.OpBase, XHCI_OP_PORTSC_BASE + ((hpPortId - 1) * $10),
@@ -2126,11 +2126,8 @@ end;
 
 { ========================= Stage 7: Load ========================= }
 
-function load : boolean;
+function load(const device: TPCI_Device): boolean;
 var
-    devices  : TDeviceArray;
-    count    : uint32;
-    i        : uint32;
     priv     : PXHCI_PrivData;
     hc       : TUSBHCDriver;
     hcEntry  : PUSBHCDriver;
@@ -2145,181 +2142,161 @@ var
     dboff    : uint32;
     rtsoff   : uint32;
 begin
-    push_trace('driver.bus.usb.xhci.load');
     load := false;
-    XHCIInstanceCount := 0;
+    if XHCIInstanceCount >= XHCI_MAX_INSTANCES then exit;
+    if not arch.platform.interrupts.supportsPCILine(device.interrupt_line) then begin
+        io.syslog.logln('XHCI', 'Unsupported PCI interrupt line; controller skipped.');
+        exit;
+    end;
+    io.syslog.log('driver.bus.usb.xhci', 'Controller[');
+    io.syslog.writeint(XHCIInstanceCount);
+    io.syslog.writestring(']: VID=');
+    io.syslog.writehex(device.vendor_id);
+    io.syslog.writestring(' DID=');
+    io.syslog.writehex(device.device_id);
+    io.syslog.writestring(' BAR0=');
+    io.syslog.writehexln(device.address0);
 
-    devices := driver.bus.pci.getDeviceInfo($0C, $03, $30, count);
-    io.syslog.log('driver.bus.usb.xhci', 'Found ');
-    io.syslog.writeint(count);
-    io.syslog.writestringln(' driver.bus.usb.xhci controller(s).');
+    { Read BAR0 â€” mask lower 4 bits (memory-mapped indicator/type bits) }
+    bar := driver.bus.pci.memoryBAR(device.address0, device.address1);
+    if bar = 0 then exit;
+    mmioBase := PtrUInt(mapDevice(bar, 4096));
+    if mmioBase = 0 then exit;
 
-    if count = 0 then begin
-        load := true;
-        pop_trace;
+    { Enable bus mastering for DMA }
+    driver.bus.pci.setBusMaster(device.bus, device.slot, device.func, true);
+
+    { Read capability registers }
+    capHeader := xhci_readl(mmioBase, XHCI_CAP_CAPLENGTH);
+    capLen := uint8(capHeader);
+    hciver := uint16(capHeader shr 16);
+    hcsparams1 := xhci_readl(mmioBase, XHCI_CAP_HCSPARAMS1);
+    hcsparams2 := xhci_readl(mmioBase, XHCI_CAP_HCSPARAMS2);
+    hccparams1 := xhci_readl(mmioBase, XHCI_CAP_HCCPARAMS1);
+    dboff := xhci_readl(mmioBase, XHCI_CAP_DBOFF) AND $FFFFFFFC;
+    rtsoff := xhci_readl(mmioBase, XHCI_CAP_RTSOFF) AND $FFFFFFE0;
+
+    io.syslog.log('driver.bus.usb.xhci', 'HCI Version: ');
+    io.syslog.writehexln(hciver);
+    io.syslog.log('driver.bus.usb.xhci', 'CAPLENGTH=');
+    io.syslog.writehex(capLen);
+    io.syslog.writestring(' HCSPARAMS1=');
+    io.syslog.writehex(hcsparams1);
+    io.syslog.writestring(' HCSPARAMS2=');
+    io.syslog.writehex(hcsparams2);
+    io.syslog.writestring(' HCCPARAMS1=');
+    io.syslog.writehexln(hccparams1);
+    io.syslog.log('driver.bus.usb.xhci', 'DBOFF=');
+    io.syslog.writehex(dboff);
+    io.syslog.writestring(' RTSOFF=');
+    io.syslog.writehexln(rtsoff);
+
+    { Allocate private data }
+    priv := PXHCI_PrivData(kalloc(sizeof(TXHCI_PrivData)));
+    if priv = nil then begin
+        io.syslog.logln('driver.bus.usb.xhci', 'Failed to allocate private data!');
+        exit;
+    end;
+    memset(PtrUInt(priv), 0, sizeof(TXHCI_PrivData));
+
+    priv^.MMIOBase   := mmioBase;
+    priv^.OpBase     := PtrUInt(mapDevice(bar + capLen, XHCI_OP_PORTSC_BASE + (hcsparams1 shr 24) * 16));
+    priv^.RTBase     := PtrUInt(mapDevice(bar + rtsoff, 64));
+    priv^.DBBase     := PtrUInt(mapDevice(bar + dboff, 1024));
+    if (priv^.OpBase = 0) or (priv^.RTBase = 0) or (priv^.DBBase = 0) then begin
+        kfree(void(priv));
+        exit;
+    end;
+    priv^.HCSPARAMS1 := hcsparams1;
+    priv^.HCSPARAMS2 := hcsparams2;
+    priv^.HCCPARAMS1 := hccparams1;
+    if (hccparams1 and XHCI_HCC1_AC64) <> 0 then
+        priv^.DmaLimit := High(uint64)
+    else
+        priv^.DmaLimit := $FFFFFFFF;
+    priv^.MaxSlots   := uint8(hcsparams1 AND XHCI_HCS1_MAXSLOTS_MASK);
+    priv^.MaxIntrs   := uint16((hcsparams1 AND XHCI_HCS1_MAXINTRS_MASK) SHR XHCI_HCS1_MAXINTRS_SHIFT);
+    priv^.MaxPorts   := uint8((hcsparams1 AND XHCI_HCS1_MAXPORTS_MASK) SHR XHCI_HCS1_MAXPORTS_SHIFT);
+    priv^.CtxSize    := xhci_context_entry_size(hccparams1);
+    priv^.PCIBus     := device.bus;
+    priv^.PCISlot    := device.slot;
+    priv^.PCIFunc    := device.func;
+
+    { Cap MaxSlots to our limit }
+    if priv^.MaxSlots > XHCI_MAX_SLOTS then
+        priv^.MaxSlots := XHCI_MAX_SLOTS;
+
+    io.syslog.log('driver.bus.usb.xhci', 'MaxSlots=');
+    io.syslog.writeint(priv^.MaxSlots);
+    io.syslog.writestring(' MaxPorts=');
+    io.syslog.writeint(priv^.MaxPorts);
+    io.syslog.writestring(' CtxSize=');
+    io.syslog.writeintln(priv^.CtxSize);
+
+    { BIOS handoff }
+    xhci_bios_handoff(priv, bar);
+
+    { Set up HC driver record }
+    usb_hc_init_record(@hc);
+    hc.Name         := 'driver.bus.usb.xhci';
+    hc.HCType       := USB_HC_XHCI;
+    hc.NumPorts     := priv^.MaxPorts;
+    hc.PCIDev       := device;
+    hc.BaseAddr     := mmioBase;
+    hc.PrivData     := Pointer(priv);
+    hc.NextAddress  := 1;
+    hc.fnReset      := TUSBHCReset(@xhci_reset);
+    hc.fnStart      := TUSBHCStart(@xhci_start);
+    hc.fnStop       := TUSBHCStop(@xhci_stop);
+    hc.fnSubmit     := TUSBHCSubmit(@xhci_submit);
+    hc.fnBulkLimit  := @xhci_bulk_limit;
+    hc.BulkWindowBytes := 1024 * 1024;
+    hc.fnPoll       := TUSBHCPoll(@xhci_poll);
+    hc.fnPortReset  := TUSBHCPortReset(@xhci_port_reset);
+    hc.fnPortStatus := TUSBHCPortStatus(@xhci_port_status);
+    hc.fnPortSpeed := TUSBHCPortSpeed(@xhci_port_speed);
+
+    { Reset the controller }
+    if not xhci_reset(@hc) then begin
+        io.syslog.logln('driver.bus.usb.xhci', 'Reset failed, skipping controller.');
+        xhci_release_probe(@hc, false);
         exit;
     end;
 
-    for i := 0 to count - 1 do begin
-        if not arch.platform.interrupts.supportsPCILine(devices[i].interrupt_line) then begin
-            io.syslog.logln('XHCI', 'Unsupported PCI interrupt line; controller skipped.');
-            continue;
-        end;
-        if XHCIInstanceCount >= XHCI_MAX_INSTANCES then break;
-        io.syslog.log('driver.bus.usb.xhci', 'Controller[');
-        io.syslog.writeint(i);
-        io.syslog.writestring(']: VID=');
-        io.syslog.writehex(devices[i].vendor_id);
-        io.syslog.writestring(' DID=');
-        io.syslog.writehex(devices[i].device_id);
-        io.syslog.writestring(' BAR0=');
-        io.syslog.writehexln(devices[i].address0);
-
-        { Read BAR0 — mask lower 4 bits (memory-mapped indicator/type bits) }
-        bar := driver.bus.pci.memoryBAR(devices[i].address0, devices[i].address1);
-        if bar = 0 then continue;
-        mmioBase := PtrUInt(mapDevice(bar, 4096));
-        if mmioBase = 0 then continue;
-
-        { Enable bus mastering for DMA }
-        driver.bus.pci.setBusMaster(devices[i].bus, devices[i].slot, devices[i].func, true);
-
-        { Read capability registers }
-        capHeader := xhci_readl(mmioBase, XHCI_CAP_CAPLENGTH);
-        capLen := uint8(capHeader);
-        hciver := uint16(capHeader shr 16);
-        hcsparams1 := xhci_readl(mmioBase, XHCI_CAP_HCSPARAMS1);
-        hcsparams2 := xhci_readl(mmioBase, XHCI_CAP_HCSPARAMS2);
-        hccparams1 := xhci_readl(mmioBase, XHCI_CAP_HCCPARAMS1);
-        dboff := xhci_readl(mmioBase, XHCI_CAP_DBOFF) AND $FFFFFFFC;
-        rtsoff := xhci_readl(mmioBase, XHCI_CAP_RTSOFF) AND $FFFFFFE0;
-
-        io.syslog.log('driver.bus.usb.xhci', 'HCI Version: ');
-        io.syslog.writehexln(hciver);
-        io.syslog.log('driver.bus.usb.xhci', 'CAPLENGTH=');
-        io.syslog.writehex(capLen);
-        io.syslog.writestring(' HCSPARAMS1=');
-        io.syslog.writehex(hcsparams1);
-        io.syslog.writestring(' HCSPARAMS2=');
-        io.syslog.writehex(hcsparams2);
-        io.syslog.writestring(' HCCPARAMS1=');
-        io.syslog.writehexln(hccparams1);
-        io.syslog.log('driver.bus.usb.xhci', 'DBOFF=');
-        io.syslog.writehex(dboff);
-        io.syslog.writestring(' RTSOFF=');
-        io.syslog.writehexln(rtsoff);
-
-        { Allocate private data }
-        priv := PXHCI_PrivData(kalloc(sizeof(TXHCI_PrivData)));
-        if priv = nil then begin
-            io.syslog.logln('driver.bus.usb.xhci', 'Failed to allocate private data!');
-            continue;
-        end;
-        memset(PtrUInt(priv), 0, sizeof(TXHCI_PrivData));
-
-        priv^.MMIOBase   := mmioBase;
-        priv^.OpBase     := PtrUInt(mapDevice(bar + capLen, XHCI_OP_PORTSC_BASE + (hcsparams1 shr 24) * 16));
-        priv^.RTBase     := PtrUInt(mapDevice(bar + rtsoff, 64));
-        priv^.DBBase     := PtrUInt(mapDevice(bar + dboff, 1024));
-        if (priv^.OpBase = 0) or (priv^.RTBase = 0) or (priv^.DBBase = 0) then begin
-            kfree(void(priv));
-            continue;
-        end;
-        priv^.HCSPARAMS1 := hcsparams1;
-        priv^.HCSPARAMS2 := hcsparams2;
-        priv^.HCCPARAMS1 := hccparams1;
-        if (hccparams1 and XHCI_HCC1_AC64) <> 0 then
-            priv^.DmaLimit := High(uint64)
-        else
-            priv^.DmaLimit := $FFFFFFFF;
-        priv^.MaxSlots   := uint8(hcsparams1 AND XHCI_HCS1_MAXSLOTS_MASK);
-        priv^.MaxIntrs   := uint16((hcsparams1 AND XHCI_HCS1_MAXINTRS_MASK) SHR XHCI_HCS1_MAXINTRS_SHIFT);
-        priv^.MaxPorts   := uint8((hcsparams1 AND XHCI_HCS1_MAXPORTS_MASK) SHR XHCI_HCS1_MAXPORTS_SHIFT);
-        priv^.CtxSize    := xhci_context_entry_size(hccparams1);
-        priv^.PCIBus     := devices[i].bus;
-        priv^.PCISlot    := devices[i].slot;
-        priv^.PCIFunc    := devices[i].func;
-
-        { Cap MaxSlots to our limit }
-        if priv^.MaxSlots > XHCI_MAX_SLOTS then
-            priv^.MaxSlots := XHCI_MAX_SLOTS;
-
-        io.syslog.log('driver.bus.usb.xhci', 'MaxSlots=');
-        io.syslog.writeint(priv^.MaxSlots);
-        io.syslog.writestring(' MaxPorts=');
-        io.syslog.writeint(priv^.MaxPorts);
-        io.syslog.writestring(' CtxSize=');
-        io.syslog.writeintln(priv^.CtxSize);
-
-        { BIOS handoff }
-        xhci_bios_handoff(priv, bar);
-
-        { Set up HC driver record }
-        usb_hc_init_record(@hc);
-        hc.Name         := 'driver.bus.usb.xhci';
-        hc.HCType       := USB_HC_XHCI;
-        hc.NumPorts     := priv^.MaxPorts;
-        hc.PCIDev       := devices[i];
-        hc.BaseAddr     := mmioBase;
-        hc.PrivData     := Pointer(priv);
-        hc.NextAddress  := 1;
-        hc.fnReset      := TUSBHCReset(@xhci_reset);
-        hc.fnStart      := TUSBHCStart(@xhci_start);
-        hc.fnStop       := TUSBHCStop(@xhci_stop);
-        hc.fnSubmit     := TUSBHCSubmit(@xhci_submit);
-        hc.fnBulkLimit  := @xhci_bulk_limit;
-        hc.BulkWindowBytes := 1024 * 1024;
-        hc.fnPoll       := TUSBHCPoll(@xhci_poll);
-        hc.fnPortReset  := TUSBHCPortReset(@xhci_port_reset);
-        hc.fnPortStatus := TUSBHCPortStatus(@xhci_port_status);
-        hc.fnPortSpeed := TUSBHCPortSpeed(@xhci_port_speed);
-
-        { Reset the controller }
-        if not xhci_reset(@hc) then begin
-            io.syslog.logln('driver.bus.usb.xhci', 'Reset failed, skipping controller.');
-            xhci_release_probe(@hc, false);
-            continue;
-        end;
-
-        { Start the controller }
-        if not xhci_start(@hc) then begin
-            io.syslog.logln('driver.bus.usb.xhci', 'Start failed, skipping controller.');
-            xhci_release_probe(@hc, true);
-            continue;
-        end;
-
-        { Register with driver.bus.usb core and scan ports }
-        hcEntry := driver.bus.usb.core.register_hc(@hc);
-
-        if hcEntry <> nil then begin
-            { Track instance for ISR dispatch }
-            if XHCIInstanceCount < XHCI_MAX_INSTANCES then begin
-                XHCIInstances[XHCIInstanceCount] := hcEntry;
-                inc(XHCIInstanceCount);
-            end;
-
-            { Register ISR on driver.bus.pci interrupt line (must happen BEFORE enabling HW interrupts) }
-            io.syslog.log('driver.bus.usb.xhci', 'Registering ISR on IRQ ');
-            io.syslog.writeintln(devices[i].interrupt_line);
-            arch.platform.interrupts.registerIRQ(32 + devices[i].interrupt_line, @xhci_isr);
-            arch.platform.interrupts.routePCI(devices[i].interrupt_line, 32 + devices[i].interrupt_line);
-
-            { Now safe to enable hardware interrupts }
-            xhci_enable_interrupts(hcEntry);
-
-            { Scan for connected devices }
-            driver.bus.usb.core.scan_ports(hcEntry);
-        end else begin
-            io.syslog.logln('driver.bus.usb.xhci', 'Failed to register HC with driver.bus.usb core.');
-            xhci_release_probe(@hc, true);
-            continue;
-        end;
-
-        io.syslog.logln('driver.bus.usb.xhci', 'Controller initialized and registered.');
+    { Start the controller }
+    if not xhci_start(@hc) then begin
+        io.syslog.logln('driver.bus.usb.xhci', 'Start failed, skipping controller.');
+        xhci_release_probe(@hc, true);
+        exit;
     end;
 
+    { Register with driver.bus.usb core and scan ports }
+    hcEntry := driver.bus.usb.core.register_hc(@hc);
+
+    if hcEntry <> nil then begin
+        { Track instance for ISR dispatch }
+        XHCIInstances[XHCIInstanceCount] := hcEntry;
+        inc(XHCIInstanceCount);
+
+        { Register ISR on driver.bus.pci interrupt line (must happen BEFORE enabling HW interrupts) }
+        io.syslog.log('driver.bus.usb.xhci', 'Registering ISR on IRQ ');
+        io.syslog.writeintln(device.interrupt_line);
+        arch.platform.interrupts.registerIRQ(32 + device.interrupt_line, @xhci_isr);
+        arch.platform.interrupts.routePCI(device.interrupt_line, 32 + device.interrupt_line);
+
+        { Now safe to enable hardware interrupts }
+        xhci_enable_interrupts(hcEntry);
+
+        { Scan for connected devices }
+        driver.bus.usb.core.scan_ports(hcEntry);
+    end else begin
+        io.syslog.logln('driver.bus.usb.xhci', 'Failed to register HC with driver.bus.usb core.');
+        xhci_release_probe(@hc, true);
+        exit;
+    end;
+
+    io.syslog.logln('driver.bus.usb.xhci', 'Controller initialized and registered.');
     load := true;
-    pop_trace;
 end;
 
 { ========================= Unit Tests ========================= }
