@@ -19,7 +19,7 @@ procedure kmain(info: pointer; magic: uint32); cdecl;
 implementation
 
 uses
-    {$ifdef ASURO_TEST_STORAGE}arch.x86_64.regression,{$endif}
+    {$if defined(ASURO_TEST_STORAGE) and not defined(UNIT_TESTS)}arch.x86_64.regression,{$endif}
     app.mgr, app.bsod, app.divzero,
     driver.net, app.wasm.runner,
     driver.hid.ps2.keyboard, driver.hid.ps2.mouse,
@@ -121,7 +121,7 @@ end;
 procedure registerNativeServices;
 begin
     driver.hid.usb.keyboard.onAttach := @driver.hid.ps2.keyboard.disable;
-    { Early CPU, memory, scheduler and framebuffer setup precedes this process.
+    { Early CPU, memory and framebuffer setup precedes the shared boot graph.
       The remaining device services use the same phase graph as i386. }
     boot.services.registerDevices;
     boot.mgr.registerBoot('driver.storage.mgr', nil, 'Storage manager ready', nil);
@@ -160,20 +160,28 @@ begin
     svc.gfxd.init;
 end;
 
-procedure finish_boot(ctx: PProcessContext);
+{$if defined(ASURO_TEST_STORAGE) and not defined(UNIT_TESTS)}
+procedure verifyStorage(ctx: PProcessContext);
+begin
+    arch.x86_64.regression.validateStorage;
+end;
+{$endif}
+
+procedure finish_boot;
 begin
     registerNativeServices;
-    {$ifdef ASURO_TEST_STORAGE}
-    boot.mgr.registerBoot('storage.verify', @arch.x86_64.regression.validateStorage, 'Storage checks', 'driver.bus.usb.hosts');
-    {$endif}
+    {$ifndef TEST_ONLY}
     boot.mgr.registerBoot('driver.video.desktop', @initDesktop, 'Desktop', 'boot.splash.teardown');
     boot.mgr.registerBoot('app.mgr', @app.mgr.init, 'Applications', 'driver.video.desktop');
     boot.mgr.registerBoot('svc.gfxd', @finishDesktop, 'Graphics service', 'app.mgr');
+    {$endif}
     if not boot.mgr.runChecked then begin
         puts('FAIL: unresolved native boot dependency'#13#10);
         bootstrap_halt;
     end;
+    {$ifndef TEST_ONLY}
     puts('ASURO x86_64: desktop ready'#13#10);
+    {$endif}
 end;
 
 procedure kmain(info: pointer; magic: uint32); cdecl; [public, alias: 'kmain'];
@@ -237,9 +245,10 @@ begin
     driver.storage.fdtable.UnitTest;
     {$endif}
     proc.mgr.init;
-    arch.x86_64.proc.sched.init;
     {$ifdef UNIT_TESTS}
+    arch.x86_64.proc.sched.init;
     arch.x86_64.proc.sched.UnitTest;
+    arch.x86_64.context.setSelector(nil, 0);
     {$endif}
     driver.storage.mgr.init;
     driver.storage.vol.mgr.init;
@@ -252,11 +261,23 @@ begin
     init_video(Pmultiboot_info_t(info));
     driver.mgr.init;
     driver.storage.ctl.ahci.init;
-    if proc.mgr.create('bootstrap', @finish_boot, nil, 1) = nil then begin
-        puts('FAIL: bootstrap process allocation'#13#10);
+    { Device initialization needs IRQ delivery. Install the process selector
+      only after the boot graph returns, just as i386 does. }
+    arch.common.legacyirq.masks($FE, $FF);
+    asm
+        sti
+    end;
+    finish_boot;
+    {$if defined(ASURO_TEST_STORAGE) and not defined(UNIT_TESTS)}
+    if proc.mgr.create('storage.verify', @verifyStorage, nil, 1) = nil then begin
+        puts('FAIL: storage test process allocation'#13#10);
         bootstrap_halt;
     end;
-    arch.common.legacyirq.masks($FE, $FF);
+    {$endif}
+    asm
+        cli
+    end;
+    arch.x86_64.proc.sched.init;
     asm
         sti
     end;

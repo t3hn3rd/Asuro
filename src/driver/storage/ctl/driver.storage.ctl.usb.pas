@@ -26,6 +26,7 @@ unit driver.storage.ctl.usb;
 interface
 {$ifdef UNIT_TESTS_COMPLEX}
 procedure watchStaging(caller: pointer);
+function initialAttachPending: boolean;
 function stagedBytes: uint32;
 {$endif}
 procedure init;
@@ -354,6 +355,17 @@ procedure watchStaging(caller: pointer);
 begin
     watchedCaller := caller;
     watchedBytes := 0;
+end;
+
+function initialAttachPending: boolean;
+var c: PMSDevice;
+    flags: PtrUInt;
+begin
+    flags := arch.platform.cpu.lock;
+    c := Devices;
+    while (c <> nil) and not c^.Attaching do c := c^.Next;
+    initialAttachPending := c <> nil;
+    arch.platform.cpu.unlock(flags);
 end;
 
 function stagedBytes: uint32;

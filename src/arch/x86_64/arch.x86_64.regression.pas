@@ -91,6 +91,10 @@ var
     retained: boolean;
 const marker: pchar = 'trace adapter test';
 begin
+    test.harness.Start(@ctx, 'arch.x86_64.boot');
+    test.harness.Assert(@ctx, (CurrentProcess <> nil) and (CurrentProcess = IdleProcess),
+        'boot graph runs on the original kernel stack');
+    test.harness.Finish(@ctx);
     test.harness.Start(@ctx, 'driver.io.serial');
     checkSecondaryPort(ctx, COM2, 'COM2');
     checkSecondaryPort(ctx, COM3, 'COM3');

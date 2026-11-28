@@ -151,7 +151,7 @@ def case(iso, results, controller, high, serial, filesystem):
             deadline = time.monotonic() + 150
             while time.monotonic() < deadline:
                 trace = log.read_text(errors="replace") if log.exists() else ""
-                if any(t in trace for t in ("DIFF_PASS", "DIFF_FAIL", "DIFF_TIMEOUT", "desktop ready")):
+                if any(t in trace for t in ("DIFF_PASS", "DIFF_FAIL", "DIFF_TIMEOUT", "Unit tests finished.")):
                     break
                 time.sleep(1)
             vb("controlvm", "poweroff")

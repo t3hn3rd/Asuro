@@ -17,6 +17,10 @@
 }
 unit test;
 
+{$if defined(CPUX86_64) and defined(UNIT_TESTS) and (defined(UNIT_TESTS_COMPLEX) or defined(ASURO_TEST_STORAGE))}
+{$define SCHEDULED_STORAGE_TESTS}
+{$endif}
+
 interface
 
 uses
@@ -30,6 +34,7 @@ procedure runAllTests();
 implementation
 
 uses
+    {$ifdef SCHEDULED_STORAGE_TESTS}proc.mgr, proc.types, arch.platform.diagnostics,{$endif}
     {$IFDEF TEST_ONLY}
     arch.common.power,
     {$ENDIF}
@@ -193,9 +198,8 @@ begin
     core.fmt.cbor.tests.UnitTest;
     core.clock.UnitTest;
     driver.storage.bench.UnitTest;
-    driver.storage.metatest.UnitTest;
+    {$ifndef SCHEDULED_STORAGE_TESTS}driver.storage.metatest.UnitTest;{$endif}
     driver.storage.perftest.UnitTest;
-    {$if defined(CPUX86_64) and defined(UNIT_TESTS_COMPLEX)}arch.x86_64.test.storage.run;{$endif}
 end;
 
 procedure finish();
@@ -211,6 +215,26 @@ begin
     {$ENDIF}
 end;
 
+{$ifdef SCHEDULED_STORAGE_TESTS}
+procedure runStorageTests(ctx: PProcessContext);
+begin
+    {$ifdef ASURO_TEST_STORAGE}
+    arch.x86_64.regression.validateStorage;
+    {$endif}
+    {$ifdef UNIT_TESTS_COMPLEX}
+    driver.storage.metatest.UnitTest;
+    arch.x86_64.test.storage.run;
+    {$endif}
+    finish;
+end;
+
+procedure queueStorageTests;
+begin
+    if proc.mgr.create('storage tests', @runStorageTests, nil, 1) = nil then
+        arch.platform.diagnostics.fatal('TEST', 'Cannot start scheduled storage tests');
+end;
+{$endif}
+
 initialization
     {$IFDEF UNIT_TESTS}
         boot.mgr.registerBoot('asuro.test.init', @init, 'Initialize Test Framework', BOOT_MGR_BARRIER_MID);
@@ -218,7 +242,11 @@ initialization
         {$IFDEF UNIT_TESTS_COMPLEX}
             boot.mgr.registerBoot('asuro.test.run.complex', @runComplexTests, 'Run Complex Unit Tests', 'asuro.test.run.standard');
         {$ENDIF}
+        {$ifdef SCHEDULED_STORAGE_TESTS}
+        boot.mgr.registerBoot('asuro.test.finish', @queueStorageTests, 'Queue storage tests', 'asuro.test.run.*');
+        {$else}
         boot.mgr.registerBoot('asuro.test.finish', @finish, 'Finish Unit Tests', 'asuro.test.run.*');
+        {$endif}
     {$ENDIF}
 
 end.

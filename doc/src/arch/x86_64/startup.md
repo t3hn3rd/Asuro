@@ -5,8 +5,8 @@ The x86-64 profile selects `ppcx64`, ELF64 objects, its own linker script and `a
 | Stage | Owner | Work completed before handoff |
 | --- | --- | --- |
 | Early diagnostics | `arch.x86_64.debug`, `arch.x86_64.isr` | Initialize COM1, install exception handling and make early failures observable. |
-| Kernel foundations | `arch.x86_64.boot.kmain` | Check the Multiboot handoff and native widths, initialize physical and virtual memory, the shared heap, interrupts and scheduling. |
-| First scheduled task | `finish_boot` | Register shared devices and native callbacks. Check dependencies before PCI discovery, volume mounting, USB host enumeration and desktop startup. |
+| Kernel foundations | `arch.x86_64.boot.kmain` | Check the Multiboot handoff and native widths, initialize physical and virtual memory, the shared heap, interrupts and the process registry. |
+| Boot graph on the kernel stack | `finish_boot` | Register shared devices and native callbacks. Check dependencies before PCI discovery, volume mounting, USB host enumeration and desktop startup. |
 | Interactive desktop | `app.mgr`, `svc.gfxd` | Register applications and start the graphics process after initializing the desktop. |
 
 The boot stub sets COM1 to 115200 baud for diagnostics. On entry to Pascal, the shared serial driver configures COM2 through COM4 for 38400 baud, 8 data bits, no parity and one stop bit. The native test runner reads back the line format and baud divisor of each secondary UART present.
@@ -18,3 +18,5 @@ System Information and the CPU command display base MHz when CPUID supplies it.
 Otherwise they label the timestamp-counter rate as TSC MHz. Native startup obtains
 that rate from the CPUID crystal ratio or a bounded PIT channel 2 measurement.
 Opening the window reads the cached result. The scheduler uses PIT channel 0.
+
+The boot graph runs on the original kernel stack. Device interrupts are enabled during device discovery. The kernel installs the normal process selector after the graph returns, then enters the idle loop. Test builds temporarily exercise context switching in an isolated early lifecycle test.

@@ -3,9 +3,12 @@
 unit arch.x86_64.test.storage;
 
 interface
+{$ifdef UNIT_TESTS_COMPLEX}
 procedure run;
+{$endif}
 
 implementation
+{$ifdef UNIT_TESTS_COMPLEX}
 uses arch.x86_64.memory.physical, arch.x86_64.memory.virtual, arch.platform.cpu,
     arch.x86_64.util, core.strings, core.clock, proc.types, proc.mgr,
     driver.storage.types, driver.storage.vfs, driver.storage.mgr,
@@ -227,12 +230,17 @@ begin
 end;
 
 procedure run;
-var i, count: uint32;
+var i, count, attempt: uint32;
     vol: PStorage_Volume;
     header: puint8;
     highPages, valid: boolean;
     ctx: TTestContext;
 begin
+    { USB partition discovery runs in attach tasks after scheduling begins. }
+    for attempt := 1 to 500 do begin
+        if not initialAttachPending then break;
+        proc_sleep_ms(10);
+    end;
     count := get_volume_count;
     if count = 0 then exit;
     for i := 0 to count - 1 do begin
@@ -262,4 +270,5 @@ begin
         exit;
     end;
 end;
+{$endif}
 end.

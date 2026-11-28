@@ -11,7 +11,7 @@ This unit runs kernel unit tests during boot and prints their aggregate results 
 - `asuro.test.init` resets the harness counters at the middle barrier.
 - `asuro.test.run.standard` runs the standard suite at the late barrier.
 - `asuro.test.run.complex` runs after the standard suite when complex tests are enabled.
-- `asuro.test.finish` prints the summary after all enabled suites finish.
+- `asuro.test.finish` prints the summary after all enabled suites finish. In native complex builds it queues the storage tests that exercise concurrent workers. They run after the scheduler handoff and print the final summary, including their assertions. Test-only builds then power off.
 
 ## Suite selection
 
