@@ -22,7 +22,7 @@ procedure validateStorage;
 implementation
 
 uses
-    arch.x86_64.isr, core.strings, boot.splash, test.harness, debug.tracer, arch.platform.diagnostics, io.stdio, arch.platform.interrupts, driver.storage.ctl.ahci, driver.bus.usb.ohci, arch.platform.cpu, driver.bus.pci, driver.bus.usb.core,
+    driver.video.bga, arch.x86_64.isr, core.strings, boot.splash, test.harness, debug.tracer, arch.platform.diagnostics, io.stdio, arch.platform.interrupts, driver.storage.ctl.ahci, driver.bus.usb.ohci, arch.platform.cpu, driver.bus.pci, driver.bus.usb.core,
     driver.io.serial, driver.storage.types, driver.storage.fs.mgr, driver.storage.mgr, driver.storage.vfs,
     driver.storage.perftest, memory.heap, proc.mgr, debug.early,
     {$ifdef ASURO_TEST_STORAGE}arch.x86_64.irq, driver.dma,{$endif}
@@ -111,6 +111,9 @@ begin
     arch.platform.cpu.unlock(saved);
     test.harness.Assert(@ctx, retained,
         'platform trace retained in history after pop');
+    test.harness.Finish(@ctx);
+    test.harness.Start(@ctx, 'driver.video.bga');
+    driver.video.bga.testMapping(ctx);
     test.harness.Finish(@ctx);
     test.harness.Start(@ctx, 'arch.x86_64.runtime');
     testCompilerRuntime(ctx);

@@ -17,10 +17,12 @@ unit driver.video.bga;
 interface
 
 uses
+    {$ifdef CPUX86_64}test.harness,{$endif}
     core.util, arch.platform.cpu, io.syslog, debug.tracer, driver.video.gpu, driver.bus.pci, driver.types, driver.mgr,
     arch.platform.memory, memory.heap;
 
 procedure init;
+{$ifdef CPUX86_64}procedure testMapping(var ctx: TTestContext);{$endif}
 
 implementation
 
@@ -142,11 +144,40 @@ begin
     pop_trace;
 end;
 
+{ Low BARs use the identity map. A high BAR needs one permanent virtual
+  range large enough for every mode, including modes requested later. }
+function mappingBytes(base, capacity, visible: uint64): SizeUInt;
+begin
+    mappingBytes := 0;
+    if (visible = 0) or (visible > capacity) or (visible > High(SizeUInt)) then exit;
+    {$ifdef CPUX86_64}
+    if (base >= uint64($100000000)) or (capacity > uint64($100000000) - base) then begin
+        mappingBytes := capacity;
+        exit;
+    end;
+    {$endif}
+    mappingBytes := SizeUInt(visible);
+end;
+
+{$ifdef CPUX86_64}
+procedure testMapping(var ctx: TTestContext);
+const capacity = 16 * 1024 * 1024;
+begin
+    test.harness.Assert(@ctx, (mappingBytes(uint64(1) shl 32, capacity, 640*480*4) = capacity)
+        and (mappingBytes(uint64(1) shl 32, capacity, 1920*1080*4) = capacity)
+        and (mappingBytes($FFF00000, capacity, 4096) = capacity)
+        and (mappingBytes($E0000000, capacity, 4096) = 4096)
+        and (mappingBytes(uint64(1) shl 32, capacity, capacity + 1) = 0),
+        'BGA growing modes share one high BAR extent and respect VRAM capacity');
+end;
+{$endif}
+
 { GPU framework: setMode callback }
 function bgaSetMode(width, height : uint32; bpp : uint8;
                      var info : TGPUModeInfo) : boolean;
 var
     mapped: pointer;
+    extent: SizeUInt;
     bytes: uint64;
     oldWidth, oldHeight, oldBPP, oldEnable: uint16;
 begin
@@ -161,9 +192,9 @@ begin
     if (width = 0) or (height = 0) or (width > 65535) or
        (height > 65535) or (bpp <> 32) then exit;
     bytes := uint64(width) * height * 4;
-    if (BGAMemoryBytes = 0) or (bytes > BGAMemoryBytes) or
-       (bytes > High(SizeUInt)) then exit;
-    mapped := arch.platform.memory.mapDevice(BGAFramebuffer, SizeUInt(bytes));
+    extent := mappingBytes(BGAFramebuffer, BGAMemoryBytes, bytes);
+    if extent = 0 then exit;
+    mapped := arch.platform.memory.mapDevice(BGAFramebuffer, extent);
     if mapped = nil then exit;
     oldWidth := bgaReadReg(BGA_REG_XRES);
     oldHeight := bgaReadReg(BGA_REG_YRES);
