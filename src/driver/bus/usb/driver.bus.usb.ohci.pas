@@ -1048,6 +1048,10 @@ begin
         ptControl: ohci_submit := ohci_submit_control(hc, transfer, payload, bounce);
         ptInterrupt, ptBulk: ohci_submit := ohci_submit_async(hc, transfer, payload, bounce);
     end;
+    {$ifdef UNIT_TESTS_COMPLEX}
+    if ohci_submit and (driver.dma.reach32(PtrUInt(payload), transfer^.BufferLen) = dmaDirect) then
+        transfer^.DMA32Bytes := transfer^.BufferLen;
+    {$endif}
     if not ohci_submit then driver.dma.release(bounce);
 end;
 

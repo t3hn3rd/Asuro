@@ -246,6 +246,9 @@ type
         Buffer    : Pointer;
         BufferLen : uint32;
         ActualLen : uint32;      { Bytes actually transferred }
+        {$ifdef UNIT_TESTS_COMPLEX}
+        DMA32Bytes : uint32;     { Payload bytes submitted to a 32-bit DMA controller. }
+        {$endif}
         Status    : TUSBTransferStatus;
         Setup     : TUSBSetupPacket; { For control transfers }
         HCPriv    : Pointer;     { HC-specific data (TD chain, etc.) }

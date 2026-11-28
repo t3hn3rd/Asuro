@@ -33,7 +33,7 @@ procedure UnitTest;
 
 implementation
 
-uses {$ifdef UNIT_TESTS_COMPLEX}driver.dma,{$endif} {$ifdef ASURO_TEST_STORAGE}core.clock,{$endif} driver.mgr, memory.heap, driver.storage.types,
+uses {$ifdef ASURO_TEST_STORAGE}core.clock,{$endif} driver.mgr, memory.heap, driver.storage.types,
      driver.storage.mgr, driver.bus.usb.core, driver.bus.usb.types,
      proc.mgr, proc.types, arch.common.legacyirq, arch.platform.process, arch.platform.interrupts,
      core.util, arch.platform.cpu, io.syslog, io.stdio, core.strings,
@@ -258,6 +258,11 @@ begin
     c^.CBW.Command[0] := opcode;
 end;
 
+{$ifdef UNIT_TESTS_COMPLEX}
+var watchedCaller: pointer;
+    watchedBytes: uint32;
+{$endif}
+
 { Submission never waits for transfer completion. The private transfer and
   DMA buffer remain owned by this device until the HC reports completion. }
 procedure submit_stage(c : PMSDevice);
@@ -270,8 +275,17 @@ begin
     c^.InFlight := true;
     flags := arch.platform.cpu.lock;
     if c^.USB^.HC^.HCType = USB_HC_XHCI then arch.platform.cpu.unlock(flags);
+    {$ifdef UNIT_TESTS_COMPLEX}
+    c^.Transfer.DMA32Bytes := 0;
+    {$endif}
     accepted := false;
     if not c^.Offline then accepted := c^.USB^.HC^.fnSubmit(c^.USB^.HC, @c^.Transfer);
+    {$ifdef UNIT_TESTS_COMPLEX}
+    if accepted and (c^.USB^.HC^.HCType = USB_HC_OHCI) and (watchedCaller <> nil) and
+       (c^.Phase = bpData) and (c^.RequestPhase = rpData) and
+       (c^.Request^.Buffer = watchedCaller) and (c^.Transfer.Buffer <> watchedCaller) then
+        inc(watchedBytes, c^.Transfer.DMA32Bytes);
+    {$endif}
     arch.platform.cpu.unlock(flags);
     if not accepted then begin
         c^.InFlight := false;
@@ -335,8 +349,6 @@ begin
 end;
 
 {$ifdef UNIT_TESTS_COMPLEX}
-var watchedCaller: pointer;
-    watchedBytes: uint32;
 
 procedure watchStaging(caller: pointer);
 begin
@@ -377,12 +389,6 @@ begin
         memcpy(PtrUInt(c^.Request^.Buffer) + c^.RequestOffset + c^.DataOffset,
                PtrUInt(buffer), count);
     c^.Phase := bpData;
-    {$ifdef UNIT_TESTS_COMPLEX}
-    if (watchedCaller <> nil) and (c^.RequestPhase = rpData) and
-       (c^.Request^.Buffer = watchedCaller) and (c^.USB^.HC^.HCType = USB_HC_OHCI) and
-       (buffer <> watchedCaller) and (driver.dma.reach32(PtrUInt(buffer), count) = dmaDirect) then
-        inc(watchedBytes, count);
-    {$endif}
     submit_bulk(c, ep, buffer, count);
 end;
 
