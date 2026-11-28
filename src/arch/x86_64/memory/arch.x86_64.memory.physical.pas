@@ -45,7 +45,7 @@ var
     spanCount: uint32;
     physicalLimit, descriptorBytes: uint64;
     eligible, used: PUInt32;
-    frameCount, wordCount, hint, lowFrames: uint64;
+    frameCount, wordCount, lowHint, highHint, lowFrames: uint64;
     freeFrames, totalFrames: uint64;
     kernelEnd: uint8; external name 'kernel_end';
 
@@ -339,13 +339,14 @@ begin
     totalFrames := freeFrames;
     bootRanges(info, 0, 0);
     setAvailable(storage, bytes, false);
-    hint := 0;
+    lowHint := 0;
+    highHint := lowFrames;
     field('PMM_FREE_FRAMES', freeFrames);
     field('PMM_MANAGED_LIMIT', spans[spanCount - 1].limit * FRAME_SIZE);
     field('PMM_METADATA', storage);
 end;
 
-function allocateBetween(first, last: uint64): uint64;
+function allocateBetween(first, last: uint64; var hint: uint64): uint64;
 var
     saved: PtrUInt;
     start, finish, idx: uint64;
@@ -354,7 +355,7 @@ begin
     allocateBetween := 0;
     saved := lockIRQ;
     if last > frameCount then last := frameCount;
-    if first < last then begin
+    if (first < last) and (hint <> High(uint64)) then begin
         start := hint;
         if (start < first) or (start >= last) then start := first;
         finish := last;
@@ -381,14 +382,18 @@ begin
             finish := start;
             start := first;
         end;
+        hint := High(uint64); { exhausted until a frame in this range is freed }
     end;
     unlockIRQ(saved);
 end;
 
 function alloc_page(lowOnly: boolean): uint64;
 begin
-    if lowOnly then alloc_page := allocateBetween(0, lowFrames)
-    else alloc_page := allocateBetween(0, frameCount);
+    if not lowOnly then begin
+        alloc_page := alloc_high;
+        if alloc_page <> 0 then exit;
+    end;
+    alloc_page := allocateBetween(0, lowFrames, lowHint);
 end;
 
 function findLowRun(first, limit, pages: uint32): uint32;
@@ -435,7 +440,7 @@ begin
     if (pages = 0) or (pages > limit) then exit;
     saved := lockIRQ;
     first := 0;
-    if hint < limit then first := hint;
+    if lowHint < limit then first := lowHint;
     start := findLowRun(first, limit, pages);
     if (start = High(uint32)) and (first > 0) then begin
         endOfPrefix := first + pages - 1;
@@ -446,7 +451,7 @@ begin
         for i := start to start + pages - 1 do
             used[i shr 5] := used[i shr 5] or (uint32(1) shl (i and 31));
         dec(freeFrames, pages);
-        hint := start + pages;
+        lowHint := start + pages;
         alloc_low_run := physicalFrame(start) * FRAME_SIZE;
     end;
     unlockIRQ(saved);
@@ -454,7 +459,7 @@ end;
 
 function alloc_high: uint64;
 begin
-    alloc_high := allocateBetween(lowFrames, frameCount);
+    alloc_high := allocateBetween(lowFrames, frameCount, highHint);
 end;
 
 function free_page(address: uint64): boolean;
@@ -475,7 +480,9 @@ begin
     if ((eligible[idx shr 5] and used[idx shr 5]) and mask) <> 0 then begin
         used[idx shr 5] := used[idx shr 5] and not mask;
         inc(freeFrames);
-        if idx < hint then hint := idx;
+        if idx < lowFrames then begin
+            if idx < lowHint then lowHint := idx;
+        end else if idx < highHint then highHint := idx;
         free_page := true;
     end;
     unlockIRQ(saved);
@@ -525,8 +532,8 @@ var
     priorSpans: PSpan;
     priorCount: uint32;
     priorEligible, priorUsed: PUInt32;
-    priorLimit, priorFrames, priorLow, priorFree, priorHint: uint64;
-    a, b, c: uint64;
+    priorLimit, priorFrames, priorLow, priorFree, priorLowHint, priorHighHint: uint64;
+    a, b, c, fallback, tableFrame: uint64;
 begin
     saved := lockIRQ;
     priorSpans := spans;
@@ -537,7 +544,8 @@ begin
     priorFrames := frameCount;
     priorLow := lowFrames;
     priorFree := freeFrames;
-    priorHint := hint;
+    priorLowHint := lowHint;
+    priorHighHint := highHint;
     spans := @localSpans[0];
     spanCount := 0;
     physicalLimit := distant * 2;
@@ -552,17 +560,22 @@ begin
     localEligible := 0;
     localUsed := 0;
     freeFrames := 0;
-    hint := 0;
+    lowHint := 0;
+    highHint := lowFrames;
     setAvailable(0, physicalLimit, true);
     testSparseFrames := (frameCount = 6) and (alloc_low_run(2) = 0)
         and reserve_range(boundary + FRAME_SIZE + 1, 1);
-    a := alloc_high;
-    b := alloc_high;
+    a := alloc_page(false);
+    b := alloc_page(false);
     c := alloc_high;
+    fallback := alloc_page(false);
+    tableFrame := alloc_page(true);
     testSparseFrames := testSparseFrames and (a = boundary - FRAME_SIZE)
         and (b = boundary) and (c = distant) and (alloc_high = 0)
+        and (fallback = $1000000) and (tableFrame = $2000000)
+        and free_page(fallback) and free_page(tableFrame)
         and not reserve_range(b, 1) and not free_page(distant - FRAME_SIZE)
-        and free_page(b) and (alloc_high = b) and free_page(a)
+        and free_page(b) and (alloc_page(false) = b) and free_page(a)
         and free_page(b) and free_page(c) and (freeFrames = 5);
     spans := priorSpans;
     spanCount := priorCount;
@@ -572,7 +585,8 @@ begin
     frameCount := priorFrames;
     lowFrames := priorLow;
     freeFrames := priorFree;
-    hint := priorHint;
+    lowHint := priorLowHint;
+    highHint := priorHighHint;
     unlockIRQ(saved);
 end;
 

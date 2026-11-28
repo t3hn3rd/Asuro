@@ -28,3 +28,5 @@ After the FAT32 metadata locking fix on 2026-11-28, all four concurrent cases pa
 Run `python tools/test-storage-differential.py --filesystem ext2` to repeat the concurrent workload on an ext2 partition created with WSL Ubuntu's `mkfs.ext2`. The fixture uses 4 KiB blocks, 128-byte inodes and the filetype and sparse_super features. The runner checks the filesystem reported by the guest and independently mounts the result as ext2, read-only. FAT32 remains the default.
 
 On 2026-11-28 all four concurrent ext2 cases passed on x86-64, covering AHCI and OHCI with both low and high physical backing. Both files matched all 143361 expected bytes after shutdown in every case.
+
+Ordinary page allocations prefer frames at or above 4 GiB and fall back to low frames. Page tables and DMA32 runs use the low range directly. Each range maintains its own search cursor.
