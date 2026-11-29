@@ -21,12 +21,16 @@ unit driver.net.types;
 
 interface
 
+const
+    DHCP_MAX_NAMESERVERS = 63;
+
 type
 
     { Generic }
 
     TMACAddress  = Array[0..5] of uint8;
     TIPv4Address = Array[0..3] of uint8; 
+    TDHCPNameservers = array[0..DHCP_MAX_NAMESERVERS - 1] of TIPv4Address;
 
     TMACPair = record
         Source      : TMACAddress;

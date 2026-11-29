@@ -1,4 +1,4 @@
-# driver.net.proto.arp
+# svc.netd.arp
 
 ARP (Address Resolution Protocol) implementation with cache.
 
@@ -11,7 +11,7 @@ This unit implements ARP over Ethernet (hardware type `$0001`, protocol type `$0
 - `driver.net`
 - `driver.net.types`
 - `driver.net.util`
-- `driver.net.proto.eth2`
+- `svc.netd.eth`
 - `syslog`
 - `terminal`
 
@@ -28,11 +28,11 @@ Linked-list node in the ARP cache:
 
 ## Functions and Procedures
 
-### register
+### Init
 ```pascal
-procedure register;
+procedure Init(const link : TEthernetHooks; settings : PIPv4Configuration; var hooks : TARPHooks);
 ```
-Registers ARP as a promiscuous handler for EtherType `$0806` via `driver.net.proto.eth2.registerTypePromisc`.
+Registers ARP as a promiscuous handler for EtherType `$0806` through the Ethernet callback. Returns the announce, request, and resolve callbacks to `netd` and mounts the cache at `/dev/net/protocol/arp`.
 
 ### recv
 ```pascal
@@ -44,7 +44,7 @@ Processes an incoming ARP frame. Updates the cache with the sender's MAC/IP pair
 ```pascal
 procedure send(op: uint16; target_mac: TMACAddress; target_ip: TIPv4Address);
 ```
-Builds a `TARPHeader` and transmits it via `driver.net.proto.eth2.send` to the specified destination.
+Builds a `TARPHeader` and transmits it via `svc.netd.eth.send` to the specified destination.
 
 ### sendGratuitous
 ```pascal
@@ -82,11 +82,12 @@ function MACToIIPv4(mac: TMACAddress): TIPv4Address;
 ```
 Reverse cache lookup returning the IP for the given MAC, or `NULL_IP` if not found.
 
-### terminal_command_arp
-```pascal
-procedure terminal_command_arp(args: string);
-```
-Terminal command handler. With no arguments, dumps the full ARP cache. With an IP address argument, sends an ARP request for that IP.
+### VFS access
+
+Each cache entry is a read-only file named for its MAC address under
+`/dev/net/protocol/arp`. Reading the file returns the corresponding IPv4 address in
+dotted-decimal text. Opening the file takes a snapshot of the value. Write
+an IPv4 address to `/dev/net/protocol/arp/request` to send an ARP request.
 
 ## Notes
 

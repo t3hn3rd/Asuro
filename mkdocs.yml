@@ -179,15 +179,9 @@ nav:
       - Network:
         - Overview: src/driver/net/driver.net.md
         - Types: src/driver/net/driver.net.types.md
+        - Configuration: src/driver/net/driver.net.config.md
         - Utilities: src/driver/net/driver.net.util.md
         - Intel E1000: src/driver/net/dev/driver.net.dev.e1000.md
-        - ARP: src/driver/net/proto/driver.net.proto.arp.md
-        - DHCP: src/driver/net/proto/driver.net.proto.dhcp.md
-        - Ethernet II: src/driver/net/proto/driver.net.proto.eth2.md
-        - ICMP: src/driver/net/proto/driver.net.proto.icmp.md
-        - IPv4: src/driver/net/proto/driver.net.proto.ipv4.md
-        - TCP: src/driver/net/proto/driver.net.proto.tcp.md
-        - UDP: src/driver/net/proto/driver.net.proto.udp.md
       - Storage:
         - Types: src/driver/storage/driver.storage.types.md
         - Manager: src/driver/storage/driver.storage.mgr.md
@@ -252,7 +246,20 @@ nav:
       - Graphics Daemon: src/svc/svc.gfxd.md
       - Settings Registry: src/svc/svc.regd.md
       - Settings Service: src/svc/svc.cfgd.md
-      - Network Configuration: src/svc/svc.netd.md
+      - Network Service:
+          - Configuration: src/svc/netd/svc.netd.md
+          - ARP: src/svc/netd/svc.netd.arp.md
+          - Ethernet II: src/svc/netd/svc.netd.eth.md
+          - ICMP: src/svc/netd/svc.netd.icmp.md
+          - IPv4: src/svc/netd/svc.netd.ipv4.md
+          - TCP: src/svc/netd/svc.netd.tcp.md
+          - UDP: src/svc/netd/svc.netd.udp.md
+      - DHCP Service:
+          - Daemon: src/svc/dhcpd/svc.dhcpd.md
+          - Protocol: src/svc/dhcpd/svc.dhcpd.proto.md
+      - DNS Service:
+          - Daemon: src/svc/dnsd/svc.dnsd.md
+          - Resolver: src/svc/dnsd/svc.dnsd.resolver.md
       - USB Daemon: src/svc/svc.usbd.md
     - Applications:
       - Manager: src/app/app.mgr.md
@@ -268,6 +275,8 @@ nav:
       - Notepad: src/app/app.notepad.md
       - Partition Commands: src/app/app.partcmd.md
       - Ping: src/app/app.ping.md
+      - TCP Commands: src/app/app.tcp.md
+      - Network Information: src/app/app.netinfo.md
       - Set Resolution: src/app/app.setres.md
       - Test Commands: src/app/app.testcmd.md
       - UI Debug: src/app/app.uidebug.md
@@ -300,6 +309,7 @@ nav:
     - Namespace: planning/namespace.md
     - Process Management: planning/processmanagement.md
     - TCP: planning/tcp.md
+    - Network Stack Overhaul: planning/network-stack.md
     - Tracer: planning/tracer.md
     - VFS: planning/vfs.md
     - VFS Event Bus: planning/event-bus.md
