@@ -181,6 +181,7 @@ var
     rx_curr  : uint16;
     tx_curr  : uint16;
     dmaAllocation: void;
+    txSubmissions: array[0..E1000_NUM_TX_DESC-1] of uint32;
     dmaBase: PtrUInt;
 
 procedure writeRegister(const regs: TRegisters; offset: uint16; value: uint32);
@@ -517,7 +518,7 @@ begin
     writeCardType();
 
     PCI_Info:= PPCI_Device(ptr);
-    if (PCI_Info = nil) or (PCI_Info^.interrupt_line >= 16) or
+    if (PCI_Info = nil) or
        not arch.platform.interrupts.supportsPCILine(PCI_Info^.interrupt_line) then begin
         io.syslog.logln('E1000', 'Missing device or unsupported PCI interrupt line.');
         exit;
@@ -640,21 +641,41 @@ function sendPacket(p_data : void; p_len : uint16) : sint32;
 var
     flags, buffer: PtrUInt;
 begin
+    slot: uint16;
+    descriptor: PE1000_tx_desc;
+    submission, remaining: uint32;
     sendPacket := 1;
     if (not loaded) or (p_data = nil) or (p_len = 0) or (p_len > 2048) then exit;
     flags := arch.platform.cpu.lock;
-    if (tx_descs[tx_curr]^.status and TSTA_DD) <> 0 then begin
-        buffer := dmaBase + (2 + E1000_NUM_RX_DESC + tx_curr) * 4096;
-        memcpy(PtrUInt(p_data), buffer, p_len);
-        tx_descs[tx_curr]^.length := p_len;
-        tx_descs[tx_curr]^.cmd := CMD_EOP or CMD_IFCS or CMD_RS;
-        tx_descs[tx_curr]^.status := 0;
-        tx_curr := (tx_curr + 1) mod E1000_NUM_TX_DESC;
-        writeRegister(registers, REG_TXDESCTAIL, tx_curr);
-        sendPacket := 0;
+    slot := tx_curr;
+    descriptor := tx_descs[slot];
+    if (descriptor^.status and TSTA_DD) = 0 then begin
+        arch.platform.cpu.unlock(flags);
+        exit;
     end;
     arch.platform.cpu.unlock(flags);
+    buffer := dmaBase + (2 + E1000_NUM_RX_DESC + slot) * 4096;
+    memcpy(PtrUInt(p_data), buffer, p_len);
+    descriptor^.length := p_len;
+    descriptor^.cmd := CMD_EOP or CMD_IFCS or CMD_RS;
+    descriptor^.status := 0;
+    inc(txSubmissions[slot]);
+    submission := txSubmissions[slot];
+    tx_curr := (slot + 1) mod E1000_NUM_TX_DESC;
+    writeRegister(registers, REG_TXDESCTAIL, tx_curr);
 end;
+
+    { Reuse also proves completion if another sender wrapped the ring while
+      this caller was preempted. The NIC owns the buffer even on timeout. }
+    remaining := 1000000;
+    while remaining > 0 do begin
+        if ((puint8(@descriptor^.status)^ and TSTA_DD) <> 0) or
+           (puint32(@txSubmissions[slot])^ <> submission) then begin
+            sendPacket := 0;
+            exit;
+        end;
+        dec(remaining);
+    end;
 
 {$ifdef UNIT_TESTS}
 const TEST_PORT = $1230;
