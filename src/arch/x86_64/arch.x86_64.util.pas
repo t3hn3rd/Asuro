@@ -13,7 +13,6 @@
 {
     Provide low-level CPU, port I/O and interrupt-state helpers.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.util;
 

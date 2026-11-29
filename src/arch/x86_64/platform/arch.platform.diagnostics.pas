@@ -13,7 +13,6 @@
 {
     Build-selected x86_64 adapter.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.platform.diagnostics;
 

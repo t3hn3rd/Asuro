@@ -13,7 +13,6 @@
 {
     Shared PC interrupt-controller programming. Call with interrupts disabled.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.common.legacyirq;
 

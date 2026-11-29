@@ -142,7 +142,6 @@ begin
     driver.net.proto.udp.register;
     //l5
     driver.net.proto.dhcp.register;
-    driver.net.dev.e1000.init;
     io.stdio.registerCommand('ARP', @driver.net.proto.arp.terminal_command_arp, 'Get ARP Table.');
     io.stdio.registerCommand('IFCONFIG', @driver.net.proto.ipv4.terminal_command_ifconfig, 'Configure Network Settings.');
     io.stdio.registerCommand('TCPCONNECT', @driver.net.proto.tcp.terminal_command_tcpconnect, 'Connect to a TCP host and send Hello World.');

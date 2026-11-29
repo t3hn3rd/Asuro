@@ -13,7 +13,6 @@
 { Path syntax shared by VFS and boot consumers; no volume or driver access.
   Returned strings are caller-owned. Normalization is lexical, not symlink
   resolution, and never climbs above the root.
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.storage.path;
 

@@ -36,6 +36,8 @@ Receive setup enables unicast and multicast promiscuous reception, broadcast rec
 
 ## Functions and Procedures
 
+The E1000 unit registers its own boot callback at the `device` gate. The callback registers the three Intel PCI device IDs with the driver manager before PCI enumeration at `bus.late`.
+
 ### load
 ```pascal
 function load(ptr: pointer): boolean;

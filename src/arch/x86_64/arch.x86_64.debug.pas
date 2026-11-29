@@ -13,7 +13,6 @@
 {
     Initialize early serial diagnostics for the 64-bit kernel.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.debug;
 

@@ -30,6 +30,20 @@ begin
     allocateHeapPage := allocate_region(1);
 end;
 
+function allocateLowRun(pages: uint32): PtrUInt;
+begin
+    allocateLowRun := alloc_low_run(pages);
+end;
+
+procedure releaseLowRun(address: PtrUInt; pages: uint32);
+begin
+    while pages <> 0 do begin
+        free_page(address);
+        inc(address, FRAME_SIZE);
+        dec(pages);
+    end;
+end;
+
 function allocateLarge(pages: uint32): PtrUInt;
 begin
     allocateLarge := allocate_region(pages);

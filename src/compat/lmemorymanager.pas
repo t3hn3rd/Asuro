@@ -1,4 +1,3 @@
-// Copyright 2026 Aaron Hance
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,7 +12,6 @@
 { Compatibility shim: wasuro references the old unit name 'lmemorymanager'.
   Since wasuro/ cannot be modified, this unit re-exports the public API of
   memory.heap so that 'uses lmemorymanager' continues to compile.
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit lmemorymanager;
 

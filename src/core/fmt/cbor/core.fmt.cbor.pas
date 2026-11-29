@@ -1,20 +1,3 @@
-// Copyright 2026 Aaron Hance
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-// http://www.apache.org/licenses/LICENSE-2.0
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-{
-    Read and write Concise Binary Object Representation data.
-
-    @author(Aaron Hance <ah@aaronhance.me>)
-}
 unit core.fmt.cbor;
 
 {$MODESWITCH RESULT}
@@ -168,11 +151,7 @@ begin
     fraction := head.Argument and ((QWord(1) shl fractionBits) - 1);
     exponent := (head.Argument shr fractionBits) and (bias * 2 + 1);
     if head.Kind = cborFloat16 then raw.Bits := (head.Argument shr 15) shl 63
-    else begin
-        raw.Bits := 0;
-        if LongInt(uint32(head.Argument)) < 0 then
-            raw.Bits := QWord(1) shl 63;
-    end;
+    else raw.Bits := QWord(uint32(head.Argument) shr 31) shl 63;
     if exponent = bias * 2 + 1 then exponent := 2047
     else if exponent <> 0 then exponent := exponent + 1023 - bias
     else if fraction <> 0 then begin

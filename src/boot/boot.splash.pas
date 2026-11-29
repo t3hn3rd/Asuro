@@ -1,5 +1,4 @@
 //  Copyright 2026 Kieron Morris
-//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -22,7 +21,6 @@
     drives the LVGL timer pipeline and flushes the framebuffer.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit boot.splash;
 
@@ -264,11 +262,7 @@ end;
 {$endif}
 
 Initialization
-    {$ifdef CPUX86_64}
     boot.mgr.registerBoot('boot.splash', @init, 'Boot Splash Screen', 'driver.video_late');
-    {$else}
-    boot.mgr.registerBoot('boot.splash', @init, 'Boot Splash Screen', 'core.panic');
-    {$endif}
     boot.mgr.registerBoot('boot.splash.teardown', @teardown, 'Stop Splash Screen', BOOT_MGR_BARRIER_FINAL);
 
 end.

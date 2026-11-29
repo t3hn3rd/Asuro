@@ -91,5 +91,6 @@ their lengths and embedded NULs. Chunked strings and indefinite containers
 are materialised as their definite counterparts. Use `GetArraySize` and
 `GetArrayItem` for arrays and the header helpers for numeric conversions.
 
-The shared complex suite covers float conversion, owned map parsing and duplicate
-key rejection. In the x86-64 Ninja test build, all 810 CBOR checks passed.
+The shared complex suite checks the exact binary64 encodings when widening
+binary32 values, including negative numbers and negative zero. It also covers
+owned map parsing and duplicate key rejection.

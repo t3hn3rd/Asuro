@@ -70,4 +70,6 @@ ICMP callback: records the error reason and sets `Result` to `prGotError`.
 
 ## Notes
 
-Round-trip time is reported in BIOS timer ticks (the counter runs at approximately 1024 Hz), not milliseconds. Error reasons include: `aecFailedToResolveHost`, `aecNoRouteToHost`, `aecTimeout`, and `aecTTLExpired`.
+Each invocation frees its state and destination address after the request loop finishes.
+
+As on the original i386 implementation, the displayed round-trip value is the raw timer tick difference. The command labels it `ms`. Error reasons include: `aecFailedToResolveHost`, `aecNoRouteToHost`, `aecTimeout`, and `aecTTLExpired`.

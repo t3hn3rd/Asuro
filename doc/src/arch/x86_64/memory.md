@@ -8,16 +8,16 @@ Shared callers import `arch.platform.cpu`, `memory`, `interrupts`, `process` or 
 
 ## FAT32 high-memory differential
 
-Build the native `test:complex` ISO, then run the two commands below on Windows with Python, VirtualBox and a WSL distribution named `Ubuntu` containing `mkfs.fat` and Linux VFAT mount support.
+Build the native `test:complex` ISO, then run the two commands below on Windows with PowerShell, VirtualBox and a WSL distribution named `Ubuntu` containing `mkfs.fat` and Linux VFAT mount support.
 
 ```powershell
-python tools/test-storage-differential.py
-python tools/test-storage-differential.py --serial
+.\tools\test-storage-differential.ps1
+.\tools\test-storage-differential.ps1 -Serial
 ```
 
-Each command boots four fresh 6 GiB VMs from the same ISO. Each VM has a disposable FAT32 partition labelled `ASURODIFF` and a fixture identifier in its MBR. The guest checks both before starting the write workload. Use `--controller ahci` or `--controller ohci` for one pair. The runner prints the location of its per-case serial logs and offline results under the build directory. A failing case makes the command exit with status 1.
+Each command boots four fresh 6 GiB VMs from the same ISO. Each VM has a disposable FAT32 partition labelled `ASURODIFF` and a fixture identifier in its MBR. The guest checks both before starting the write workload. Use `-Controller ahci` or `-Controller ohci` for one pair. The runner prints the location of its per-case serial logs and offline results under the build directory. A failing case makes the command exit with status 1.
 
-Each worker verifies all 33 physical pages of its high virtual buffer are in the selected address range. The workers use different deterministic byte patterns and separate files in the same directory. Each appends 4095, 4096, 4097 and 131073 bytes through VFS, closes, reopens and checks each extent, with guards around unaligned buffers. The guest watchdog reports the worker, offset, transfer length and operation phase on a timeout. A separate aligned sector read bypasses FAT caching. On OHCI it checks that OHCI submitted 512 DMA-addressable bytes for that request, including when it bounced the mass-storage driver’s private buffer. After power-off the host independently mounts a read-only clone and checks each file against the expected 143361 bytes.
+Each worker verifies all 33 physical pages of its high virtual buffer are in the selected address range. The workers use different deterministic byte patterns and separate files in the same directory. Each appends 4095, 4096, 4097 and 131073 bytes through VFS, closes, reopens and checks each extent, with guards around unaligned buffers. In serial mode the second worker starts after the first finishes. The guest watchdog reports the worker, offset, length and phase when both the operation and device completions have shown no progress for 30 seconds. The host caps each OHCI case at 15 minutes and each AHCI case at 150 seconds. A separate aligned sector read bypasses FAT caching. On OHCI it checks that OHCI submitted 512 DMA-addressable bytes for that request, including when it bounced the mass-storage driver’s private buffer. After power-off the host independently mounts a read-only clone and checks each file against the expected 143361 bytes.
 
 On 2026-11-27, all four serialized cases passed. All four concurrent cases failed on the same ISO. One worker's first 4095-byte read returned zero after a successful write and close. The other worker's file matched in full. Offline inspection found the affected file empty or missing. The failure reproduced with both controllers and both physical placements. In traced AHCI runs with both physical placements, FAT32EnsureDirEntry selected slot 1 of root directory sector 0x1002 for both files. Both creates wrote a full sector from a private snapshot. When WORKA.BIN closed, its saved slot already held WORKB.BIN, and FAT32CloseFile updated that entry with the first file's size and starting cluster. The host found WORKA.BIN missing in both runs.
 
@@ -25,7 +25,7 @@ After the FAT32 metadata locking fix on 2026-11-28, all four concurrent cases pa
 
 ### Ext2 coverage
 
-Run `python tools/test-storage-differential.py --filesystem ext2` to repeat the concurrent workload on an ext2 partition created with WSL Ubuntu's `mkfs.ext2`. The fixture uses 4 KiB blocks, 128-byte inodes and the filetype and sparse_super features. The runner checks the filesystem reported by the guest and independently mounts the result as ext2, read-only. FAT32 remains the default.
+Run `.\tools\test-storage-differential.ps1 -Filesystem ext2` to repeat the concurrent workload on an ext2 partition created with WSL Ubuntu's `mkfs.ext2`. The fixture uses 4 KiB blocks, 128-byte inodes and the filetype and sparse_super features. The runner checks the filesystem reported by the guest and independently mounts the result as ext2, read-only. FAT32 remains the default.
 
 On 2026-11-28 all four concurrent ext2 cases passed on x86-64, covering AHCI and OHCI with both low and high physical backing. Both files matched all 143361 expected bytes after shutdown in every case.
 

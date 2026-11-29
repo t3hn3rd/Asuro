@@ -9,7 +9,7 @@ The x86-64 profile selects `ppcx64`, ELF64 objects, its own linker script and `a
 | Boot graph on the kernel stack | `finish_boot` | Run shared console, storage, process, USB and PCI registrations in dependency order. Mount volumes once in the late phase. |
 | Interactive desktop | `app.mgr`, `svc.gfxd` | Register applications and create the graphics process in the late phase. Initialize the desktop after splash teardown. |
 
-The boot stub sets COM1 to 115200 baud for diagnostics. On entry to Pascal, the shared serial driver configures COM2 through COM4 for 38400 baud, 8 data bits, no parity and one stop bit. The native test runner reads back the line format and baud divisor of each secondary UART present.
+The boot stub sets COM1 to 38400 baud for diagnostics. On both targets the shared serial driver configures COM1 through COM4 at the immediate boot gate for 38400 baud, 8 data bits, no parity and one stop bit. The native test runner reads back the line format and baud divisor of each UART present.
 
 The service graph uses the already initialized serial log as a dependency. Filesystem drivers and the storage manager are ready before PCI discovery publishes devices. See the [boot manager](../../boot/boot.mgr.md) and [build and boot commands](../../../planning/x86_64.md#build-and-boot).
 

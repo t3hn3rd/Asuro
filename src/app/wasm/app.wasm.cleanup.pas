@@ -1,4 +1,3 @@
-// Copyright 2026 Aaron Hance
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +20,6 @@
     by mirroring the known allocation patterns from the parser and VM.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit app.wasm.cleanup;
 

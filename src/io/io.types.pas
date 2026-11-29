@@ -12,7 +12,6 @@
 
 { Shared I/O data contracts without console, driver or runtime dependencies.
   Types extracted from io.stdio by Kieron Morris.
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit io.types;
 

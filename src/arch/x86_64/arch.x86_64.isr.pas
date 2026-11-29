@@ -13,7 +13,6 @@
 {
     Install native interrupt gates and dispatch exception frames.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.isr;
 

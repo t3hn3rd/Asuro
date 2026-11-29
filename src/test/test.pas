@@ -64,9 +64,9 @@ uses
     core.ds.cfifols,
     core.ds.lifo,
     core.ds.circ,
-    {$ifdef UNIT_TESTS}core.version, io.stdio,{$endif}
+    {$ifdef UNIT_TESTS}boot.splash, core.version, io.stdio,{$endif}
     {$if defined(UNIT_TESTS) and (defined(TEST_ONLY) or not defined(CPUX86_64))}
-    app.wasm, wasm.test, wasm.test.framework, arch.platform.memory,
+    wasm.test, wasm.test.framework, arch.platform.memory,
     {$endif}
     core.ds.minh,
     core.ds.maxh,
@@ -74,7 +74,7 @@ uses
     driver.storage.vfs,
     {$ifndef CPUX86_64}driver.storage.test,{$endif}
     driver.storage.bench,
-    core.clock,
+    driver.storage.bench.clock,
     driver.storage.metatest,
     driver.storage.perftest,
     driver.storage.ctl.ahci,
@@ -107,7 +107,6 @@ begin
     end;
     {$endif}
     test.harness.Start(@ctx, 'wasm.test');
-    app.wasm.init;
     wasm.test.run_all_tests;
     test.harness.Assert(@ctx, TotalTests > 0, 'upstream tests executed');
     test.harness.Assert(@ctx, FailedTests = 0, 'upstream tests passed');
@@ -163,6 +162,7 @@ begin
     core.ds.lifo.UnitTest;
     core.ds.circ.UnitTest;
     {$ifdef UNIT_TESTS}
+    boot.splash.UnitTest;
     test.harness.Start(@ctx, 'boot.services');
     test.harness.Assert(@ctx, (findCommand('PS') <> nil) and (proc.mgr.findByName('gfxd') <> nil),
                         'application commands and graphics process are ready during late boot');
@@ -177,7 +177,7 @@ begin
     test.harness.Assert(@ctx, findCommand('REBOOT') <> nil, 'REBOOT registered');
     test.harness.Assert(@ctx, commandPrints('CPU', 'CPU Capabilities:'), 'CPU output');
     test.harness.Finish(@ctx);
-    {$ifndef CPUX86_64}runWasmTests;{$endif}
+
     {$endif}
     core.ds.minh.UnitTest;
     core.ds.maxh.UnitTest;
@@ -203,7 +203,7 @@ begin
     { Run complex unit tests }
     core.fmt.json.UnitTest;
     core.fmt.cbor.tests.UnitTest;
-    core.clock.UnitTest;
+    driver.storage.bench.clock.UnitTest;
     driver.storage.bench.UnitTest;
     {$ifndef SCHEDULED_STORAGE_TESTS}driver.storage.metatest.UnitTest;{$endif}
     driver.storage.perftest.UnitTest;
@@ -211,7 +211,7 @@ end;
 
 procedure finish();
 begin
-    {$if defined(CPUX86_64) and defined(TEST_ONLY)}runWasmTests;{$endif}
+    {$if defined(UNIT_TESTS) and (defined(TEST_ONLY) or not defined(CPUX86_64))}runWasmTests;{$endif}
     { Finished }
     io.syslog.logln('test', 'Unit tests finished.');
 
@@ -254,9 +254,9 @@ initialization
             boot.mgr.registerBoot('asuro.test.run.complex', @runComplexTests, 'Run Complex Unit Tests', 'asuro.test.run.standard');
         {$ENDIF}
         {$ifdef SCHEDULED_STORAGE_TESTS}
-        boot.mgr.registerBoot('asuro.test.finish', @queueStorageTests, 'Queue storage tests', 'asuro.test.run.*');
+        boot.mgr.registerBoot('asuro.test.finish', @queueStorageTests, 'Queue storage tests', 'app.wasm.runner');
         {$else}
-        boot.mgr.registerBoot('asuro.test.finish', @finish, 'Finish Unit Tests', 'asuro.test.run.*');
+        boot.mgr.registerBoot('asuro.test.finish', @finish, 'Finish Unit Tests', 'app.wasm.runner');
         {$endif}
     {$ENDIF}
 

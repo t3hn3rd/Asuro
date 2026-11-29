@@ -13,7 +13,6 @@
 { 4 KiB physical frames. Metadata is carved once from verified low RAM before
   the heap exists. Non-available memory-map entries always override available
   entries. Only the BSP is active; IRQ exclusion is not an SMP lock.
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.memory.physical;
 

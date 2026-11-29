@@ -13,7 +13,6 @@
 {
     Report native faults using the saved CPU state.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.panic;
 

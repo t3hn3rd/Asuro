@@ -4,7 +4,6 @@
 {
     Verify native storage transfers with guarded low- and high-memory buffers.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.test.storage;
 
@@ -16,7 +15,7 @@ procedure run;
 implementation
 {$ifdef UNIT_TESTS_COMPLEX}
 uses arch.x86_64.memory.physical, arch.x86_64.memory.virtual, arch.platform.cpu,
-    arch.x86_64.util, core.strings, core.clock, proc.types, proc.mgr,
+    arch.x86_64.util, core.strings, driver.storage.bench.clock, proc.types, proc.mgr,
     driver.storage.types, driver.storage.vfs, driver.storage.mgr,
     driver.storage.vol.mgr, driver.storage.ctl.usb, memory.heap, test.harness, debug.early;
 
@@ -25,6 +24,7 @@ const
     guard = 17;
     maxLength = 131073;
     seed = $5317;
+    stallUS = 30000000;
 type
     PJob = ^TJob;
     TJob = record
@@ -58,7 +58,7 @@ end;
 procedure arm(j: PJob; phase: uint32);
 begin
     j^.phase := phase;
-    j^.deadline := core.clock.nowUS + 30000000;
+    j^.deadline := driver.storage.bench.clock.nowUS + stallUS;
 end;
 
 function place(j: PJob; highPages: boolean): boolean;
@@ -146,8 +146,6 @@ var j: PJob;
 begin
     j := PJob(ctx^.Local);
     while puint32(@startWork)^ = 0 do proc_yield;
-    if serialControl and (j^.id = 1) then
-        while puint32(@jobs[0].done)^ = 0 do proc_sleep_ms(1);
     j^.ok := true;
     for k := 0 to 3 do begin
         j^.length := lengths[k];
@@ -170,6 +168,50 @@ begin
     field('DIFF_GUARDS_INTACT', ord(j^.intact));
 end;
 
+function runWorkers(device: PStorage_Device; first, last: uint32): boolean;
+var i, completed: uint32;
+    stats: TStorageStats;
+    now, deviceDeadline: uint64;
+    pending: boolean;
+begin
+    runWorkers := true;
+    startWork := 0;
+    for i := first to last do begin
+        arm(@jobs[i], 0);
+        if proc.mgr.create('storage diff', @worker, void(@jobs[i]), 1) = nil then begin
+            jobs[i].done := 1;
+            runWorkers := false;
+        end;
+    end;
+    storage_get_stats(device, stats);
+    completed := stats.Completed;
+    deviceDeadline := driver.storage.bench.clock.nowUS + stallUS;
+    startWork := 1;
+    repeat
+        proc_sleep_ms(10);
+        storage_get_stats(device, stats);
+        now := driver.storage.bench.clock.nowUS;
+        if stats.Completed <> completed then begin
+            completed := stats.Completed;
+            deviceDeadline := now + stallUS;
+        end;
+        pending := false;
+        for i := first to last do
+            if puint32(@jobs[i].done)^ = 0 then begin
+                pending := true;
+                if (now > jobs[i].deadline) and (now > deviceDeadline) then begin
+                    describe(@jobs[i]);
+                    puts('DIFF_TIMEOUT'#13#10);
+                    bootstrap_halt;
+                end;
+            end;
+    until not pending;
+    for i := first to last do begin
+        describe(@jobs[i]);
+        if not jobs[i].ok then runWorkers := false;
+    end;
+end;
+
 function exercise(vol: PStorage_Volume; highPages: boolean): boolean;
 var i: uint32;
     staged: uint32;
@@ -184,7 +226,7 @@ begin
     field('DIFF_CONTROLLER', ord(vol^.device^.controller));
     jobs[0].path := '/disk/ASURODIFF-TEST/WORKA.BIN';
     jobs[1].path := '/disk/ASURODIFF-TEST/WORKB.BIN';
-    ok := core.clock.prepare;
+    ok := driver.storage.bench.clock.prepare;
     for i := 0 to 1 do begin
         jobs[i].id := i;
         if ok then ok := place(@jobs[i], highPages);
@@ -207,27 +249,10 @@ begin
         end;
     end;
     if ok then begin
-        for i := 0 to 1 do begin
-            arm(@jobs[i], 0);
-            if proc.mgr.create('storage diff', @worker, void(@jobs[i]), 1) = nil then begin
-                jobs[i].done := 1;
-                ok := false;
-            end;
-        end;
-        startWork := 1;
-        repeat
-            proc_sleep_ms(10);
-            for i := 0 to 1 do
-                if (puint32(@jobs[i].done)^ = 0) and (core.clock.nowUS > jobs[i].deadline) then begin
-                    describe(@jobs[i]);
-                    puts('DIFF_TIMEOUT'#13#10);
-                    bootstrap_halt;
-                end;
-        until (puint32(@jobs[0].done)^ <> 0) and (puint32(@jobs[1].done)^ <> 0);
-        for i := 0 to 1 do begin
-            describe(@jobs[i]);
-            ok := ok and jobs[i].ok;
-        end;
+        if serialControl then begin
+            ok := runWorkers(vol^.device, 0, 0);
+            if not runWorkers(vol^.device, 1, 1) then ok := false;
+        end else ok := runWorkers(vol^.device, 0, 1);
     end;
     for i := 0 to 1 do
         if jobs[i].arena <> 0 then

@@ -1797,7 +1797,7 @@ var
     lvgl_mtx_locked  : uint32 = 0;
     lvgl_mtx_owner   : pointer = nil;
     lvgl_mtx_depth   : uint32 = 0;
-    lvgl_mtx_waiters : array[0..LVGL_MTX_MAX_WAITERS-1] of uint32;
+    lvgl_mtx_waiters : array[0..LVGL_MTX_MAX_WAITERS-1] of pointer;
     lvgl_mtx_nwait   : uint32 = 0;
 
 procedure lvgl_lock;
@@ -1823,7 +1823,7 @@ begin
         end;
         parked := lvgl_mtx_nwait < LVGL_MTX_MAX_WAITERS;
         if parked then begin
-            lvgl_mtx_waiters[lvgl_mtx_nwait] := cur^.ProcessID;
+            lvgl_mtx_waiters[lvgl_mtx_nwait] := cur;
             inc(lvgl_mtx_nwait);
             cur^.State := psAwaiting;
         end;
@@ -1838,8 +1838,7 @@ end;
 procedure lvgl_unlock;
 var
     irqFlags: PtrUInt;
-    next: PProcessContext;
-    pid: uint32;
+    i: uint32;
 begin
     irqFlags := arch.platform.cpu.lock;
     if lvgl_mtx_owner <> pointer(proc.mgr.CurrentProcess) then begin
@@ -1854,12 +1853,12 @@ begin
     lvgl_mtx_locked := 0;
     lvgl_mtx_owner := nil;
     lvgl_mtx_depth := 0;
-    while lvgl_mtx_nwait <> 0 do begin
-        dec(lvgl_mtx_nwait);
-        pid := lvgl_mtx_waiters[lvgl_mtx_nwait];
-        next := proc.mgr.findByID(pid);
-        if (next <> nil) and (next^.State = psAwaiting) then
-            next^.State := psReady;
+    { Wake all waiters — they will compete for the lock }
+    if lvgl_mtx_nwait > 0 then begin
+        for i := 0 to lvgl_mtx_nwait - 1 do
+            if lvgl_mtx_waiters[i] <> nil then
+                PProcessContext(lvgl_mtx_waiters[i])^.State := psReady;
+        lvgl_mtx_nwait := 0;
     end;
     arch.platform.cpu.unlock(irqFlags);
 end;

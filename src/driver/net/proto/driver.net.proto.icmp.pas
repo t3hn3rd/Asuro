@@ -1,5 +1,4 @@
 //  Copyright 2021 Kieron Morris
-//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -17,7 +16,6 @@
 	Driver->Net->L4->ICMP - Internet Control Message Protocol Driver,
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.net.proto.icmp;
 
@@ -39,30 +37,12 @@ type
     end;
 
 procedure register;
-procedure cancelRequests(userData: void);
 procedure sendICMPRequest(ip : puint8; Sequence : uint16; TTL : uint8; OnRep : TARPReplyCallback; OnErr : TARPErrorCallback; userData : void);
 
 implementation
 
 var
     Handlers : Array[0..255] of TARPHandler;
-
-procedure cancelRequests(userData: void);
-var
-    i: uint32;
-    flags: PtrUInt;
-begin
-    flags := arch.platform.cpu.lock;
-    for i := 1 to 255 do begin
-        if Handlers[i].UserData = userData then begin
-            Handlers[i].Active := false;
-            Handlers[i].UserData := nil;
-            Handlers[i].OnReply := nil;
-            Handlers[i].OnError := nil;
-        end;
-    end;
-    arch.platform.cpu.unlock(flags);
-end;
 
 function nextInactiveHandler : uint8;
 var

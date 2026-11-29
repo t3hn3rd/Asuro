@@ -13,7 +13,6 @@
 {
     i386 initial frame, extracted from proc.mgr (Kieron Morris).
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86.proc.context;
 

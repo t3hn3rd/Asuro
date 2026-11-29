@@ -115,7 +115,7 @@ Forces preemption by setting `TicksUsed := Quantum` then halting with `HLT`. The
 procedure proc_sleep_ms(ms: uint32);
 ```
 
-Yields repeatedly until approximately `ms` milliseconds have elapsed, measured by comparing the BDA 1024 Hz tick counter with overflow handling.
+Uses the original i386 conversion of `(ms * 1024) div 1000`, with a minimum of one tick. Both targets yield until the requested number of raw platform timer ticks has elapsed, accounting for counter wrap.
 
 ### proc_await
 
@@ -144,13 +144,13 @@ Sets the exit code, transitions the process to `psFinished`, and enters an infin
 ### bindResource / unbindResource / unbindResourceNoCleanup / unbindAllResources
 
 ```pascal
-function bindResource(ctx: PProcessContext; kind: TResourceKind; handle: void; cleanup: TResourceCleanup): boolean;
+procedure bindResource(ctx: PProcessContext; kind: TResourceKind; handle: void; cleanup: TResourceCleanup);
 procedure unbindResource(ctx: PProcessContext; handle: void);
 procedure unbindResourceNoCleanup(ctx: PProcessContext; handle: void);
 procedure unbindAllResources(ctx: PProcessContext);
 ```
 
-Manage per-process resource bindings. `bindResource` appends a `TResourceBinding` to the process's resource DList. A false result leaves ownership with the caller. `unbindResource` calls the cleanup callback before removing the binding. `unbindResourceNoCleanup` removes without calling cleanup. `unbindAllResources` detaches the DList, iterates in reverse calling all cleanup callbacks, then frees the list.
+Manage per-process resource bindings. `bindResource` appends a `TResourceBinding` to the process's resource DList. `unbindResource` calls the cleanup callback before removing the binding. `unbindResourceNoCleanup` removes without calling cleanup. `unbindAllResources` detaches the DList, iterates in reverse calling all cleanup callbacks, then frees the list.
 
 ### runCommand
 
@@ -190,7 +190,7 @@ Called from the context-switch ISR. Steps:
 procedure reapFinished;
 ```
 
-On pending exit work the scheduler scans terminal processes, skipping its current stack and PID 0. Outstanding asynchronous file operations defer cleanup until completion requests another pass. Once eligible, the exiting process resumes in a kernel cleanup routine on its own stack. PID and name lookups continue to resolve the process until its slot is removed. Kill and message delivery skip a process already running its finalizer. File-close and resource callbacks can yield. A later scheduler pass removes the slot, notifies the parent and releases the inactive stack and context.
+The scheduler skips its current stack, PID 0 and processes with outstanding file operations. For an eligible terminal process it notifies the parent, closes descriptors, releases resources and frees the inactive stack and context. Cleanup callbacks run during scheduling with interrupts masked and must return without waiting for another task or interrupt.
 
 ### terminal_command_ps
 
@@ -219,4 +219,4 @@ The idle process has PID 0. Process creation takes one ID from `core.rand.rand32
 
 ## Native kernel processes
 
-Both targets use the shared process registry, quantum policy and scheduler-owned cleanup. Architecture code constructs the initial stack and saves and restores the machine context. Process IDs stay stable when registry slots move. A suspended process can acquire streams and resources before becoming runnable. Exit detaches owned resources and runs cleanup callbacks on the exiting stack outside interrupt context. [Native interrupt and context handling](../arch/x86_64/interrupts.md)
+Both targets use the shared process registry, quantum policy and scheduler-owned cleanup. Architecture code constructs the initial stack and saves and restores the machine context. Process IDs stay stable when registry slots move. Shell commands receive their parameters and streams before becoming runnable. Exit detaches owned resources and runs cleanup callbacks on the exiting stack outside interrupt context. [Native interrupt and context handling](../arch/x86_64/interrupts.md)

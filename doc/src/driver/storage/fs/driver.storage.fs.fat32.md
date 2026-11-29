@@ -129,4 +129,4 @@ File and directory deletion write the deleted directory entry before releasing i
 
 Dirty FAT sectors remain eligible for retry until all required copies have been written. A volume with mirroring disabled uses the active FAT selected in the boot record. Explicit VFS close reports filesystem writeback errors, and a failed flush prevents normal volume release.
 
-For quick native checks, run `python tools/test-storage-differential.py --controller ahci`. The full run also exercises OHCI. The FAT32 runner checks both file contents and equality of the mirrored FATs on the offline image.
+For quick native checks, run `.\tools\test-storage-differential.ps1 -Controller ahci`. The full run also exercises OHCI. The FAT32 runner checks both file contents and equality of the mirrored FATs on the offline image.

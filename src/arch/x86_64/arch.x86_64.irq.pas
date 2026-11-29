@@ -13,7 +13,6 @@
 {
     Dispatch hardware interrupts and maintain the native timer.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.irq;
 
@@ -34,7 +33,7 @@ procedure reportLatencySample;
 {$endif}
 
 implementation
-uses {$ifdef ASURO_TEST_STORAGE}core.clock, arch.platform.cpu,{$endif} arch.common.legacyirq, arch.x86_64.util, debug.early, memory.heap;
+uses {$ifdef ASURO_TEST_STORAGE}driver.storage.bench.clock, arch.platform.cpu,{$endif} arch.common.legacyirq, arch.x86_64.util, debug.early, memory.heap;
 type
     PIRQHook = ^TIRQHook;
     TIRQHook = record
@@ -59,14 +58,14 @@ var sampling, sampleInUS: boolean;
 
 function sampleClock: uint64;
 begin
-    if sampleInUS then sampleClock := core.clock.nowUS
+    if sampleInUS then sampleClock := driver.storage.bench.clock.nowUS
     else sampleClock := arch.platform.cpu.readTimestamp;
 end;
 
 procedure startLatencySample;
 var flags: PtrUInt;
 begin
-    sampleInUS := core.clock.prepare;
+    sampleInUS := driver.storage.bench.clock.prepare;
     flags := lockIRQ;
     lastTimer := 0;
     timerGap := 0;

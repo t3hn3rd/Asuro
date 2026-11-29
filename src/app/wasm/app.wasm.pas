@@ -1,4 +1,3 @@
-// Copyright 2026 Aaron Hance
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,30 +12,25 @@
 {
     Initialize the WebAssembly runtime and its I/O hooks.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit app.wasm;
 
 interface
 
-procedure init;
-
 implementation
 
 uses
-    io.syslog,
+    boot.mgr, io.syslog,
     wasm.vm.io,
     wasm;
 
-var
-    initialized: boolean = false;
-
 procedure init;
 begin
-    if initialized then exit;
     wasm.vm.io.io_set_writechar(@io.syslog.logchar);
     wasm.wasm_init;
-    initialized := true;
 end;
+
+initialization
+    boot.mgr.registerBoot('app.wasm', @init, 'Initialize WASM VM Backend', BOOT_MGR_BARRIER_FINAL);
 
 end.

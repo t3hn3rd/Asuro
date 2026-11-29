@@ -22,13 +22,12 @@ type
     TDMAReach = (dmaInvalid, dmaDirect, dmaHigh);
 function reach32(address: PtrUInt; bytes: uint32): TDMAReach;
 function allocate(bytes, alignment: uint32; lowOnly: boolean): pointer;
-{$ifdef CPUX86_64}function allocateLowPages(bytes, alignment: uint32): pointer;{$endif}
+function allocateLowPages(bytes, alignment: uint32): pointer;
 function allocateBounce(bytes: uint32): pointer;
 procedure release(buffer: pointer);
 
 implementation
-uses memory.heap, arch.platform.memory, core.util
-    {$ifdef CPUX86_64}, arch.x86_64.memory.physical{$endif};
+uses memory.heap, arch.platform.memory, core.util;
 type
     POwner = ^TOwner;
     TOwner = record
@@ -57,7 +56,6 @@ begin
     end;
 end;
 
-{$ifdef CPUX86_64}
 function allocateLowPages(bytes, alignment: uint32): pointer;
 var raw, aligned: PtrUInt;
     pages: uint32;
@@ -66,8 +64,8 @@ begin
     allocateLowPages := nil;
     if (bytes = 0) or (alignment = 0) or (alignment > 4096) or
        ((alignment and (alignment - 1)) <> 0) then exit;
-    pages := (PtrUInt(bytes) + alignment - 1 + sizeof(TOwner) + 4095) div 4096;
-    raw := PtrUInt(alloc_low_run(pages));
+    pages := (uint64(bytes) + alignment - 1 + sizeof(TOwner) + 4095) div 4096;
+    raw := arch.platform.memory.allocateLowRun(pages);
     if raw = 0 then exit;
     aligned := (raw + sizeof(TOwner) + alignment - 1) and not PtrUInt(alignment - 1);
     owner := POwner(aligned - sizeof(TOwner));
@@ -76,7 +74,6 @@ begin
     memset(aligned, 0, bytes);
     allocateLowPages := pointer(aligned);
 end;
-{$endif}
 
 function allocate(bytes, alignment: uint32; lowOnly: boolean): pointer;
 var raw, aligned, total: PtrUInt;
@@ -100,35 +97,23 @@ begin
         end;
         kfree(void(raw));
     end;
-    {$ifdef CPUX86_64}
     if lowOnly then allocate := allocateLowPages(bytes, alignment);
-    {$endif}
 end;
 
 function allocateBounce(bytes: uint32): pointer;
 begin
-    allocateBounce := nil;
-    if bytes = 0 then exit;
-    {$ifdef CPUX86_64}
     allocateBounce := allocateLowPages(bytes, 16);
-    {$endif}
 end;
 
 procedure release(buffer: pointer);
 var owner: POwner;
-    {$ifdef CPUX86_64}raw: PtrUInt; i, pages: uint32;{$endif}
 begin
     if buffer = nil then exit;
     owner := POwner(PtrUInt(buffer) - sizeof(TOwner));
-    {$ifdef CPUX86_64}
-    pages := owner^.pages;
-    if pages <> 0 then begin
-        raw := owner^.raw;
-        for i := 0 to pages - 1 do free_page(raw + PtrUInt(i) * 4096);
-        exit;
-    end;
-    {$endif}
-    kfree(void(owner^.raw));
+    if owner^.pages <> 0 then
+        arch.platform.memory.releaseLowRun(owner^.raw, owner^.pages)
+    else
+        kfree(void(owner^.raw));
 end;
 
 end.

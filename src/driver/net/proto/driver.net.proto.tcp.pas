@@ -1,5 +1,4 @@
 //  Copyright 2021 Kieron Morris
-//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -17,7 +16,6 @@
 	Driver->Net->L4->TCP - Transmission Control Protocol Driver.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.net.proto.tcp;
 
@@ -43,7 +41,7 @@ implementation
 
 uses
     memory.heap, core.util, arch.platform.cpu, io.syslog, core.rand, core.ds.lists,
-    driver.net, arch.platform.interrupts, arch.common.legacyirq,
+    driver.net, arch.platform.interrupts,
     core.strings, driver.net.proto.arp,
     proc.mgr, proc.types;
 
@@ -81,7 +79,6 @@ const
 var
     Connections : PDList;
     Registered  : Boolean = false;
-    TimerFraction: uint32;
 
 type
     PPtrUInt = ^PtrUInt;
@@ -680,7 +677,7 @@ begin
         tcb^.RTTMeasuring := true;
         tcb^.RTTSeqNum := tcb^.SND_NXT + payloadLen;
         if isSYN then tcb^.RTTSeqNum := tcb^.SND_NXT + 1;
-        tcb^.RTTStartTime := networkTicks;
+        tcb^.RTTStartTime := uint32(arch.platform.interrupts.timerTicks);
     end;
 
     { Reset keep-alive timer on any send }
@@ -699,7 +696,7 @@ begin
         tcb^.RetransBufLen := totalLen;
         tcb^.RetransTimer := tcb^.RTO;  { Use adaptive RTO }
         tcb^.RetransCount := 0;
-        tcb^.LastSendTime := networkTicks;
+        tcb^.LastSendTime := uint32(arch.platform.interrupts.timerTicks);
     end;
 
     freePacketContext(context);
@@ -811,7 +808,7 @@ begin
 
                     { RTT measurement complete }
                     if tcb^.RTTMeasuring then begin
-                        rttSample := networkTicks - tcb^.RTTStartTime;
+                        rttSample := uint32(arch.platform.interrupts.timerTicks) - tcb^.RTTStartTime;
                         if rttSample > 0 then
                             UpdateRTT(tcb, rttSample);
                         tcb^.RTTMeasuring := false;
@@ -868,7 +865,7 @@ begin
 
                     { RTT measurement }
                     if tcb^.RTTMeasuring then begin
-                        rttSample := networkTicks - tcb^.RTTStartTime;
+                        rttSample := uint32(arch.platform.interrupts.timerTicks) - tcb^.RTTStartTime;
                         if rttSample > 0 then
                             UpdateRTT(tcb, rttSample);
                         tcb^.RTTMeasuring := false;
@@ -904,7 +901,7 @@ begin
 
                     { RTT measurement: complete if ACK covers timed segment }
                     if tcb^.RTTMeasuring and (ackNum >= tcb^.RTTSeqNum) then begin
-                        rttSample := networkTicks - tcb^.RTTStartTime;
+                        rttSample := uint32(arch.platform.interrupts.timerTicks) - tcb^.RTTStartTime;
                         if rttSample > 0 then
                             UpdateRTT(tcb, rttSample);
                         tcb^.RTTMeasuring := false;
@@ -1235,9 +1232,6 @@ var
     count    : uint32;
     effMSS   : uint16;
 begin
-    TimerFraction := TimerFraction + PIT_DIVISOR * 1024;
-    if TimerFraction < PIT_INPUT_HZ then exit;
-    TimerFraction := TimerFraction - PIT_INPUT_HZ;
     if Connections = nil then exit;
     count := DL_Size(Connections);
     if count = 0 then exit;
@@ -1419,11 +1413,7 @@ begin
     { Auto-bind socket to calling process for cleanup on process death }
     if proc.mgr.CurrentProcess <> nil then begin
         sock^.OwnerPID := proc.mgr.CurrentProcess^.ProcessID;
-        if not proc.mgr.bindResource(proc.mgr.CurrentProcess, rkSocket, void(sock), @socket_cleanup) then begin
-            kfree(void(sock));
-            DestroyTCB(tcb);
-            exit;
-        end;
+        proc.mgr.bindResource(proc.mgr.CurrentProcess, rkSocket, void(sock), @socket_cleanup);
     end;
 
     AddTCB(tcb);
@@ -1465,11 +1455,7 @@ begin
     { Auto-bind socket to calling process for cleanup on process death }
     if proc.mgr.CurrentProcess <> nil then begin
         sock^.OwnerPID := proc.mgr.CurrentProcess^.ProcessID;
-        if not proc.mgr.bindResource(proc.mgr.CurrentProcess, rkSocket, void(sock), @socket_cleanup) then begin
-            kfree(void(sock));
-            DestroyTCB(tcb);
-            exit;
-        end;
+        proc.mgr.bindResource(proc.mgr.CurrentProcess, rkSocket, void(sock), @socket_cleanup);
     end;
 
     AddTCB(tcb);

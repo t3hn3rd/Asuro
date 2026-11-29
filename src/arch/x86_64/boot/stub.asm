@@ -193,7 +193,7 @@ serial_init:
     mov al, 0x80
     out dx, al
     mov dx, 0x3F8
-    mov al, 1
+    mov al, 3
     out dx, al
     mov dx, 0x3F9
     xor al, al

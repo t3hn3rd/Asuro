@@ -17,7 +17,6 @@
 	Driver->Timer->arch.x86.isr.tmr0 - 8khz Timer Driver.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86.isr.tmr0;
 

@@ -1,5 +1,4 @@
 //  Copyright 2021 Kieron Morris
-//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -17,7 +16,6 @@
 	Driver->Net->NetUtils - Helper Functions For Network Drivers. 
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.net.util;
 
@@ -43,20 +41,8 @@ function verifyChecksum(p_data : puint16; p_len : uint16) : boolean;
 function sameSubnetIPv4(ip1, ip2, netmask : puint8) : boolean;
 procedure contextMACSwitch(p_context : PPacketContext);
 procedure contextIPv4Switch(p_context : PPacketContext);
-function networkTicks: uint32;
 
 implementation
-
-uses arch.platform.interrupts, arch.common.legacyirq;
-
-function networkTicks: uint32;
-var
-    ticks: uint64;
-begin
-    ticks := arch.platform.interrupts.timerTicks;
-    networkTicks := uint32((ticks div PIT_INPUT_HZ) * PIT_DIVISOR * 1024 +
-        ((ticks mod PIT_INPUT_HZ) * PIT_DIVISOR * 1024) div PIT_INPUT_HZ);
-end;
 
 function sameSubnetIPv4(ip1, ip2, netmask : puint8) : boolean;
 var

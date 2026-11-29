@@ -12,7 +12,6 @@
 
 { BSP kernel mappings. Page-table frames stay below 4 GiB so the bootstrap
   identity map can access them; data frames may live above 4 GiB.
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86_64.memory.virtual;
 

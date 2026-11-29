@@ -29,8 +29,8 @@ interface
 
 uses
     core.ds.dynamic, memory.heap, proc.types,
-    io.types, driver.storage.fdtable, arch.platform.cpu, arch.common.legacyirq,
-    arch.platform.process, arch.platform.diagnostics,
+    io.types, driver.storage.fdtable, arch.platform.cpu,
+    arch.platform.process, debug.tracer,
     io.stdio, core.strings;
 
 { Core API }
@@ -39,9 +39,6 @@ function  create(name : pchar;
                  localData : void;
                  priority : uint8) : PProcessContext;
 
-function createSuspended(name: pchar; entry: TProcessEntryPoint;
-    localData: void;
-    priority: uint8): PProcessContext;
 function  findByID(pid : uint32) : PProcessContext;
 function  findByName(name : pchar) : PProcessContext;
 procedure sendMessage(pid : uint32; msg : TProcessSysMsg; data : void);
@@ -56,7 +53,7 @@ procedure proc_suspend;
 procedure proc_exit(exitCode : uint32);
 
 { Resource binding }
-function bindResource(ctx : PProcessContext; kind : TResourceKind; handle : void; cleanup : TResourceCleanup): boolean;
+procedure bindResource(ctx : PProcessContext; kind : TResourceKind; handle : void; cleanup : TResourceCleanup);
 procedure unbindResource(ctx : PProcessContext; handle : void);
 procedure unbindResourceNoCleanup(ctx : PProcessContext; handle : void);
 procedure unbindAllResources(ctx : PProcessContext);
@@ -71,6 +68,8 @@ function  getProcessByIndex(idx : uint32) : PProcessContext;
 
 { Scheduler - called from context switch ISR }
 function  scheduler_pick_next : PProcessContext;
+
+{ Reap dead processes - called from scheduler }
 procedure reapFinished;
 
 { Init (called from kernel.pas) }
@@ -102,6 +101,7 @@ type PProcessSlot = ^PtrUInt;
      PProcessState = ^TProcessState;
 
 { ---- Internal helpers ---- }
+
 procedure copyName(dest : pchar; src : pchar; maxLen : uint32);
 var
     i : uint32;
@@ -136,11 +136,11 @@ end;
 procedure process_trampoline; forward;
 
 { ---- Process creation ---- }
+
 function createInternal(name : pchar;
                 entry : TProcessEntryPoint;
                 localData : void;
-                priority : uint8;
-                runnable : boolean) : PProcessContext;
+                priority : uint8; runnable : boolean) : PProcessContext;
 var
     ctx      : PProcessContext;
     slotPtr  : PProcessSlot;
@@ -165,7 +165,7 @@ begin
     end;
 
     { Identity }
-    ctx^.ProcessID := core.rand.rand32;
+    ctx^.ProcessID := rand32;
     copyName(@ctx^.Name[0], name, 32);
     ctx^.ParentID := 0;
     if CurrentProcess <> nil then
@@ -247,17 +247,9 @@ end;
 { Public creation retains its ready-on-return behavior. Commands need their
   arguments and streams installed before the scheduler may enter them. }
 function create(name : pchar; entry : TProcessEntryPoint;
-                localData : void;
-                priority : uint8) : PProcessContext;
+                localData : void; priority : uint8) : PProcessContext;
 begin
     create := createInternal(name, entry, localData, priority, true);
-end;
-
-function createSuspended(name: pchar; entry: TProcessEntryPoint;
-    localData: void;
-    priority: uint8): PProcessContext;
-begin
-    createSuspended := createInternal(name, entry, localData, priority, false);
 end;
 
 { ---- Process trampoline ---- }
@@ -279,6 +271,7 @@ begin
 end;
 
 { ---- Find ---- }
+
 function findByID(pid : uint32) : PProcessContext;
 var
     i      : uint32;
@@ -320,20 +313,22 @@ begin
 end;
 
 { ---- Messaging ---- }
-procedure sendMessage(pid: uint32; msg: TProcessSysMsg; data: void);
+
+procedure sendMessage(pid : uint32; msg : TProcessSysMsg; data : void);
 var
-    ctx: PProcessContext;
-    savedFlags: PtrUInt;
+    ctx : PProcessContext;
 begin
-    savedFlags := arch.platform.cpu.lock;
     ctx := findByID(pid);
-    if (ctx <> nil) and not ctx^.Finalizing then begin
-        ctx^.MsgData := data;
+    if ctx <> nil then begin
         ctx^.PendingMsg := msg;
-        if (ctx^.State = psAwaiting) or
-           ((ctx^.State = psSuspended) and (msg = smResume)) then ctx^.State := psReady;
+        ctx^.MsgData := data;
+        { If the process is awaiting, wake it up on any message }
+        if ctx^.State = psAwaiting then
+            ctx^.State := psReady;
+        { If suspended and receiving smResume, wake it }
+        if (ctx^.State = psSuspended) and (msg = smResume) then
+            ctx^.State := psReady;
     end;
-    arch.platform.cpu.unlock(savedFlags);
 end;
 
 procedure terminate(pid : uint32);
@@ -347,17 +342,18 @@ var
     ctx: PProcessContext;
     savedFlags: PtrUInt;
 begin
-    if pid = 0 then exit;
+    if pid = 0 then exit;  { Cannot kill idle }
     savedFlags := arch.platform.cpu.lock;
     ctx := findByID(pid);
-    if (ctx <> nil) and not ctx^.Finalizing then begin
+    if ctx <> nil then begin
         ctx^.State := psFinished;
-        ctx^.ExitCode := High(uint32);
+        ctx^.ExitCode := $FFFFFFFF;
     end;
     arch.platform.cpu.unlock(savedFlags);
 end;
 
 { ---- Process self-management ---- }
+
 procedure proc_yield;
 var
     savedFlags: PtrUInt;
@@ -371,23 +367,22 @@ begin
     end;
 end;
 
-procedure proc_sleep_ms(ms: uint32);
+procedure proc_sleep_ms(ms : uint32);
 var
-    remaining: uint64;
-    previous, now, delta: uint32;
+    ticks : uint32;
+    start, now, elapsed : uint32;
 begin
-    remaining := (uint64(ms) * PIT_INPUT_HZ + uint64(PIT_DIVISOR) * 1000 - 1) div (PIT_DIVISOR * 1000);
-    if remaining = 0 then remaining := 1;
-    previous := arch.platform.process.timerTicks;
+    ticks := (ms * 1024) div 1000;
+    if ticks = 0 then ticks := 1;
+    start := arch.platform.process.timerTicks;
     repeat
         proc_yield;
         now := arch.platform.process.timerTicks;
-        if now >= previous then delta := now - previous
-        else delta := (High(uint32) - previous) + now + 1;
-        previous := now;
-        if remaining <= delta then exit;
-        remaining := remaining - delta;
-    until false;
+        if now >= start then
+            elapsed := now - start
+        else
+            elapsed := ($FFFFFFFF - start) + now + 1;
+    until elapsed >= ticks;
 end;
 
 procedure proc_await;
@@ -425,68 +420,58 @@ begin
 end;
 
 { ---- Resource binding ---- }
-function bindResource(ctx: PProcessContext; kind: TResourceKind; handle: void; cleanup: TResourceCleanup): boolean;
+
+procedure bindResource(ctx : PProcessContext; kind : TResourceKind; handle : void; cleanup : TResourceCleanup);
 var
-    binding: PResourceBinding;
-    savedFlags: PtrUInt;
+    resList : PDList;
+    binding : PResourceBinding;
 begin
-    bindResource := false;
     if ctx = nil then exit;
-    savedFlags := arch.platform.cpu.lock;
-    if ctx^.Resources <> nil then begin
-        binding := PResourceBinding(DL_Add(PDList(ctx^.Resources)));
-        if binding <> nil then begin
-            binding^.Kind := kind;
-            binding^.Handle := handle;
-            binding^.Cleanup := cleanup;
-            bindResource := true;
-        end;
-    end;
-    arch.platform.cpu.unlock(savedFlags);
+    resList := PDList(ctx^.Resources);
+    if resList = nil then exit;
+    binding := PResourceBinding(DL_Add(resList));
+    if binding = nil then exit;
+    binding^.Kind := kind;
+    binding^.Handle := handle;
+    binding^.Cleanup := cleanup;
 end;
 
-procedure unbindResource(ctx: PProcessContext; handle: void);
+procedure unbindResource(ctx : PProcessContext; handle : void);
 var
-    resList: PDList;
-    binding: PResourceBinding;
-    i: uint32;
-    cleanup: TResourceCleanup;
-    savedFlags: PtrUInt;
+    resList : PDList;
+    binding : PResourceBinding;
+    i       : uint32;
 begin
     if ctx = nil then exit;
-    savedFlags := arch.platform.cpu.lock;
     resList := PDList(ctx^.Resources);
-    cleanup := nil;
-    if DL_Size(resList) > 0 then for i := 0 to DL_Size(resList) - 1 do begin
+    if DL_Size(resList) = 0 then exit;
+    for i := 0 to DL_Size(resList) - 1 do begin
         binding := PResourceBinding(DL_Get(resList, i));
         if binding^.Handle = handle then begin
-            cleanup := binding^.Cleanup;
+            if binding^.Cleanup <> nil then
+                binding^.Cleanup(binding^.Handle);
             DL_Delete(resList, i);
-            break;
+            exit;
         end;
     end;
-    arch.platform.cpu.unlock(savedFlags);
-    if assigned(cleanup) then cleanup(handle);
 end;
 
-procedure unbindResourceNoCleanup(ctx: PProcessContext; handle: void);
+procedure unbindResourceNoCleanup(ctx : PProcessContext; handle : void);
 var
-    resList: PDList;
-    binding: PResourceBinding;
-    i: uint32;
-    savedFlags: PtrUInt;
+    resList : PDList;
+    binding : PResourceBinding;
+    i       : uint32;
 begin
     if ctx = nil then exit;
-    savedFlags := arch.platform.cpu.lock;
     resList := PDList(ctx^.Resources);
-    if DL_Size(resList) > 0 then for i := 0 to DL_Size(resList) - 1 do begin
+    if DL_Size(resList) = 0 then exit;
+    for i := 0 to DL_Size(resList) - 1 do begin
         binding := PResourceBinding(DL_Get(resList, i));
         if binding^.Handle = handle then begin
             DL_Delete(resList, i);
-            break;
+            exit;
         end;
     end;
-    arch.platform.cpu.unlock(savedFlags);
 end;
 
 procedure unbindAllResources(ctx : PProcessContext);
@@ -494,18 +479,12 @@ var
     resList : PDList;
     binding : PResourceBinding;
     i       : sint32;
-    savedFlags: PtrUInt;
 begin
     if ctx = nil then exit;
-    savedFlags := arch.platform.cpu.lock;
     resList := PDList(ctx^.Resources);
-    if resList = nil then begin
-        arch.platform.cpu.unlock(savedFlags);
-        exit;
-    end;
+    if resList = nil then exit;
     { Detach early so cleanup callbacks that re-enter find nothing }
     ctx^.Resources := nil;
-    arch.platform.cpu.unlock(savedFlags);
     for i := sint32(DL_Size(resList)) - 1 downto 0 do begin
         binding := PResourceBinding(DL_Get(resList, uint32(i)));
         if binding <> nil then begin
@@ -552,6 +531,7 @@ begin
 end;
 
 { ---- Query ---- }
+
 function processCount : uint32;
 begin
     if Processes = nil then
@@ -573,46 +553,57 @@ begin
 end;
 
 { ---- Reaping ---- }
-{ Run potentially blocking close hooks on the exiting process's own stack,
-  with interrupts enabled. Its application entry point can never resume. }
-procedure finishProcess;
-var ctx: PProcessContext;
-begin
-    ctx := CurrentProcess;
-    if ctx^.FDTable <> nil then fd_table_free(PFDTable(ctx^.FDTable));
-    ctx^.FDTable := nil;
-    unbindAllResources(ctx);
-    ctx^.State := psFinished;
-    while true do arch.platform.cpu.idle;
-end;
 
-{ Called by the scheduler with IRQs excluded. Only touch inactive stacks. }
 procedure reapFinished;
-var i: sint32;
-    ctx: PProcessContext;
+var
+    i       : sint32;
+    slotPtr : PProcessSlot;
+    ctx     : PProcessContext;
+    parent  : PProcessContext;
 begin
+    if Processes = nil then exit;
+    { Iterate in reverse so index shifting from DL_Delete is safe }
     for i := sint32(DL_Size(Processes)) - 1 downto 0 do begin
-        ctx := getProcessByIndex(uint32(i));
-        if (ctx = nil) or (ctx = IdleProcess) then continue;
-        if (ctx^.State <> psFinished) and (ctx^.State <> psError) then continue;
-        if ctx = CurrentProcess then continue;
-        if ctx^.Finalizing then begin
+        slotPtr := PProcessSlot(DL_Get(Processes, uint32(i)));
+        if slotPtr = nil then continue;
+        ctx := PProcessContext(slotPtr^);
+        if (ctx^.State = psFinished) or (ctx^.State = psError) then begin
+            { Don't reap the currently running process }
+            if ctx = CurrentProcess then continue;
+            { Never reap the idle process }
+            if ctx^.ProcessID = 0 then continue;
+            if not fd_table_begin_close(PFDTable(ctx^.FDTable)) then continue;
+            { Notify parent (if it exists) that a child has exited }
+            if ctx^.ParentID <> 0 then begin
+                parent := findByID(ctx^.ParentID);
+                if parent <> nil then
+                    sendMessage(parent^.ProcessID, smChildExited, void(PtrUInt(ctx^.ProcessID)));
+            end;
+            { Clean up file descriptors }
+            if ctx^.FDTable <> nil then begin
+                fd_table_free(PFDTable(ctx^.FDTable));
+                ctx^.FDTable := nil;
+            end;
+            { Free per-process CWD }
+            if ctx^.Cwd <> nil then begin
+                kfree(void(ctx^.Cwd));
+                ctx^.Cwd := nil;
+            end;
+            { Clean up resources }
+            unbindAllResources(ctx);
+            { Free stack }
+            if ctx^.StackBase <> nil then
+                kfree(ctx^.StackBase);
+            { Remove from table }
             DL_Delete(Processes, uint32(i));
-            if ctx^.ParentID <> 0 then
-                sendMessage(ctx^.ParentID, smChildExited, void(PtrUInt(ctx^.ProcessID)));
-            if ctx^.Cwd <> nil then kfree(void(ctx^.Cwd));
-            kfree(ctx^.StackBase);
+            { Free context }
             kfree(void(ctx));
-        end else if fd_table_begin_close(PFDTable(ctx^.FDTable)) then begin
-            ctx^.Finalizing := true;
-            ctx^.SavedExceptAddr := nil;
-            ctx^.SavedESP := arch.platform.process.prepare(ctx^.StackBase, PROCESS_STACK_SIZE, @finishProcess);
-            ctx^.State := psReady;
         end;
     end;
 end;
 
 { ---- Scheduler ---- }
+
 function scheduler_pick_next : PProcessContext;
 var
     count   : uint32;
@@ -781,8 +772,8 @@ begin
     pop_trace;
 end;
 
-
 { ---- Init ---- }
+
 procedure init;
 var
     slotPtr : PProcessSlot;
@@ -816,9 +807,7 @@ begin
     pop_trace;
 end;
 
-
-
 initialization
-    boot.mgr.registerBoot('proc.mgr', @init, 'Process Manager', 'driver.storage.fs*');
+    boot.mgr.registerBoot('proc.mgr', @Init, 'Process Manager', 'driver.storage.fs*');
 
 end.

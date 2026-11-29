@@ -22,8 +22,10 @@ The logo is decoded at runtime from a TGA file that is embedded in the kernel bi
 
 ## Boot Registration
 
-- `boot.splash` depending on `core.panic` — initialises the splash screen.
+- Both targets register `boot.splash` after `driver.video_late` initializes the LVGL display.
 - `boot.splash.teardown` at the `final` barrier — tears down the splash screen after boot completes.
+
+The standard guest suite checks that the splash is active, the embedded logo is attached, and the progress bar has advanced before teardown.
 
 ## Constants
 

@@ -1,4 +1,3 @@
-// Copyright 2026 Aaron Hance
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +18,6 @@
     concurrently without corrupting each other.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit app.ping;
 
@@ -33,8 +31,8 @@ procedure init();
 implementation
 
 uses
-    proc.types, driver.net.types, driver.net.proto.icmp, driver.net.util, core.strings,
-    proc.mgr, core.util, arch.platform.cpu, memory.heap;
+    driver.net.types, driver.net.proto.icmp, driver.net.util, core.strings,
+    proc.mgr, core.util, arch.platform.cpu, arch.platform.interrupts, memory.heap;
 
 const
     PING_TIMEOUT_MS = 5000;  { 5-second timeout per app.ping }
@@ -44,34 +42,22 @@ type
     PPingState  = ^TPingState;
     TPingState  = record
         Result      : TPingResult;
-        ReplyTimeMS : uint32;
+        ReplyTimeMS : uint64;
         ErrorReason : TARPErrorCode;
-        SendTime    : uint32;
-        Address     : puint8;
+        SendTime    : uint64;
     end;
-
-procedure cleanup(handle: void);
-var
-    st: PPingState;
-begin
-    st := PPingState(handle);
-    if st = nil then exit;
-    driver.net.proto.icmp.cancelRequests(handle);
-    kfree(void(st^.Address));
-    kfree(handle);
-end;
 
 { ---- ICMP callbacks (called from network recv context) ---- }
 
 procedure on_reply(hdr : PICMPHeader; userData : void);
 var
     st : PPingState;
-    t2 : uint32;
+    t2 : uint64;
 begin
     st := PPingState(userData);
     if st = nil then exit;
-    t2 := networkTicks;
-    st^.ReplyTimeMS := (uint64(uint32(t2 - st^.SendTime)) * 1000) div 1024;
+    t2 := arch.platform.interrupts.timerTicks;
+    st^.ReplyTimeMS := t2 - st^.SendTime;
     st^.Result := prGotReply;
 end;
 
@@ -116,30 +102,24 @@ begin
         kfree(void(ip));
         exit;
     end;
-    st^.Address := ip;
-    if not proc.mgr.bindResource(proc.mgr.CurrentProcess, rkCustom, void(st), @cleanup) then begin
-        cleanup(void(st));
-        exit;
-    end;
     timeoutTicks := (PING_TIMEOUT_MS * 1024) div 1000;
 
     for i := 0 to 9 do begin
         { Send ICMP echo request }
         st^.Result := prWaiting;
-        st^.SendTime := networkTicks;
+        st^.SendTime := arch.platform.interrupts.timerTicks;
         driver.net.proto.icmp.sendICMPRequest(ip, i, 128, @on_reply, @on_error, void(st));
 
         { Spin-yield until callback fires or timeout }
-        tStart := networkTicks;
+        tStart := uint32(arch.platform.interrupts.timerTicks);
         while st^.Result = prWaiting do begin
             proc.mgr.proc_yield;
-            tNow := networkTicks;
+            tNow := uint32(arch.platform.interrupts.timerTicks);
             if tNow >= tStart then
                 elapsed := tNow - tStart
             else
                 elapsed := ($FFFFFFFF - tStart) + tNow + 1;
             if elapsed >= timeoutTicks then begin
-                driver.net.proto.icmp.cancelRequests(void(st));
                 st^.Result := prGotError;
                 st^.ErrorReason := aecTimeout;
                 break;
@@ -167,7 +147,8 @@ begin
     end;
 
     { Clean up }
-    proc.mgr.unbindResource(proc.mgr.CurrentProcess, void(st));
+    kfree(void(st));
+    kfree(void(ip));
 end;
 
 procedure init();

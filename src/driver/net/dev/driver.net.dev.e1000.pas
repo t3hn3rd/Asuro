@@ -159,7 +159,7 @@ function sendPacket(p_data : void; p_len : uint16) : sint32;
 function readStatus : uint32;
 
 implementation
-uses test.harness;
+uses boot.mgr, test.harness;
 
 var
     bus, slot, func : uint8;
@@ -762,5 +762,8 @@ begin
     test.harness.Finish(@ctx);
     {$endif}
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.net.dev.e1000', @init, 'E1000 Network Card Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

@@ -530,10 +530,8 @@ begin
         end;
         driver.dma.release(buffer);
     end;
-    {$ifdef CPUX86_64}
     if limit >= uint64($FFFFFFFF) then
         xhci_dma_take_candidate := driver.dma.allocateLowPages(bytes, alignment);
-    {$endif}
 end;
 
 function xhci_dma_alloc(bytes, alignment : uint32; limit : uint64) : Pointer;

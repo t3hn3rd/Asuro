@@ -75,8 +75,6 @@ begin
     app.testcmd.init();
     app.ping.init();
     app.meminfo.init();
-    { WASM & remaining apps }
-    app.wasm.runner.init();
     app.setres.init();
     app.vterminal.init;
     app.filebrowser.init();

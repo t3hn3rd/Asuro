@@ -16,7 +16,6 @@
 	Include->Multiboot - Multiboot Structures & Access.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86.multiboot;
  

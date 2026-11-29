@@ -34,7 +34,7 @@ procedure UnitTest;
 
 implementation
 
-uses boot.mgr, {$ifdef ASURO_TEST_STORAGE}core.clock,{$endif} driver.mgr, memory.heap, driver.storage.types,
+uses boot.mgr, {$ifdef ASURO_TEST_STORAGE}driver.storage.bench.clock,{$endif} driver.mgr, memory.heap, driver.storage.types,
      driver.storage.mgr, driver.bus.usb.core, driver.bus.usb.types,
      proc.mgr, proc.types, arch.common.legacyirq, arch.platform.process, arch.platform.interrupts,
      core.util, arch.platform.cpu, io.syslog, io.stdio, core.strings,
@@ -861,19 +861,19 @@ var sectors, i : uint32;
 begin
     { Allow other boot tasks, including the native read comparison, to finish. }
     proc.mgr.proc_sleep_ms(3000);
-    if (disk = nil) or not core.clock.prepare then exit;
+    if (disk = nil) or not driver.storage.bench.clock.prepare then exit;
     sectors := requestBytes div disk^.sectorSize;
     if (sectors = 0) or (disk^.maxSectorCount < requests * sectors) then exit;
     buffer := puint32(kalloc(requestBytes));
     if buffer = nil then exit;
     if storage_read(disk, 0, sectors, buffer) = eNone then begin
-        started := core.clock.nowUS;
+        started := driver.storage.bench.clock.nowUS;
         i := 0;
         while i < requests do begin
             if storage_read(disk, i * sectors, sectors, buffer) <> eNone then break;
             inc(i);
         end;
-        elapsed := core.clock.nowUS - started;
+        elapsed := driver.storage.bench.clock.nowUS - started;
         if (i = requests) and (elapsed > 0) and (elapsed <= High(uint32)) then begin
             io.syslog.log('USBMSC', '4 MiB sequential, 128 KiB QD1, elapsed us=');
             io.syslog.writeintln(uint32(elapsed));

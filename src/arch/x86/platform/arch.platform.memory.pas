@@ -24,6 +24,17 @@ const MAX_HEAP_REGIONS = 256;
 implementation
 uses arch.platform.cpu, arch.x86.memory.virtual, arch.x86.memory.physical, arch.platform.diagnostics;
 
+function allocateLowRun(pages: uint32): PtrUInt;
+begin
+    { i386 DMA uses the heap; it has no separate low-page pool. }
+    allocateLowRun := 0;
+end;
+
+procedure releaseLowRun(address: PtrUInt; pages: uint32);
+begin
+    { allocateLowRun never returns an owned run on this target. }
+end;
+
 function allocateHeapPageLocked: PtrUInt;
 var
     i: uint32;

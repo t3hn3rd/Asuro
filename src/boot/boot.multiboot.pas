@@ -15,7 +15,6 @@
 {
     Multiboot v1 wire layout: fixed-width fields on every architecture.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit boot.multiboot;
 

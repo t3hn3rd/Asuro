@@ -13,7 +13,6 @@
 {
     Supply compiler runtime primitives and fundamental kernel types.
 
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit system;
 

@@ -4,7 +4,7 @@ Central initialization manager for all baked-in terminal programs and kernel-lev
 
 ## Overview
 
-`app.mgr` is the single entry point that registers all built-in shell commands and initializes every bundled application module at boot time. It is called once from `kmain` during the application initialization phase. The unit separates command registration (wiring handler function pointers directly into `io.stdio`) from application-level initialization (which may allocate state, register with the desktop, or set up WASM integration).
+`app.mgr` is the single entry point that registers all built-in shell commands and initializes bundled applications at the late boot barrier. The unit separates command registration (wiring handler function pointers directly into `io.stdio`) from application-level initialization (which may allocate state, register with the desktop).
 
 ## Dependencies
 
@@ -29,7 +29,7 @@ Registered with `boot.mgr` as `app.mgr` at the `late` barrier.
 procedure init();
 ```
 
-Registers all kernel-level terminal commands and calls `init()` on every bundled application unit. Commands registered directly from driver and subsystem modules:
+Registers all kernel-level terminal commands and calls `init()` on its bundled application units. Commands registered directly from driver and subsystem modules:
 
 | Command | Description |
 |---|---|
@@ -47,10 +47,10 @@ Registers all kernel-level terminal commands and calls `init()` on every bundled
 
 Application modules initialized (each registers its own command internally): `app.diskcmd`, `app.partcmd`, `app.volcmd`, `app.diskutil`, `app.notepad`, `app.md5sum`, `app.base64`, `app.dhclient`, `app.vbeinfo`, `app.testcmd`, `app.ping`, `app.meminfo`.
 
-Finally initializes the RAM storage controller, file dispatch subsystem, WASM runner, and display resolution command.
+The application manager initializes RAM storage and file dispatch before the final boot barrier.
 
 The file browser displays one breadcrumb per directory segment. For `/one/two/three`, the button labeled `two` navigates to `/one/two`. The shared test runner checks the label and its owned navigation path.
 
 ## Notes
 
-Initialization order is significant: `driver.storage.ctl.ram.init()` and `driver.storage.filedispatch.init()` must precede `app.wasm.runner.init()` because the WASM runner registers a file-type handler with the dispatch subsystem.
+At the final barrier, `app.wasm` initializes the VM. Its dependent boot entry, `app.wasm.runner`, registers the WASM file handler with file dispatch. The test completion entry depends on the runner. It runs the upstream WASM suite on i386 and on native test-only boots. The standard and complex suites run earlier, during late boot.

@@ -13,6 +13,9 @@
 { Shared contract; implemented by each build-selected adapter. }
 function allocateHeapPage: PtrUInt;
 function allocateLarge(pages: uint32): PtrUInt;
+{ Contiguous 4 KiB pages below 4 GiB. Zero means the run is unavailable. }
+function allocateLowRun(pages: uint32): PtrUInt;
+procedure releaseLowRun(address: PtrUInt; pages: uint32);
 procedure release(address: PtrUInt; pages: uint32);
 function identityReserve(address: PtrUInt): pointer;
 function freePhysicalBytes: uint64;

@@ -363,6 +363,12 @@ begin
     test.harness.Assert(@context, head.Argument = $3FC00000, 'Encode binary32 1.5');
     test.harness.Assert(@context, TryGetFloat(head, floatValue), 'Read binary32');
     test.harness.Assert(@context, DoubleHead(floatValue).Argument = QWord($3FF8000000000000), 'Widen binary32 1.5');
+    head := MakeHead(cborFloat32, QWord($BFC00000));
+    test.harness.Assert(@context, TryGetFloat(head, floatValue) and
+        (DoubleHead(floatValue).Argument = QWord($BFF8000000000000)), 'Widen binary32 -1.5');
+    head := MakeHead(cborFloat32, QWord($80000000));
+    test.harness.Assert(@context, TryGetFloat(head, floatValue) and
+        (DoubleHead(floatValue).Argument = QWord($8000000000000000)), 'Preserve binary32 negative zero');
 
     size := FromHex('0081ff', buffer);
     offset := 1;

@@ -6,6 +6,9 @@ Pascal bindings for the LVGL 9.x embedded GUI library.
 
 This unit provides Free Pascal type declarations and `external` function imports for the LVGL 9.x C library. It exposes opaque pointer types for all major LVGL objects, stack-allocatable record types with known sizes for styles and animations, colour types, and the full LVGL widget and drawing API surface used by `driver.video.desktop` and `driver.video.windows`.
 
+The recursive LVGL lock stores a process-context pointer for each waiting task.
+The owner's final unlock marks all queued tasks ready so they can retry the lock.
+
 ## Dependencies
 
 - (LVGL shared library / linked object — C ABI)

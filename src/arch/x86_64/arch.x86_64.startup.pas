@@ -27,7 +27,7 @@ uses
     {$if defined(ASURO_TEST_STORAGE) and not defined(UNIT_TESTS)}arch.x86_64.regression,{$endif}
     app.wasm.runner, driver.timer.rtc, driver.video.lvgl, driver.video,
     driver.video.doublebuffer, core.gfx.color, arch.platform.cpu, arch.platform.memory,
-    proc.types, arch.common.legacyirq, io.syslog, driver.io.serial,
+    proc.types, arch.common.legacyirq, io.syslog,
     driver.storage.fdtable,
     arch.x86_64.proc.sched,
     proc.mgr,
@@ -110,10 +110,7 @@ end;
 
 procedure finish_boot;
 begin
-    if not boot.mgr.runChecked then begin
-        puts('FAIL: unresolved native boot dependency'#13#10);
-        bootstrap_halt;
-    end;
+    boot.mgr.run;
     {$ifndef TEST_ONLY}
     finishDesktop;
     puts('ASURO x86_64: desktop ready'#13#10);
@@ -126,7 +123,6 @@ var
 begin
     boot.multiboot.multibootinfo := Pmultiboot_info_t(info);
     arch.x86_64.debug.init;
-    driver.io.serial.initSecondaryPorts;
     arch.x86_64.isr.init;
     io.syslog.init;
     system.init;

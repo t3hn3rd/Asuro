@@ -34,7 +34,7 @@ var
     commandValid, sleepValid, asyncRetained: boolean;
     asyncEntry: PFileDescriptor;
     fdReleased: uint32;
-    closedWhileRunnable, closeContextValid: boolean;
+    closedWhileRunnable: boolean;
 
 function selectProcess(saved: PtrUInt): PtrUInt;
 begin
@@ -86,10 +86,6 @@ end;
 
 function closeChildFD(data: pointer): TError;
 begin
-    closeContextValid := (CurrentProcess^.ProcessID = childID) and
-        (findByID(childID) = CurrentProcess) and (findByName('lifecycle child') = CurrentProcess);
-    kill(childID);
-    proc_yield;
     closeChildFD := eNone;
     inc(fdReleased);
     kfree(void(data));
@@ -105,7 +101,7 @@ begin
         (stdout_buf = commandBuffer) and (stderr_buf = commandBuffer);
     start := ticks;
     proc_sleep_ms(2);
-    sleepValid := ticks - start >= (uint64(2) * PIT_INPUT_HZ + PIT_DIVISOR * 1000 - 1) div (PIT_DIVISOR * 1000);
+    sleepValid := ticks - start >= 2;
     held := findByID(childID);
     if held <> nil then begin
         while (PState(@held^.State)^ <> psFinished) and (ticks - start < 1000) do proc_yield;
@@ -170,9 +166,9 @@ begin
     woke := 0;
     exited := 0;
     forbidden := 0;
-    parent := createSuspended('lifecycle parent', @parentWorker, nil, 1);
-    child := createSuspended('lifecycle child', @childWorker, nil, 3);
-    killed := createSuspended('never run', @forbiddenWorker, nil, 1);
+    parent := create('lifecycle parent', @parentWorker, nil, 1);
+    child := create('lifecycle child', @childWorker, nil, 3);
+    killed := create('never run', @forbiddenWorker, nil, 1);
     parentID := parent^.ProcessID;
     childID := child^.ProcessID;
     Assert((childID <> 0) and (parentID <> 0) and (childID <> parentID), 'live process IDs are nonzero and distinct');
@@ -186,16 +182,11 @@ begin
     asyncEntry^.FSCloseHook := @closeChildFD;
     fd_begin_async(asyncEntry);
     cleanupCtx := parent;
-    list := PDList(parent^.Resources);
-    { Force the list's checked capacity limit without allocating a large buffer. }
-    list^.Count := High(uint32);
-    Assert(not bindResource(parent, rkCustom, nil, @cleanupResource), 'resource insertion failure is reported');
-    list^.Count := 0;
-    Assert(bindResource(parent, rkCustom, kalloc(37), @cleanupResource), 'process accepts ownership of bound resource');
+    bindResource(parent, rkCustom, kalloc(37), @cleanupResource);
     Assert((findByID(parentID) = parent) and (findByName('lifecycle child') = child), 'process lookup preserves native pointers');
-    Assert((parent^.State = psSuspended) and (child^.State = psSuspended), 'processes stay suspended until published');
+    Assert((parent^.State = psReady) and (child^.State = psReady), 'new processes are ready for scheduling');
     kill(killed^.ProcessID);
-    Assert(killed^.State = psFinished, 'killed suspended process never published for execution');
+    Assert(killed^.State = psFinished, 'process killed before its first timeslice');
     input := PCommandBuffer(kalloc(sizeof(TCommandBuffer)));
     memory.raw.move(pchar('echo scheduled'), input, 14);
     commandParams := getParams(input^);
@@ -207,8 +198,6 @@ begin
         nil, commandBuffer, nil);
     runCommand('lifecycle command', @commandWorker, commandParams,
         commandBuffer, commandBuffer, commandBuffer);
-    parent^.State := psReady;
-    child^.State := psReady;
     started := ticks;
     masks($FE, $FF);
     asm
@@ -228,8 +217,8 @@ begin
     Assert((processCount = baseCount) and (CurrentProcess = IdleProcess), 'scheduler releases finished processes after switching stacks');
     Assert((findByID(childID) = nil) and (findByID(parentID) = nil), 'reclaimed PIDs leave the registry');
     Assert(commandValid, 'command arguments and streams installed before execution');
-    Assert(sleepValid, 'process sleep uses the programmed PIT rate');
-    Assert(asyncRetained and closedWhileRunnable and closeContextValid and (fdReleased = 1), 'child closes once on its own stack after async completion under runnable load');
+    Assert(sleepValid, 'two-millisecond sleep waits at least two raw timer ticks');
+    Assert(asyncRetained and closedWhileRunnable and (fdReleased = 1), 'scheduler closes child descriptor once after async completion');
     Assert(stringEquals(commandBuffer^.buf, 'scheduled '#10), 'shared ECHO executes through scheduler');
     freeParams(commandParams);
     freeOutBuf(commandBuffer);

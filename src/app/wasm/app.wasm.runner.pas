@@ -1,4 +1,3 @@
-// Copyright 2026 Aaron Hance
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,7 +19,6 @@
     with budgeted ticks.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit app.wasm.runner;
 
@@ -29,7 +27,6 @@ interface
 uses
     io.stdio, debug.tracer;
 
-procedure init;
 procedure UnitTest;
 
 implementation
@@ -37,7 +34,7 @@ implementation
 uses
     driver.storage.vfs, driver.storage.types, memory.heap, core.strings, io.syslog, core.util, arch.platform.cpu,
     proc.mgr, proc.types, driver.storage.filedispatch,
-    app.wasm, app.wasm.shim, app.wasm.io, app.wasm.cleanup,
+    boot.mgr, app.wasm, app.wasm.shim, app.wasm.io, app.wasm.cleanup,
     arch.platform.memory, wasm.types.stack, wasm.types.values,
     wasm, wasm.types.builtin, wasm.types.context, wasm.types.constants;
 
@@ -269,7 +266,7 @@ begin
     wasm_register_wasi_preview1(wctx);
 
     { 7. Create the process }
-    processCtx := proc.mgr.createSuspended('WASM', @wasm_entry, void(shim), 5);
+    processCtx := proc.mgr.create('WASM', @wasm_entry, void(shim), 5);
     if processCtx = nil then begin
         app.wasm.cleanup.wasm_resource_cleanup(void(shim));
         io.stdio.bufWriteStrLn(stderr_buf, 'WASM: failed to create process');
@@ -285,16 +282,9 @@ begin
     shim^.ProcessCtx := processCtx;
 
     { 10. Register cleanup for kill-safety }
-    if not proc.mgr.bindResource(processCtx, rkCustom, void(shim), @app.wasm.cleanup.wasm_resource_cleanup) then begin
-        processCtx^.Local := nil;
-        proc.mgr.kill(processCtx^.ProcessID);
-        app.wasm.cleanup.wasm_resource_cleanup(void(shim));
-        io.stdio.bufWriteStrLn(stderr_buf, 'WASM: cannot bind process resources');
-        exit;
-    end;
+    proc.mgr.bindResource(processCtx, rkCustom, void(shim), @app.wasm.cleanup.wasm_resource_cleanup);
 
     wasm_file_handler := processCtx^.ProcessID;
-    processCtx^.State := psReady;
 end;
 
 { ---- Initialisation ---- }
@@ -367,9 +357,6 @@ begin
     debug.tracer.push_trace('wasmrunner.init');
     io.syslog.logln('WASMRUNNER', 'INIT BEGIN.');
 
-    { One-time WASURO VM initialisation }
-    app.wasm.init;
-
     { Register WASM magic ($00 $61 $73 $6D = "\0asm") with file dispatcher }
     magic[0] := $00;
     magic[1] := $61;
@@ -379,5 +366,8 @@ begin
 
     io.syslog.logln('WASMRUNNER', 'INIT END.');
 end;
+
+initialization
+    boot.mgr.registerBoot('app.wasm.runner', @init, 'Register WASM file handler', 'app.wasm');
 
 end.

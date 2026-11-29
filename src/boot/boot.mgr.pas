@@ -1,4 +1,3 @@
-// Copyright 2026 Aaron Hance
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,7 +23,6 @@
     heap exists), all storage is statically allocated.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
-    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit boot.mgr;
 
@@ -80,7 +78,6 @@ procedure registerBarrier(Name: PChar; InitProc: TBootProc; Status: PChar; Depen
 { Execute all registered boot entries in dependency order.
   Updates syslog and the splash screen as each entry completes. }
 procedure run;
-function runChecked: boolean;
 
 implementation
 
@@ -429,14 +426,13 @@ begin
     io.syslog.logln('BOOT', '--- End Boot Entries ---');
 end;
 
-function execute(requireComplete: boolean): boolean;
+procedure run;
 var
     Sorted    : uint32;
     i         : uint32;
     idx       : uint32;
 begin
     { No entries to run — exit early. }
-    execute := true;
     if EntryCount = 0 then exit;
 
     { Phase barriers form the main chain.  The "after" barriers are
@@ -457,11 +453,6 @@ begin
     { Sort entries into dependency order }
     Sorted := topoSort(SortedOrder);
 
-    if requireComplete and (Sorted <> EntryCount) then begin
-        execute := false;
-        exit;
-    end;
-
     { Execute each entry in order.
       Log AFTER calling InitProc so that io.syslog is already initialized
       by the time we first try to write through it. }
@@ -473,16 +464,6 @@ begin
             Entries[idx].InitProc();
         end;
     end;
-end;
-
-procedure run;
-begin
-    execute(false);
-end;
-
-function runChecked: boolean;
-begin
-    runChecked := execute(true);
 end;
 
 initialization
