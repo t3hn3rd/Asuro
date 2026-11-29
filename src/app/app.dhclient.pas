@@ -22,21 +22,34 @@ unit app.dhclient;
 interface
 
 uses
-    io.stdio, core.util, arch.x86.util, core.strings, debug.tracer, driver.net.proto.dhcp;
+    io.stdio;
 
 procedure init();
 
 implementation
 
+uses
+    driver.storage.vfs;
+
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
+var
+    control : TFileHandle;
+    request : Char;
 begin
-    debug.tracer.push_trace('dhclient.run');
-    DHCPDiscover();
+    control := OpenFile('/dev/net/protocol/dhcp/renew', omWrite, nil);
+    if control = 0 then begin
+        bufWriteStrLn(stderr_buf, 'DHCP control is unavailable.');
+        exit;
+    end;
+    request := '1';
+    if WriteFile(control, 0, PUInt8(@request), 1) = 1 then
+        bufWriteStrLn(stdout_buf, 'DHCP discovery requested.')
+    else bufWriteStrLn(stderr_buf, 'Enable DHCP in Network settings first.');
+    CloseFile(control);
 end;
 
 procedure init();
 begin
-    debug.tracer.push_trace('dhclient.init');
     io.stdio.registerCommand('DHClient', @Run, 'Run the DHCP configuration utility.');
 end;
 

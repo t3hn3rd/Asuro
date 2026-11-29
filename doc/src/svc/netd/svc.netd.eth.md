@@ -1,14 +1,19 @@
-# driver.net.proto.eth2
+# svc.netd.eth
 
 Ethernet II (DIX) framing layer.
 
 ## Overview
 
+When the driver TX ring is full, the Ethernet layer queues up to 32 frames
+in FIFO order. `netd` retries queued writes on TX completion and drains at
+most 16 frames per pass. A full software queue returns `eQueueFull` to the
+caller. Profile changes and carrier loss discard queued frames.
+
 This unit implements Ethernet II frame encapsulation and de-multiplexing. It maintains a 65536-entry dispatch table indexed by EtherType for exclusive per-protocol receive handlers, and a parallel boolean array for promiscuous handlers that receive all frames regardless of EtherType or destination. On transmit, it prepends the Ethernet header and pads short payloads to the minimum Ethernet frame size.
 
 ## Dependencies
 
-- `driver.net`
+- `driver.storage.vfs`
 - `driver.net.types`
 - `driver.net.util`
 - `syslog`
@@ -19,7 +24,7 @@ This unit implements Ethernet II frame encapsulation and de-multiplexing. It mai
 ```pascal
 procedure register;
 ```
-Initialises the dispatch table and registers itself as the layer-2 receive handler via `driver.net.registerNextLayer`.
+Initialises the EtherType dispatch table. At service startup, `LoadAdapterMAC` reads and validates the address in `/dev/net/interface/e1000/mac`. `AdapterMAC` supplies the cached address to the protocol layers.
 
 ### registerType
 ```pascal
@@ -37,13 +42,13 @@ Registers a promiscuous receive handler. The handler receives every incoming fra
 ```pascal
 procedure send(dst_mac: TMACAddress; ethertype: uint16; data: pointer; length: uint32);
 ```
-Constructs a `TEthernetHeader` with the destination MAC, the local MAC from `driver.net.getMAC` as source, and the given EtherType. Pads the payload to a minimum of 46 bytes if necessary, then calls `driver.net.send`.
+Constructs a `TEthernetHeader` with the source and destination MAC addresses from the packet context and the given EtherType. Pads the payload to a minimum of 46 bytes and writes the frame to `/dev/net/interface/e1000/tx`.
 
 ### recv
 ```pascal
 procedure recv(ctx: PPacketContext);
 ```
-Called by `driver.net` for each received frame. Parses the `TEthernetHeader` from the frame, fills `ctx.src_mac`, `ctx.dst_mac`, and `ctx.protocol`. Discards unicast frames not addressed to the local MAC (broadcast and promiscuous frames are always passed through). Dispatches to the registered EtherType handler and to all promiscuous handlers.
+The `netd` receive loop passes frames from `/dev/net/interface/e1000/rx` to `ReceiveFrame`. The Ethernet layer parses the header, records the source and destination addresses in the packet context, and dispatches local or broadcast frames and frames for promiscuous handlers by EtherType.
 
 ## Notes
 

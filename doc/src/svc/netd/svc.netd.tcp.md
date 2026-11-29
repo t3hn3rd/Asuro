@@ -1,4 +1,4 @@
-# driver.net.proto.tcp
+# svc.netd.tcp
 
 TCP (Transmission Control Protocol) implementation.
 
@@ -11,9 +11,9 @@ This unit implements a full TCP stack (RFC 793) with Jacobson/Karels RTT estimat
 - `driver.net`
 - `driver.net.types`
 - `driver.net.util`
-- `driver.net.proto.eth2`
-- `driver.net.proto.arp`
-- `driver.net.proto.ipv4`
+- `svc.netd.eth`
+- `svc.netd.arp`
+- `svc.netd.ipv4`
 - `syslog`
 - `terminal`
 
@@ -37,11 +37,17 @@ This unit implements a full TCP stack (RFC 793) with Jacobson/Karels RTT estimat
 
 ## Functions and Procedures
 
-### register
-```pascal
-procedure register;
-```
-Registers TCP as the handler for IPv4 protocol `$06`.
+### Init
+
+Registers TCP as the handler for IPv4 protocol `$06`, mounts `/dev/net/protocol/tcp`, and returns the TCP timer callback to `netd`.
+
+## VFS
+
+- Read `/dev/net/protocol/tcp/bind` at offset zero to reserve an outbound port. Write `IPv4-address port` to the returned directory's `connect` file, then watch `status` for the handshake result.
+- For a listener, open `bind` read/write, write `port backlog`, and read back the listener path. Read `accept` to obtain the next connection directory under `connections`. An empty accept returns zero bytes. Use `AwaitChange` on `accept` to wait for a connection. `error` reports queued resets and timeouts.
+- Established connections have `rx`, `tx`, `status`, and `shutdown`. Transfer at offset zero. Status-bearing RX reads return `eNoFreeSlot` while the stream is empty and zero bytes with `eNone` once the peer closes its write side. TX returns the accepted byte count, which can be smaller than the request. Writing `write` to `shutdown` closes the local write side.
+- Keep an owning handle open to hold a binding. `status` is an observer. Open a connection stream before closing the accept handle or accepting again on that handle. Deleting or closing a listener leaves connections with their own owning handles accessible. Process exit aborts the owner's remaining bindings.
+- [TCP terminal commands](../../app/app.tcp.md) use these VFS endpoints.
 
 ### connect
 ```pascal
@@ -55,11 +61,6 @@ function listen(port: uint16; OnRecv: TTCPReceiveCallback; OnEvent: TTCPEventCal
 ```
 Creates a passive listening socket on the given port. Transitions to `tsTCPListen`.
 
-### accept
-```pascal
-function accept(listener: PTCPSocket): PTCPSocket;
-```
-Returns the next completed incoming connection from the listener's accept queue, or `nil` if none are ready.
 
 ### send
 ```pascal

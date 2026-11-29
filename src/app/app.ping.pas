@@ -3,8 +3,7 @@
 
     Sends 10 ICMP echo requests to a host, printing round-trip time
     for each reply. Sleeps 1 second between pings. Each invocation
-    uses a heap-allocated state record so multiple terminals can app.ping
-    concurrently without corrupting each other.
+    uses its own VFS handle for the echo requests and results.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
 }
@@ -13,133 +12,163 @@ unit app.ping;
 interface
 
 uses
-    io.stdio, debug.tracer;
+    io.stdio;
 
 procedure init();
 
 implementation
 
 uses
-    arch.x86.bda, driver.net.types, driver.net.proto.icmp, driver.net.util, core.strings,
-    proc.mgr, core.util, arch.x86.util, memory.heap;
+    core.strings,
+    driver.net.types,
+    driver.net.util,
+    driver.storage.types,
+    driver.storage.vfs,
+    proc.mgr,
+    proc.types;
 
+function ResolveHost(host : PChar; addressText : PChar) : Boolean;
 const
-    PING_TIMEOUT_MS = 5000;  { 5-second timeout per app.ping }
+    DNS_ROOT = '/dev/net/protocol/dns';
+    MAX_HOST_LENGTH = 253;
+    DNS_WAIT_MS = 10000;
+var
+    path : array[0..MAX_HOST_LENGTH + 32] of Char;
+    reply : array[0..16] of Char;
+    size, first, last, index, pathLength, count : uint32;
+    lookup : TFileHandle;
+    address : TIPv4Address;
+    revision : uint64;
+    value : Char;
+    status : TError;
+begin
+    ResolveHost := false;
+    size := stringSize(host);
+    if size = 0 then exit;
+    if host[size - 1] = '.' then dec(size);
+    if (size = 0) or (size > MAX_HOST_LENGTH) then exit;
 
-type
-    TPingResult = (prWaiting, prGotReply, prGotError);
-    PPingState  = ^TPingState;
-    TPingState  = record
-        Result      : TPingResult;
-        ReplyTimeMS : uint64;
-        ErrorReason : TARPErrorCode;
-        SendTime    : uint64;
+    pathLength := stringSize(DNS_ROOT);
+    for index := 0 to pathLength - 1 do path[index] := DNS_ROOT[index + 1];
+    last := size;
+    repeat
+        first := last;
+        while (first > 0) and (host[first - 1] <> '.') do dec(first);
+        if (first = last) or (last - first > 63) then exit;
+        if (host[first] = '-') or (host[last - 1] = '-') then exit;
+        path[pathLength] := '/';
+        inc(pathLength);
+        for index := first to last - 1 do begin
+            value := host[index];
+            if value in ['A'..'Z'] then value := Char(Ord(value) + 32);
+            if not (value in ['a'..'z', '0'..'9', '-']) then exit;
+            path[pathLength] := value;
+            inc(pathLength);
+        end;
+        if first = 0 then break;
+        last := first - 1;
+    until false;
+
+    for index := stringSize(DNS_ROOT) + 1 to pathLength do begin
+        if (index < pathLength) and (path[index] <> '/') then continue;
+        path[index] := #0;
+        status := CreateDirectory(@path[0], nil);
+        if (status <> eNone) and (status <> eDirectoryAlreadyExists) then exit;
+        path[index] := '/';
     end;
-
-{ ---- ICMP callbacks (called from network recv context) ---- }
-
-procedure on_reply(hdr : PICMPHeader; userData : void);
-var
-    st : PPingState;
-    t2 : uint64;
-begin
-    st := PPingState(userData);
-    if st = nil then exit;
-    t2 := Counters.c64;
-    st^.ReplyTimeMS := t2 - st^.SendTime;
-    st^.Result := prGotReply;
+    path[pathLength + 1] := '@';
+    path[pathLength + 2] := #0;
+    lookup := OpenFile(@path[0], omCreate, nil);
+    if lookup = 0 then exit;
+    revision := 0;
+    count := 0;
+    if AwaitChange(lookup, csObject, revision, ChangeDeadlineAfter(DNS_WAIT_MS)) = eNone then
+        count := ReadFile(lookup, 0, PUInt8(@reply[0]), SizeOf(reply) - 1);
+    CloseFile(lookup);
+    index := 0;
+    while (index < count) and (reply[index] <> #10) do inc(index);
+    reply[index] := #0;
+    if not ParseIPv4Address(@reply[0], address) then exit;
+    FormatIPv4Address(address, addressText);
+    ResolveHost := true;
 end;
 
-procedure on_error(hdr : PICMPHeader; Reason : TARPErrorCode; userData : void);
-var
-    st : PPingState;
+procedure RecordResult(error : TError; context : Pointer);
 begin
-    st := PPingState(userData);
-    if st = nil then exit;
-    st^.ErrorReason := Reason;
-    st^.Result := prGotError;
+    PError(context)^ := error;
 end;
 
-{ ---- Command entry point (runs as a process) ---- }
-
-procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
+procedure Run(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 var
-    ip_str   : pchar;
-    ip       : puint8;
-    i        : uint16;
-    st       : PPingState;
-    tStart   : uint32;
-    tNow     : uint32;
-    elapsed  : uint32;
-    timeoutTicks : uint32;
+    endpoint : PChar;
+    address : TIPv4Address;
+    resolved : array[0..15] of Char;
+    echo : TFileHandle;
+    index, length, count : uint32;
+    response : array[0..32] of Char;
+    revision : uint64;
+    status : TError;
 begin
-    if ParamCount(Params) < 1 then begin
-        io.stdio.bufWriteStrLn(stderr_buf, 'Usage: PING <ip>');
+    if ParamCount(params) < 1 then begin
+        bufWriteStrLn(stderr_buf, 'Usage: PING <IPv4 address or hostname>');
         exit;
     end;
-
-    ip_str := getParam(0, Params);
-    ip := stringToIPv4(ip_str);
-    if ip = nil then begin
-        io.stdio.bufWriteStrLn(stderr_buf, 'Invalid IP address.');
+    endpoint := GetParam(0, params);
+    if not ParseIPv4Address(endpoint, address) then begin
+        if not ResolveHost(endpoint, @resolved[0]) then begin
+            if not (CurrentProcess^.PendingMsg in [smTerminate, smKill]) then begin
+                bufWriteStr(stderr_buf, 'Ping Error: Could not resolve ');
+                bufWriteStrLn(stderr_buf, endpoint);
+            end;
+            exit;
+        end;
+        bufWriteStr(stdout_buf, 'Resolved ');
+        bufWriteStr(stdout_buf, endpoint);
+        bufWriteStr(stdout_buf, ' to ');
+        bufWriteStrLn(stdout_buf, @resolved[0]);
+        endpoint := @resolved[0];
+    end;
+    length := stringSize(endpoint);
+    echo := OpenFile('/dev/net/protocol/icmp/echo', omReadWrite, nil);
+    if echo = 0 then begin
+        bufWriteStrLn(stderr_buf, 'Ping Error: ICMP endpoint unavailable.');
         exit;
     end;
-
-    { Allocate per-invocation state so concurrent pings are safe }
-    st := PPingState(kalloc(sizeof(TPingState)));
-    timeoutTicks := (PING_TIMEOUT_MS * 1024) div 1000;
-
-    for i := 0 to 9 do begin
-        { Send ICMP echo request }
-        st^.Result := prWaiting;
-        st^.SendTime := Counters.c64;
-        driver.net.proto.icmp.sendICMPRequest(ip, i, 128, @on_reply, @on_error, void(st));
-
-        { Spin-yield until callback fires or timeout }
-        tStart := Counters.c32;
-        while st^.Result = prWaiting do begin
-            proc.mgr.proc_yield;
-            tNow := Counters.c32;
-            if tNow >= tStart then
-                elapsed := tNow - tStart
-            else
-                elapsed := ($FFFFFFFF - tStart) + tNow + 1;
-            if elapsed >= timeoutTicks then begin
-                st^.Result := prGotError;
-                st^.ErrorReason := aecTimeout;
-                break;
-            end;
+    revision := 0;
+    for index := 1 to 10 do begin
+        count := 0;
+        status := eIOError;
+        WriteFileAsync(echo, 0, PUInt8(endpoint), length, @count, @RecordResult, @status);
+        if (status = eNone) and (count = length) then begin
+            status := AwaitChange(echo, csObject, revision, 0);
+            if status <> eNone then break;
+            count := ReadFile(echo, 0, PUInt8(@response[0]), SizeOf(response) - 1);
+            response[count] := #0;
+            if (count > 6) and (response[0] = 'r') then begin
+                bufWriteStr(stdout_buf, 'Ping Reply: ');
+                bufWriteStr(stdout_buf, @response[6]);
+                bufWriteStrLn(stdout_buf, 'ms.');
+            end else if stringEquals(@response[0], 'timeout') then
+                bufWriteStrLn(stderr_buf, 'Ping Error: Timeout expired.')
+            else if stringEquals(@response[0], 'ttl expired') then
+                bufWriteStrLn(stderr_buf, 'Ping Error: TTL Expired.')
+            else bufWriteStrLn(stderr_buf, 'Ping Error: No route to host.');
+        end else if status = eDeviceNotReady then
+            bufWriteStrLn(stderr_buf, 'Ping Error: Failed to resolve host or interface is down.')
+        else begin
+            if status = eInvalidArgument then bufWriteStrLn(stderr_buf, 'Invalid IP address.')
+            else bufWriteStrLn(stderr_buf, 'Ping Error: Could not send request.');
+            break;
         end;
-
-        { Display result }
-        if st^.Result = prGotReply then begin
-            io.stdio.bufWriteStr(stdout_buf, 'Ping Reply: ');
-            io.stdio.bufWriteInt(stdout_buf, st^.ReplyTimeMS);
-            io.stdio.bufWriteStrLn(stdout_buf, 'ms.');
-        end else begin
-            io.stdio.bufWriteStr(stderr_buf, 'Ping Error: ');
-            case st^.ErrorReason of
-                aecFailedToResolveHost: io.stdio.bufWriteStrLn(stderr_buf, 'Failed to resolve host.');
-                aecNoRouteToHost:       io.stdio.bufWriteStrLn(stderr_buf, 'No route to host.');
-                aecTimeout:             io.stdio.bufWriteStrLn(stderr_buf, 'Timeout expired.');
-                aecTTLExpired:          io.stdio.bufWriteStrLn(stderr_buf, 'TTL Expired.');
-            end;
-        end;
-
-        { Sleep 1 second between pings (except after last) }
-        if i < 9 then
-            proc.mgr.proc_sleep_ms(1000);
+        if CurrentProcess^.PendingMsg in [smTerminate, smKill] then break;
+        if index < 10 then proc_sleep_ms(1000);
     end;
-
-    { Clean up }
-    kfree(void(st));
-    kfree(void(ip));
+    CloseFile(echo);
 end;
 
-procedure init();
+procedure Init;
 begin
-    debug.tracer.push_trace('ping.init');
-    io.stdio.registerCommand('PING', @run, 'Ping a host.');
+    registerCommand('PING', @Run, 'Ping a host.');
 end;
 
 end.

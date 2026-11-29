@@ -31,7 +31,8 @@ uses
     memory.heap,
     driver.mgr,
     driver.types,
-    core.util, arch.x86.util,
+    core.util,
+    arch.x86.util,
     arch.x86.idt,
     driver.bus.pci,
     driver.net,
@@ -49,8 +50,12 @@ const
     REG_STATUS      = $0008;
     REG_EEPROM      = $0014;
     REG_CTRL_EXT    = $0018;
+    REG_INTERRUPT_CAUSE = $00C0;
     REG_IMASK       = $00D0;
+    REG_IMASK_CLEAR = $00D8;
     REG_RCTRL       = $0100;
+    REG_RECEIVE_ADDR_LOW = $5400;
+    REG_RECEIVE_ADDR_HIGH = $5404;
     REG_RXDESCLO    = $2800;
     REG_RXDESCHI    = $2804;
     REG_RXDESCLEN   = $2808;
@@ -127,6 +132,7 @@ const
 
     E1000_NUM_RX_DESC       =       32;
     E1000_NUM_TX_DESC       =       8;
+    E1000_TX_BUFFER_SIZE    =       2048;
 
 type
     PE1000_rx_desc = ^TE1000_rx_desc;
@@ -170,8 +176,13 @@ var
     mac : array[0..5] of uint8;
     rx_descs : array[0..E1000_NUM_RX_DESC-1] of PE1000_rx_desc;
     tx_descs : array[0..E1000_NUM_TX_DESC-1] of PE1000_tx_desc;
+    tx_buffs : array[0..E1000_NUM_TX_DESC-1] of puint8;
+    txRingFull : Boolean;
     rx_buffs : array[0..E1000_NUM_RX_DESC-1] of puint8;
     rx_curr  : uint16;
+    networkAdapter : Pointer;
+    rxDiscard : Boolean;
+    rxCompleted, rxRejected : uint32;
     tx_curr  : uint16;
     mem_aloc : boolean = false;
 
@@ -185,7 +196,7 @@ begin
         mem^:= p_value;
     end else begin
         outl(io_base + 0, p_address);
-        outl(io_base + 4, p_address)
+        outl(io_base + 4, p_value);
     end;
 end;
 
@@ -289,6 +300,19 @@ begin
     writeCommand(REG_CTRL, val OR ECTRL_SLU);
 end;
 
+procedure ConfigureReceiveFilter;
+var
+    addressLow, addressHigh : uint32;
+begin
+    addressLow := uint32(mac[0]) or (uint32(mac[1]) shl 8) or (uint32(mac[2]) shl 16) or (uint32(mac[3]) shl 24);
+    addressHigh := uint32(mac[4]) or (uint32(mac[5]) shl 8) or $80000000;
+    writeCommand(REG_RECEIVE_ADDR_LOW, addressLow);
+    writeCommand(REG_RECEIVE_ADDR_HIGH, addressHigh);
+    if (readCommand(REG_RECEIVE_ADDR_LOW) <> addressLow) or (readCommand(REG_RECEIVE_ADDR_HIGH) <> addressHigh) then
+        io.syslog.logln('e1000', 'Receive address filter readback did not match the adapter MAC.');
+    writeCommand(REG_RCTRL, RCTL_EN or RCTL_SBP or RCTL_LBM_NONE or RTCL_RDMTS_HALF or RCTL_BAM or RCTL_SECRC or RCTL_BSIZE_2048);
+end;
+
 procedure rxinit();
 var
     ptr    : puint8;
@@ -299,8 +323,8 @@ var
 begin
     ptr:= puint8(kalloc(sizeof(TE1000_rx_desc) * E1000_NUM_RX_DESC + 16));
     descs:= PE1000_rx_desc(ptr);
-    for i:=0 to E1000_NUM_RX_DESC do begin
-        rx_descs[i]:= @descs[i];//PE1000_rx_desc(uint32(descs) + i*16);
+    for i := 0 to E1000_NUM_RX_DESC - 1 do begin
+        rx_descs[i] := @descs[i];
         rx_buffs[i]:= puint8(kalloc(8192 + 16));
         rx_descs[i]^.address:= uint64(vtop(uint32(rx_buffs[i])));
         rx_descs[i]^.status:= 0;
@@ -313,9 +337,6 @@ begin
     io.syslog.log('driver.net.dev.e1000 Driver', 'RX Mem: ');
     io.syslog.writehexln(uint32(outptr));
 
-    writeCommand(REG_TXDESCLO, uint32(uint64(outptr) SHR 32));
-    writeCommand(REG_TXDESCHI, uint32(uint64(outptr) AND $FFFFFFFF));
-
     writeCommand(REG_RXDESCLO, uint32(outptr));
     writeCommand(REG_RXDESCHI, 0);
 
@@ -324,28 +345,38 @@ begin
     writeCommand(REG_RXDESCHEAD, 0);
     writeCommand(REG_RXDESCTAIL, E1000_NUM_RX_DESC-1);
     rx_curr:= 0;
-
-    writeCommand(REG_RCTRL, RCTL_EN OR RCTL_SBP OR RCTL_UPE OR RCTL_MPE OR RCTL_LBM_NONE OR RTCL_RDMTS_HALF OR RCTL_BAM OR RCTL_SECRC OR RCTL_BSIZE_2048);
+    rxDiscard := false;
+    ConfigureReceiveFilter;
 end;
 
-procedure txinit();
+function txinit : Boolean;
 var
-    ptr    : puint8;
+    ptr, buffers : puint8;
     outptr : puint8;
     descs  : PE1000_tx_desc;
-    i      : uint32;
+    i, aligned, ringSize : uint32;
 
 begin
-    ptr:= puint8(kalloc(sizeof(TE1000_tx_desc) * (E1000_NUM_TX_DESC + 16))); 
-    descs:= PE1000_tx_desc(ptr);
-    for i:=0 to E1000_NUM_TX_DESC do begin
-        tx_descs[i]:= @descs[i];//PE1000_tx_desc(uint32(descs + i*16));
-        tx_descs[i]^.address:= 0;
+    txinit := false;
+    ringSize := E1000_NUM_TX_DESC * SizeOf(TE1000_tx_desc);
+    ptr := puint8(kalloc(2 * ringSize - 1));
+    if ptr = nil then exit;
+    buffers := puint8(kalloc((E1000_NUM_TX_DESC + 1) * E1000_TX_BUFFER_SIZE - 1));
+    if buffers = nil then begin
+        kfree(void(ptr));
+        exit;
+    end;
+    aligned := (uint32(buffers) + E1000_TX_BUFFER_SIZE - 1) and not uint32(E1000_TX_BUFFER_SIZE - 1);
+    descs := PE1000_tx_desc((uint32(ptr) + ringSize - 1) and not (ringSize - 1));
+    for i := 0 to E1000_NUM_TX_DESC - 1 do begin
+        tx_descs[i] := @descs[i];
+        tx_buffs[i] := puint8(aligned + i * E1000_TX_BUFFER_SIZE);
+        tx_descs[i]^.address := vtop(uint32(tx_buffs[i]));
         tx_descs[i]^.cmd:= 0;
         tx_descs[i]^.status:= TSTA_DD;
     end;
     
-    outptr:= puint8(vtop(uint32(ptr))); //puint8(uint32(ptr) - KERNEL_VIRTUAL_BASE);
+    outptr := puint8(vtop(uint32(descs)));
 
     io.syslog.writehexln(uint32(ptr));
     io.syslog.writehexln(uint32(outptr));
@@ -365,36 +396,38 @@ begin
         writeCommand(REG_TCTRL, $3003F0FA);
         writeCommand(REG_TIPG, $0060200A);
     end;
+    txinit := true;
 end;
 
 procedure enableInturrupt();
 begin
     writeCommand(REG_IMASK, $1F6DC);
     writeCommand(REG_IMASK, $FF AND NOT(4));
-    readCommand($C0);
+    readCommand(REG_INTERRUPT_CAUSE);
 end;
 
 procedure handleReceive();
 var
     old_cur : uint16;
-    got_packet : boolean;
-    buf        : puint8;
-    len        : uint16;
-    i          : uint16;
-    
+    count : uint16;
 begin
-    while (rx_descs[rx_curr]^.status AND $1) > 0 do begin
-        got_packet:= true;
-        buf:= rx_buffs[rx_curr];
-        len:= rx_descs[rx_curr]^.length;
-
-        //Inject Packet into Network Stack
-        driver.net.recv(void(buf), len);
+    count := 0;
+    while (count < E1000_NUM_RX_DESC) and ((rx_descs[rx_curr]^.status and $1) <> 0) do begin
+        inc(rxCompleted);
+        if (rx_descs[rx_curr]^.status and $2) = 0 then
+            rxDiscard := true
+        else begin
+            if not rxDiscard and (rx_descs[rx_curr]^.errors = 0) then
+                driver.net.recv(networkAdapter, void(rx_buffs[rx_curr]), rx_descs[rx_curr]^.length)
+            else inc(rxRejected);
+            rxDiscard := false;
+        end;
 
         rx_descs[rx_curr]^.status:= 0;
         old_cur:= rx_curr;
         rx_curr:= (rx_curr + 1) mod E1000_NUM_RX_DESC;
         writeCommand(REG_RXDESCTAIL, old_cur);
+        inc(count);
     end;
 end;
 
@@ -412,21 +445,15 @@ end;
 procedure fire();
 var
     status : uint32;
-    data     : uint32;
-
 begin
-    status:= readCommand($C0);
-    if (status AND $04) > 0 then begin
+    { Reading the cause register acknowledges the pending interrupts. }
+    status := readCommand(REG_INTERRUPT_CAUSE);
+    if (status and $01) <> 0 then driver.net.notifyTransmitProgress(networkAdapter);
+    if (status and $04) <> 0 then begin
         startLink();
+        driver.net.notifyLinkState(networkAdapter, (readCommand(REG_STATUS) and $02) <> 0);
     end;
-    if (Status AND $10) > 0 then begin
-        //Good Threshold
-    end;
-    if (Status AND $80) > 0 then begin
-        handleReceive();
-    end; 
-    //Clear the INT on the Device First by using write-1
-    writeCommand(REG_IMASK, 1);
+    if (status and $D0) <> 0 then handleReceive();
 end;
 
 procedure console_command_mac(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
@@ -470,6 +497,8 @@ begin
 end;
 
 procedure terminal_command_e1000status(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
+var
+    queued, dropped, dispatched : uint32;
 begin
     io.stdio.bufWriteStr(stdout_buf, 'Card: ');
     case card_type of
@@ -495,7 +524,17 @@ begin
     io.stdio.bufWriteInt(stdout_buf, rx_curr);
     io.stdio.bufWriteStr(stdout_buf, '/');
     io.stdio.bufWriteIntLn(stdout_buf, E1000_NUM_RX_DESC);
-
+    driver.net.getReceiveCounts(networkAdapter, queued, dropped, dispatched);
+    io.stdio.bufWriteStr(stdout_buf, 'RX descriptors completed/rejected: ');
+    io.stdio.bufWriteInt(stdout_buf, rxCompleted);
+    io.stdio.bufWriteStr(stdout_buf, '/');
+    io.stdio.bufWriteIntLn(stdout_buf, rxRejected);
+    io.stdio.bufWriteStr(stdout_buf, 'RX frames queued/dropped/read: ');
+    io.stdio.bufWriteInt(stdout_buf, queued);
+    io.stdio.bufWriteStr(stdout_buf, '/');
+    io.stdio.bufWriteInt(stdout_buf, dropped);
+    io.stdio.bufWriteStr(stdout_buf, '/');
+    io.stdio.bufWriteIntLn(stdout_buf, dispatched);
     io.stdio.bufWriteStr(stdout_buf, 'RX MEM: ');
     io.stdio.bufWriteHexLn(stdout_buf, uint32(@rx_descs[0]));
 
@@ -525,6 +564,7 @@ begin
     { !!!!! Dirty way to alloc the pages, needs fixing !!!!! }
     kpalloc(io_base);
     kpalloc(mem_base);
+    writeCommand(REG_IMASK_CLEAR, High(uint32));
     
     bus:= PCI_Info^.bus;
     slot:= PCI_Info^.slot;
@@ -552,13 +592,17 @@ begin
             writeCommand($5200 + i*4, 0);
         end; 
 
-        driver.net.registerNetworkCard(@sendPacket, getMACAddress());
-
+        if not txinit then begin
+            io.syslog.logln('e1000', 'Could not allocate transmit DMA buffers.');
+            load := false;
+            pop_trace;
+            exit;
+        end;
+        rxinit();
+        networkAdapter := driver.net.registerNetworkCard('e1000', @sendPacket, getMACAddress());
+        driver.net.notifyLinkState(networkAdapter, (readCommand(REG_STATUS) and $02) <> 0);
         arch.x86.isr.mgr.registerISR(32 + PCI_Info^.interrupt_line, @fire);
         enableInturrupt();
-
-        rxinit();
-        txinit();
 
         load:= true;   
         loaded := true;
@@ -628,23 +672,37 @@ end;
 
 function sendPacket(p_data : void; p_len : uint16) : sint32;
 var
-    old_cur : uint8;
-    timeout : uint32;
-
+    next : uint16;
+    flags : uint32;
+    reportFull : Boolean;
 begin
-    tx_descs[tx_curr]^.address:= uint32(vtop(uint32(p_data)));
-    tx_descs[tx_curr]^.length:= p_len;
-    tx_descs[tx_curr]^.cmd:= CMD_EOP OR CMD_IFCS OR CMD_RS OR CMD_RPS;
-    tx_descs[tx_curr]^.status:= 0;
-    old_cur:= tx_curr;
-    tx_curr:= (tx_curr + 1) MOD E1000_NUM_TX_DESC;
-    writeCommand(REG_TXDESCTAIL, tx_curr);
-    timeout:= 1000000;
-    while ((tx_descs[old_cur]^.status AND $FF) = 0) and (timeout > 0) do begin
-        dec(timeout);
+    sendPacket := 1;
+    if (p_data = nil) or (p_len < 14) or (p_len > 1514) then exit;
+    asm
+        pushfd
+        cli
+        pop flags
     end;
-    sendPacket:= 1;
-    if timeout > 0 then sendPacket:= 0;
+    reportFull := false;
+    next := (tx_curr + 1) mod E1000_NUM_TX_DESC;
+    if (next = readCommand(REG_TXDESCHEAD)) or ((tx_descs[tx_curr]^.status and TSTA_DD) = 0) then begin
+        reportFull := not txRingFull;
+        txRingFull := true;
+    end else begin
+        txRingFull := false;
+        memcpy(uint32(p_data), uint32(tx_buffs[tx_curr]), p_len);
+        tx_descs[tx_curr]^.length := p_len;
+        tx_descs[tx_curr]^.cmd := CMD_EOP or CMD_IFCS or CMD_RS;
+        tx_descs[tx_curr]^.status := 0;
+        tx_curr := next;
+        writeCommand(REG_TXDESCTAIL, tx_curr);
+        sendPacket := 0;
+    end;
+    asm
+        push flags
+        popfd
+    end;
+    if reportFull then io.syslog.logln('e1000', 'Transmit ring full. Frame dropped.');
 end;
 
 Initialization

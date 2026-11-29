@@ -84,6 +84,15 @@ type
 procedure init();
 Function OpenFile(Filename : pchar; OpenMode : TOpenMode; Error : PError) : TFileHandle;
 function OpenDirectory(path : PChar; error : PError) : TFileHandle;
+type
+    TChangeWatch = record
+        Handle : TFileHandle;
+        Scope : TChangeScope;
+        Revision : uint64;
+    end;
+
+function AwaitChanges(var watches : array of TChangeWatch; deadlineTicks : uint64;
+                      var selected : sint32) : TError;
 function GetChangeRevision(handle : TFileHandle; scope : TChangeScope; var revision : uint64) : TError;
 function AwaitChange(handle : TFileHandle; scope : TChangeScope; var revision : uint64;
                      deadlineTicks : uint64) : TError;
@@ -1520,69 +1529,108 @@ begin
     UnlockChangeWaits(flags);
 end;
 
-function AwaitChange(handle : TFileHandle; scope : TChangeScope; var revision : uint64;
-                     deadlineTicks : uint64) : TError;
+function AwaitChanges(var watches : array of TChangeWatch; deadlineTicks : uint64;
+                      var selected : sint32) : TError;
+const
+    MAX_CHANGE_WATCHES = 16;
 var
-    flags : uint32;
-    fd : PFileDescriptor;
-    wait : TChangeWait;
+    flags, i, bound : uint32;
+    fds : array[0..MAX_CHANGE_WATCHES - 1] of PFileDescriptor;
+    waits : array[0..MAX_CHANGE_WATCHES - 1] of TChangeWait;
+    process : proc.types.PProcessContext;
     current : uint64;
     readable : Boolean;
     status : TError;
 begin
+    selected := -1;
+    if (Length(watches) = 0) or (Length(watches) > MAX_CHANGE_WATCHES) then exit(eInvalidArgument);
     flags := LockChangeWaits;
-    fd := fd_get(currentFDTable, handle);
-    status := eInvalidHandle;
-    if fd <> nil then begin
-        if fd^.ChangeWait <> nil then status := eFileInUse
-        else begin
-            memset(uint32(@wait), 0, SizeOf(wait));
-            wait.Process := CurrentProcess;
-            wait.Deadline := deadlineTicks;
-            fd^.ChangeWait := @wait;
-            fd^.CloseWait := @CancelChangeWait;
-            repeat
-                RemoveChangeWait(@wait);
-                if wait.Closed then begin
+    process := CurrentProcess;
+    bound := 0;
+    status := eNone;
+    for i := 0 to High(watches) do begin
+        fds[i] := fd_get(currentFDTable, watches[i].Handle);
+        if fds[i] = nil then status := eInvalidHandle
+        else if fds[i]^.ChangeWait <> nil then status := eFileInUse;
+        if status <> eNone then begin
+            selected := sint32(i);
+            break;
+        end;
+        memset(uint32(@waits[i]), 0, SizeOf(TChangeWait));
+        waits[i].Process := process;
+        waits[i].Deadline := deadlineTicks;
+        fds[i]^.ChangeWait := @waits[i];
+        fds[i]^.CloseWait := @CancelChangeWait;
+        inc(bound);
+    end;
+    if status = eNone then begin
+        repeat
+            for i := 0 to bound - 1 do begin
+                RemoveChangeWait(@waits[i]);
+                if waits[i].Closed and (status = eNone) then begin
                     status := eIOCancelled;
-                    break;
+                    selected := sint32(i);
                 end;
-                if wait.TimedOut then begin
-                    status := eIOTimeout;
-                    break;
-                end;
-                status := QueryHandleChange(fd, scope, wait.Source, current, readable);
-                if status <> eNone then break;
-                if readable or (current <> revision) then begin
-                    revision := current;
-                    break;
-                end;
-                if (deadlineTicks <> 0) and (Counters.c64 >= deadlineTicks) then begin
-                    status := eIOTimeout;
-                    break;
-                end;
-                if (wait.Process = nil) or (wait.Process^.ProcessID = 0) or ((flags and $200) = 0) then begin
-                    status := eNotSupported;
-                    break;
-                end;
-                if wait.Process^.PendingMsg in [smTerminate, smKill] then begin
-                    status := eIOCancelled;
-                    break;
-                end;
-                InsertChangeWait(@wait);
-                wait.Process^.State := psAwaiting;
-                UnlockChangeWaits(flags);
-                proc.mgr.proc_await;
-                flags := LockChangeWaits;
-            until false;
-            if not wait.Closed then begin
-                fd^.ChangeWait := nil;
-                fd^.CloseWait := nil;
             end;
+            if status <> eNone then break;
+            if waits[0].TimedOut then begin
+                status := eIOTimeout;
+                break;
+            end;
+            for i := 0 to bound - 1 do begin
+                status := QueryHandleChange(fds[i], watches[i].Scope, waits[i].Source, current, readable);
+                if status <> eNone then begin
+                    selected := sint32(i);
+                    break;
+                end;
+                if readable or (current <> watches[i].Revision) then begin
+                    watches[i].Revision := current;
+                    selected := sint32(i);
+                    break;
+                end;
+            end;
+            if selected >= 0 then break;
+            if (deadlineTicks <> 0) and (Counters.c64 >= deadlineTicks) then begin
+                status := eIOTimeout;
+                break;
+            end;
+            if (process = nil) or (process^.ProcessID = 0) or ((flags and $200) = 0) then begin
+                status := eNotSupported;
+                break;
+            end;
+            if process^.PendingMsg in [smTerminate, smKill] then begin
+                status := eIOCancelled;
+                break;
+            end;
+            for i := 0 to bound - 1 do InsertChangeWait(@waits[i]);
+            process^.State := psAwaiting;
+            UnlockChangeWaits(flags);
+            proc.mgr.proc_await;
+            flags := LockChangeWaits;
+        until false;
+    end;
+    while bound > 0 do begin
+        dec(bound);
+        if not waits[bound].Closed then begin
+            fds[bound]^.ChangeWait := nil;
+            fds[bound]^.CloseWait := nil;
         end;
     end;
     UnlockChangeWaits(flags);
-    AwaitChange := status;
+    AwaitChanges := status;
+end;
+
+function AwaitChange(handle : TFileHandle; scope : TChangeScope; var revision : uint64;
+                     deadlineTicks : uint64) : TError;
+var
+    watch : array[0..0] of TChangeWatch;
+    selected : sint32;
+begin
+    watch[0].Handle := handle;
+    watch[0].Scope := scope;
+    watch[0].Revision := revision;
+    AwaitChange := AwaitChanges(watch, deadlineTicks, selected);
+    revision := watch[0].Revision;
 end;
 
 function ResolveFilePath(FullPath : pchar; volOut : PPStorage_Volume;
@@ -3981,6 +4029,8 @@ var
     wokeQueue, waitedUntilDeadline, wokeTimed, cancelled : Boolean;
     handle : TFileHandle;
     revision : uint64;
+    watches : array[0..1] of TChangeWatch;
+    selected : sint32;
     error : TError;
 begin
     memset(uint32(@queueWait), 0, SizeOf(queueWait));
@@ -4017,6 +4067,11 @@ begin
     test.harness.Assert(context, (handle <> 0) and (error = eNone), 'open a directory in the VFS handle table');
     if handle <> 0 then begin
         revision := 0;
+        watches[0].Handle := handle;
+        watches[0].Scope := csChildren;
+        watches[0].Revision := 0;
+        watches[1] := watches[0];
+        test.harness.Assert(context, (AwaitChanges(watches, 0, selected) = eFileInUse) and (selected = 1), 'a duplicate watch fails at the second entry');
         test.harness.Assert(context, AwaitChange(handle, csChildren, revision, 0) = eNotSupported, 'directory wait requires a filesystem opt-in');
         test.harness.Assert(context, CloseFile(handle) = eNone, 'close a directory descriptor');
     end;
