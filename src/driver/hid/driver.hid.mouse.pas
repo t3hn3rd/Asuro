@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     Driver->HID->Mouse - Abstract Mouse Input API.
 
@@ -7,10 +19,14 @@
     and register hooks via registerMouseHook().
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.hid.mouse;
 
 interface
+
+uses
+    driver.video;
 
 type
     TMouseEventType = (
@@ -33,7 +49,6 @@ function getMouseRMB: boolean;
 function getMouseScroll: sint32;
 
 { Setters - called by driver.hid.mouse drivers (PS/2, driver.bus.usb) }
-procedure setBounds(width, height: uint32);
 procedure setMousePos(x, y: sint32);
 procedure setMouseLMB(down: boolean);
 procedure setMouseRMB(down: boolean);
@@ -51,7 +66,6 @@ const
     MAX_MOUSE_HOOKS = 8;
 
 var
-    maxW, maxH  : sint32;
     MouseX      : sint32 = 0;
     MouseY      : sint32 = 0;
     MouseLMB    : boolean = false;
@@ -86,17 +100,12 @@ begin
     ScrollAccum := 0;
 end;
 
-procedure setBounds(width, height: uint32);
-begin
-    if width > $7FFFFFFF then width := $7FFFFFFF;
-    if height > $7FFFFFFF then height := $7FFFFFFF;
-    maxW := sint32(width);
-    maxH := sint32(height);
-    setMousePos(MouseX, MouseY);
-end;
-
 procedure setMousePos(x, y: sint32);
+var
+    maxW, maxH : sint32;
 begin
+    maxW := sint32(driver.video.frontBufferWidth);
+    maxH := sint32(driver.video.frontBufferHeight);
     if x < 0 then x := 0;
     if y < 0 then y := 0;
     if (maxW > 0) and (x >= maxW) then x := maxW - 1;

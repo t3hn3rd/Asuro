@@ -1,4 +1,5 @@
 //  Copyright 2026 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -442,7 +443,7 @@ begin
     address := PtrUInt(buf);
     page := 0;
     while (len <> 0) and (page < 5) do begin
-        qtd^.Buffer[page] := uint32(physicalAddress(address));
+        qtd^.Buffer[page] := uint32(vtop(address));
         span := 4096 - (address and $FFF);
         if span >= len then exit;
         inc(address, span);
@@ -644,7 +645,7 @@ begin
     framePtr := PUint32(priv^.FrameList);
     for i := 0 to EHCI_FL_SIZE - 1 do begin
         PUint32(PtrUInt(framePtr) + (i * 4))^ :=
-            uint32(physicalAddress(PtrUInt(intrQH))) OR EHCI_FL_TYPE_QH;
+            uint32(vtop(PtrUInt(intrQH))) OR EHCI_FL_TYPE_QH;
     end;
 
     { Create async schedule head QH (circular, reclamation head) }
@@ -657,7 +658,7 @@ begin
     priv^.AsyncQH := asyncQH;
 
     { Configure async head: H=1, points to self, empty overlay }
-    asyncQH^.HorizLink := uint32(physicalAddress(PtrUInt(asyncQH))) OR EHCI_FL_TYPE_QH;
+    asyncQH^.HorizLink := uint32(vtop(PtrUInt(asyncQH))) OR EHCI_FL_TYPE_QH;
     asyncQH^.EPChars   := ehci_make_qh_epchars(0, 0, EHCI_QH_EPS_HIGH, 64,
                                                  false, true, false, 0);
     asyncQH^.EPCaps    := ehci_make_qh_epcaps(0, 0, 0, 0, 1);
@@ -670,8 +671,8 @@ begin
     asyncQH^.SWFirstqTD := nil;
 
     { Program the schedule base addresses }
-    ehci_writel(priv^.OpBase, EHCI_OP_PERIODICLISTBASE, uint32(physicalAddress(PtrUInt(priv^.FrameList))));
-    ehci_writel(priv^.OpBase, EHCI_OP_ASYNCLISTADDR, uint32(physicalAddress(PtrUInt(asyncQH))));
+    ehci_writel(priv^.OpBase, EHCI_OP_PERIODICLISTBASE, uint32(vtop(PtrUInt(priv^.FrameList))));
+    ehci_writel(priv^.OpBase, EHCI_OP_ASYNCLISTADDR, uint32(vtop(PtrUInt(asyncQH))));
 
     io.syslog.logln('driver.bus.usb.ehci', 'Schedule configured.');
     pop_trace;
@@ -916,7 +917,7 @@ begin
     qh^.HorizLink   := head^.HorizLink;
     qh^.SWNext      := head^.SWNext;
     { Head now links to new QH }
-    head^.HorizLink  := uint32(physicalAddress(PtrUInt(qh))) OR EHCI_FL_TYPE_QH;
+    head^.HorizLink  := uint32(vtop(PtrUInt(qh))) OR EHCI_FL_TYPE_QH;
     head^.SWNext     := qh;
 end;
 
@@ -948,7 +949,7 @@ begin
     head := priv^.IntrQH;
     qh^.HorizLink   := head^.HorizLink;
     qh^.SWNext      := head^.SWNext;
-    head^.HorizLink  := uint32(physicalAddress(PtrUInt(qh))) OR EHCI_FL_TYPE_QH;
+    head^.HorizLink  := uint32(vtop(PtrUInt(qh))) OR EHCI_FL_TYPE_QH;
     head^.SWNext     := qh;
 end;
 
@@ -1055,7 +1056,7 @@ begin
         qtd^.SWNext     := nil;
 
         { Link to previous }
-        prevqTD^.NextqTD := uint32(physicalAddress(PtrUInt(qtd)));
+        prevqTD^.NextqTD := uint32(vtop(PtrUInt(qtd)));
         prevqTD^.SWNext  := qtd;
         prevqTD := qtd;
 
@@ -1079,7 +1080,7 @@ begin
     qtd^.SWTransfer := Pointer(transfer);
     qtd^.SWNext     := nil;
 
-    prevqTD^.NextqTD := uint32(physicalAddress(PtrUInt(qtd)));
+    prevqTD^.NextqTD := uint32(vtop(PtrUInt(qtd)));
     prevqTD^.SWNext  := qtd;
 
     { Build QH }
@@ -1101,7 +1102,7 @@ begin
     end;
 
     qh^.CurqTD     := 0;
-    qh^.OvlNextqTD  := uint32(physicalAddress(PtrUInt(firstqTD)));
+    qh^.OvlNextqTD  := uint32(vtop(PtrUInt(firstqTD)));
     qh^.OvlAltNext  := EHCI_QTD_T;
     qh^.OvlToken    := 0;
     qh^.SWNext      := nil;
@@ -1186,7 +1187,7 @@ begin
         qtd^.SWNext     := nil;
 
         if prevqTD <> nil then begin
-            prevqTD^.NextqTD := uint32(physicalAddress(PtrUInt(qtd)));
+            prevqTD^.NextqTD := uint32(vtop(PtrUInt(qtd)));
             prevqTD^.SWNext  := qtd;
         end;
         prevqTD := qtd;
@@ -1236,7 +1237,7 @@ begin
     end;
 
     qh^.CurqTD     := 0;
-    qh^.OvlNextqTD  := uint32(physicalAddress(PtrUInt(firstqTD)));
+    qh^.OvlNextqTD  := uint32(vtop(PtrUInt(firstqTD)));
     qh^.OvlAltNext  := EHCI_QTD_T;
     qh^.OvlToken    := 0;
     qh^.SWNext      := nil;

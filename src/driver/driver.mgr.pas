@@ -1,4 +1,5 @@
 //  Copyright 2021 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 	DriverManagement - Driver Initialization & Management Interface.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.mgr;
 
@@ -79,6 +81,8 @@ var
     Dev  : PDeviceRegistration = nil;
 
 implementation
+
+uses boot.mgr;
 
 procedure writeBusType(Bus : TBusIdentifier; outbuf : POutBuf);
 begin
@@ -422,5 +426,8 @@ begin
     end;
     pop_trace;
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.mgr', @init, 'Driver Manager Initialization', BOOT_MGR_BARRIER_MID);
 
 end.

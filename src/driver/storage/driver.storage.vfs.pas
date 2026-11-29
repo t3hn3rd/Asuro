@@ -151,7 +151,7 @@ procedure UnitTest;
 
 implementation
 
-uses
+uses boot.mgr,
     test.harness,
     driver.storage.fs.mgr,
     proc.mgr,
@@ -3994,5 +3994,9 @@ begin
 
     test.harness.Finish(@context);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.vfs', @init, 'Virtual File System', BOOT_MGR_BARRIER_STORAGE);
+    boot.mgr.registerBoot('driver.storage.vol.mount', @auto_mount_volumes, 'Mount Storage Volumes', BOOT_MGR_BARRIER_LATE);
 
 end.

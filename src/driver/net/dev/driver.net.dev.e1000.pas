@@ -17,6 +17,7 @@
 	Driver->NetDev->driver.net.dev.e1000 - Intel driver.net.dev.e1000/I217/82577LM Network Card Driver.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.net.dev.e1000;
 
@@ -160,19 +161,12 @@ function readStatus : uint32;
 implementation
 uses test.harness;
 
-type
-    TRegisters = record
-        mmio: PtrUInt;
-        port: uint16;
-        portWrite: procedure(port: uint16; value: uint32);
-        portRead: function(port: uint16): uint32;
-    end;
-
 var
     bus, slot, func : uint8;
     loaded : boolean;
     card_type : TCardType;
-    registers: TRegisters;
+    mem_base: PtrUInt;
+    io_base: uint16;
     eeprom_exists : boolean;
     mac: TMACAddress;
     rx_descs : array[0..E1000_NUM_RX_DESC-1] of PE1000_rx_desc;
@@ -180,52 +174,67 @@ var
     rx_buffs : array[0..E1000_NUM_RX_DESC-1] of puint8;
     rx_curr  : uint16;
     tx_curr  : uint16;
-    dmaAllocation: void;
     txSubmissions: array[0..E1000_NUM_TX_DESC-1] of uint32;
+    dmaAllocation: void;
     dmaBase: PtrUInt;
 
-procedure writeRegister(const regs: TRegisters; offset: uint16; value: uint32);
+{$ifdef UNIT_TESTS}
+var
+    portWrite: procedure(port: uint16; value: uint32) = @arch.platform.cpu.outl;
+    portRead: function(port: uint16): uint32 = @arch.platform.cpu.inl;
+{$else}
+procedure portWrite(port: uint16; value: uint32); inline;
+begin
+    outl(port, value);
+end;
+
+function portRead(port: uint16): uint32; inline;
+begin
+    portRead := inl(port);
+end;
+{$endif}
+
+procedure writeCommand(offset: uint16; value: uint32);
 var flags: PtrUInt;
 begin
-    if regs.mmio <> 0 then PUInt32(regs.mmio + offset)^ := value
+    if mem_base <> 0 then PUInt32(mem_base + offset)^ := value
     else begin
-        { A shared IRQ must not change the index before the data access. }
         flags := arch.platform.cpu.lock;
-        regs.portWrite(regs.port, offset);
-        regs.portWrite(regs.port + 4, value);
+        portWrite(io_base, offset);
+        portWrite(io_base + 4, value);
         arch.platform.cpu.unlock(flags);
     end;
 end;
 
-function readRegister(const regs: TRegisters; offset: uint16): uint32;
+function readCommand(offset: uint16): uint32;
 var flags: PtrUInt;
 begin
-    if regs.mmio <> 0 then readRegister := PUInt32(regs.mmio + offset)^
+    if mem_base <> 0 then readCommand := PUInt32(mem_base + offset)^
     else begin
         flags := arch.platform.cpu.lock;
-        regs.portWrite(regs.port, offset);
-        readRegister := regs.portRead(regs.port + 4);
+        portWrite(io_base, offset);
+        readCommand := portRead(io_base + 4);
         arch.platform.cpu.unlock(flags);
     end;
 end;
 
-function readReceiveAddress(const regs: TRegisters; var address: TMACAddress): boolean;
+function readReceiveAddress(var address: TMACAddress): boolean;
 var low, high: uint32;
 begin
-    low := readRegister(regs, $5400);
-    high := readRegister(regs, $5404) and $FFFF;
+    low := readCommand($5400);
+    high := readCommand($5404) and $FFFF;
     address[0] := uint8(low);
     address[1] := uint8(low shr 8);
     address[2] := uint8(low shr 16);
     address[3] := uint8(low shr 24);
     address[4] := uint8(high);
     address[5] := uint8(high shr 8);
-    readReceiveAddress := (low <> 0) or (high <> 0);
+    readReceiveAddress := low <> 0;
 end;
 
 function readStatus : uint32;
 begin
-    readStatus:= readRegister(registers, REG_STATUS);
+    readStatus:= readCommand(REG_STATUS);
 end;
 
 function detectEEPROM() : boolean;
@@ -234,10 +243,10 @@ var
 
 begin
     val:= 0;
-    writeRegister(registers, REG_EEPROM, $1);
+    writeCommand(REG_EEPROM, $1);
     for i:=0 to 1000 do begin
         if eeprom_exists then break;
-        val:= readRegister(registers, REG_EEPROM);
+        val:= readCommand(REG_EEPROM);
         if (val and $10) > 0 then eeprom_exists:= true else eeprom_exists:= false;
     end;
     detectEEPROM:= eeprom_exists;
@@ -245,24 +254,19 @@ end;
 
 function EEPROMRead( address : uint8 ) : uint32;
 var
-    tmp, mask, attempt: uint32;
-
+    value, mask: uint32;
 begin
-    EEPROMRead := $FFFFFFFF;
-    if (eeprom_exists) then begin
-        writeRegister(registers, REG_EEPROM, 1 OR (uint32(address) SHL 8) );
+    if eeprom_exists then begin
+        writeCommand(REG_EEPROM, 1 or (uint32(address) shl 8));
         mask := 1 shl 4;
     end else begin
-        writeRegister(registers, REG_EEPROM, 1 OR (uint32(address) SHL 2) );
+        writeCommand(REG_EEPROM, 1 or (uint32(address) shl 2));
         mask := 1 shl 1;
     end;
-    for attempt := 0 to 9999 do begin
-        tmp := readRegister(registers, REG_EEPROM);
-        if tmp and mask <> 0 then begin
-            EEPROMRead := tmp shr 16;
-            exit;
-        end;
-    end;
+    repeat
+        value := readCommand(REG_EEPROM);
+    until (value and mask) <> 0;
+    EEPROMRead := value shr 16;
 end;
 
 function readMACAddress() : boolean;
@@ -275,27 +279,15 @@ begin
     res:= true;
     if (eeprom_exists) then begin
         temp:= EEPROMRead(0);
-        if temp = $FFFFFFFF then begin
-            readMACAddress := false;
-            exit;
-        end;
         mac[0]:= temp AND $FF;
         mac[1]:= temp SHR 8;
         temp:= EEPROMRead(1);
-        if temp = $FFFFFFFF then begin
-            readMACAddress := false;
-            exit;
-        end;
         mac[2]:= temp AND $FF;
         mac[3]:= temp SHR 8;
         temp:= EEPROMRead(2);
-        if temp = $FFFFFFFF then begin
-            readMACAddress := false;
-            exit;
-        end;
         mac[4]:= temp AND $FF;
         mac[5]:= temp SHR 8;
-    end else res := readReceiveAddress(registers, mac);
+    end else res := readReceiveAddress(mac);
     readMACAddress:= res;
 end;
 
@@ -304,8 +296,18 @@ var
     val : uint32;
 
 begin
-    val:= readRegister(registers, REG_CTRL);
-    writeRegister(registers, REG_CTRL, val OR ECTRL_SLU);
+    val:= readCommand(REG_CTRL);
+    writeCommand(REG_CTRL, val OR ECTRL_SLU);
+end;
+
+procedure logRingAddress(labelText: pchar; address: uint64);
+var i: sint32;
+begin
+    io.syslog.log('driver.net.dev.e1000 Driver', labelText);
+    io.syslog.writestring('0x');
+    for i := sizeof(PtrUInt) - 1 downto 0 do
+        io.syslog.writehexpair(uint8(address shr (i * 8)));
+    io.syslog.writestringln('');
 end;
 
 { Each DMA object fits within one aligned 4 KiB page. The heap allocation
@@ -320,17 +322,30 @@ begin
     for i := 0 to E1000_NUM_RX_DESC - 1 do begin
         rx_descs[i] := @descs[i];
         rx_buffs[i] := puint8(dmaBase + (2 + i) * 4096);
-        rx_descs[i]^.address := physicalAddress(PtrUInt(rx_buffs[i]));
+        rx_descs[i]^.address := vtop(PtrUInt(rx_buffs[i]));
         rx_descs[i]^.status := 0;
     end;
-    physical := physicalAddress(dmaBase);
-    writeRegister(registers, REG_RXDESCLO, uint32(physical));
-    writeRegister(registers, REG_RXDESCHI, uint32(physical shr 32));
-    writeRegister(registers, REG_RXDESCLEN, E1000_NUM_RX_DESC * sizeof(TE1000_rx_desc));
-    writeRegister(registers, REG_RXDESCHEAD, 0);
-    writeRegister(registers, REG_RXDESCTAIL, E1000_NUM_RX_DESC - 1);
+    physical := vtop(dmaBase);
+    logRingAddress('RX VMem: ', dmaBase);
+    logRingAddress('RX Mem: ', physical);
+    writeCommand(REG_RXDESCLO, uint32(physical));
+    writeCommand(REG_RXDESCHI, uint32(physical shr 32));
+    writeCommand(REG_RXDESCLEN, E1000_NUM_RX_DESC * sizeof(TE1000_rx_desc));
+    writeCommand(REG_RXDESCHEAD, 0);
+    writeCommand(REG_RXDESCTAIL, E1000_NUM_RX_DESC - 1);
     rx_curr := 0;
-    writeRegister(registers, REG_RCTRL, RCTL_EN or RCTL_BAM or RCTL_SECRC or RCTL_BSIZE_2048);
+    writeCommand(REG_RCTRL, RCTL_EN or RCTL_SBP or RCTL_UPE or RCTL_MPE or
+        RCTL_LBM_NONE or RTCL_RDMTS_HALF or RCTL_BAM or RCTL_SECRC or RCTL_BSIZE_2048);
+end;
+
+procedure configureTransmit(model: TCardType);
+begin
+    writeCommand(REG_TCTRL, TCTL_EN or TCTL_PSP or
+        (15 shl TCTL_CT_SHIFT) or (64 shl TCTL_COLD_SHIFT) or TCTL_RTLC);
+    if model in [ct82577LM, ctI217] then begin
+        writeCommand(REG_TCTRL, $3003F0FA);
+        writeCommand(REG_TIPG, $0060200A);
+    end;
 end;
 
 procedure txinit;
@@ -342,25 +357,27 @@ begin
     descs := PE1000_tx_desc(dmaBase + 4096);
     for i := 0 to E1000_NUM_TX_DESC - 1 do begin
         tx_descs[i] := @descs[i];
-        tx_descs[i]^.address := physicalAddress(dmaBase +
+        tx_descs[i]^.address := vtop(dmaBase +
             (2 + E1000_NUM_RX_DESC + i) * 4096);
+        tx_descs[i]^.cmd := 0;
         tx_descs[i]^.status := TSTA_DD;
     end;
-    physical := physicalAddress(PtrUInt(descs));
-    writeRegister(registers, REG_TXDESCLO, uint32(physical));
-    writeRegister(registers, REG_TXDESCHI, uint32(physical shr 32));
-    writeRegister(registers, REG_TXDESCLEN, E1000_NUM_TX_DESC * sizeof(TE1000_tx_desc));
-    writeRegister(registers, REG_TXDESCHEAD, 0);
-    writeRegister(registers, REG_TXDESCTAIL, 0);
+    physical := vtop(PtrUInt(descs));
+    logRingAddress('TX VMem: ', PtrUInt(descs));
+    logRingAddress('TX Mem: ', physical);
+    writeCommand(REG_TXDESCLO, uint32(physical));
+    writeCommand(REG_TXDESCHI, uint32(physical shr 32));
+    writeCommand(REG_TXDESCLEN, E1000_NUM_TX_DESC * sizeof(TE1000_tx_desc));
+    writeCommand(REG_TXDESCHEAD, 0);
+    writeCommand(REG_TXDESCTAIL, 0);
     tx_curr := 0;
-    writeRegister(registers, REG_TCTRL, TCTL_EN or TCTL_PSP or
-        (15 shl TCTL_CT_SHIFT) or (64 shl TCTL_COLD_SHIFT) or TCTL_RTLC);
-    writeRegister(registers, REG_TIPG, $0060200A);
+    configureTransmit(card_type);
 end;
 procedure enableInturrupt();
 begin
-    readRegister(registers, $C0);
-    writeRegister(registers, REG_IMASK, $84);
+    writeCommand(REG_IMASK, $1F6DC);
+    writeCommand(REG_IMASK, $FF and not 4);
+    readCommand($C0);
 end;
 
 procedure handleReceive();
@@ -372,23 +389,19 @@ var
     i          : uint16;
     
 begin
-    i := 0;
-    while ((rx_descs[rx_curr]^.status and $1) <> 0) and
-          (i < E1000_NUM_RX_DESC) do begin
-        inc(i);
+    while (rx_descs[rx_curr]^.status and $1) <> 0 do begin
         got_packet:= true;
         buf:= rx_buffs[rx_curr];
         len:= rx_descs[rx_curr]^.length;
 
         //Inject Packet into Network Stack
-        if ((rx_descs[rx_curr]^.status and $2) <> 0) and
-           (rx_descs[rx_curr]^.errors = 0) and (len >= 14) and (len <= 2048) then
+        if len <= 2048 then
             driver.net.recv(void(buf), len);
 
         rx_descs[rx_curr]^.status:= 0;
         old_cur:= rx_curr;
         rx_curr:= (rx_curr + 1) mod E1000_NUM_RX_DESC;
-        writeRegister(registers, REG_RXDESCTAIL, old_cur);
+        writeCommand(REG_RXDESCTAIL, old_cur);
     end;
 end;
 
@@ -409,7 +422,7 @@ var
     data     : uint32;
 
 begin
-    status:= readRegister(registers, $C0);
+    status:= readCommand($C0);
     if (status AND $04) > 0 then begin
         startLink();
     end;
@@ -419,7 +432,7 @@ begin
     if (Status AND $80) > 0 then begin
         handleReceive();
     end; 
-    { Reading ICR above acknowledges the device interrupt. }
+    writeCommand(REG_IMASK, 1);
 end;
 
 procedure console_command_mac(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
@@ -484,7 +497,7 @@ begin
     io.stdio.bufWriteHexLn(stdout_buf, readStatus);
 
     io.stdio.bufWriteStr(stdout_buf, 'CTRL: ');
-    io.stdio.bufWriteHexLn(stdout_buf, readRegister(registers, REG_CTRL));
+    io.stdio.bufWriteHexLn(stdout_buf, readCommand(REG_CTRL));
 
     io.stdio.bufWriteStr(stdout_buf, 'TX Curr: ');
     io.stdio.bufWriteInt(stdout_buf, tx_curr);
@@ -523,18 +536,16 @@ begin
         io.syslog.logln('E1000', 'Missing device or unsupported PCI interrupt line.');
         exit;
     end;
-    registers.mmio := 0;
+    mem_base := 0;
     if (PCI_Info^.address0 and 1) = 0 then begin
-        registers.mmio := PtrUInt(mapDevice(driver.bus.pci.memoryBAR(PCI_Info^.address0, PCI_Info^.address1), $20000));
-        if registers.mmio = 0 then exit;
+        mem_base := PtrUInt(mapDevice(driver.bus.pci.memoryBAR(PCI_Info^.address0, PCI_Info^.address1), $20000));
+        if mem_base = 0 then exit;
     end else begin
         data := PCI_Info^.address0 and $FFFFFFFC;
         if (data = 0) or (data > $FFF8) then exit;
-        registers.port := uint16(data);
-        registers.portRead := @arch.platform.cpu.inl;
-        registers.portWrite := @arch.platform.cpu.outl;
+        io_base := uint16(data);
     end;
-    writeRegister(registers, $D8, $FFFFFFFF);
+    writeCommand($D8, $FFFFFFFF);
     
     bus:= PCI_Info^.bus;
     slot:= PCI_Info^.slot;
@@ -559,7 +570,7 @@ begin
         startLink();
 
         for i:=0 to $7F do begin
-            writeRegister(registers, $5200 + i*4, 0);
+            writeCommand($5200 + i*4, 0);
         end; 
 
         dmaAllocation := kalloc((2 + E1000_NUM_RX_DESC + E1000_NUM_TX_DESC) * 4096 + 4095);
@@ -640,10 +651,10 @@ end;
 function sendPacket(p_data : void; p_len : uint16) : sint32;
 var
     flags, buffer: PtrUInt;
-begin
     slot: uint16;
     descriptor: PE1000_tx_desc;
     submission, remaining: uint32;
+begin
     sendPacket := 1;
     if (not loaded) or (p_data = nil) or (p_len = 0) or (p_len > 2048) then exit;
     flags := arch.platform.cpu.lock;
@@ -653,17 +664,16 @@ begin
         arch.platform.cpu.unlock(flags);
         exit;
     end;
-    arch.platform.cpu.unlock(flags);
     buffer := dmaBase + (2 + E1000_NUM_RX_DESC + slot) * 4096;
     memcpy(PtrUInt(p_data), buffer, p_len);
     descriptor^.length := p_len;
-    descriptor^.cmd := CMD_EOP or CMD_IFCS or CMD_RS;
+    descriptor^.cmd := CMD_EOP or CMD_IFCS or CMD_RS or CMD_RPS;
     descriptor^.status := 0;
     inc(txSubmissions[slot]);
     submission := txSubmissions[slot];
     tx_curr := (slot + 1) mod E1000_NUM_TX_DESC;
-    writeRegister(registers, REG_TXDESCTAIL, tx_curr);
-end;
+    writeCommand(REG_TXDESCTAIL, tx_curr);
+    arch.platform.cpu.unlock(flags);
 
     { Reuse also proves completion if another sender wrapped the ring while
       this caller was preempted. The NIC owns the buffer even on timeout. }
@@ -676,15 +686,22 @@ end;
         end;
         dec(remaining);
     end;
+end;
 
 {$ifdef UNIT_TESTS}
 const TEST_PORT = $1230;
-var testIndex, testData: uint32;
+var testIndex, testData, testTctl, testTipg: uint32;
 
 procedure testOut(port: uint16; value: uint32);
 begin
     if port = TEST_PORT then testIndex := value
-    else if port = TEST_PORT + 4 then testData := value;
+    else if port = TEST_PORT + 4 then begin
+        testData := value;
+        case testIndex of
+            REG_TCTRL: testTctl := value;
+            REG_TIPG: testTipg := value;
+        end;
+    end;
 end;
 
 function testIn(port: uint16): uint32;
@@ -701,25 +718,47 @@ end;
 procedure UnitTest;
 {$ifdef UNIT_TESTS}
 var ctx: TTestContext;
-    regs: TRegisters;
+    savedBase, flags: PtrUInt;
+    savedPort: uint16;
     address: TMACAddress;
 {$endif}
 begin
     {$ifdef UNIT_TESTS}
     test.harness.Start(@ctx, 'driver.net.dev.e1000');
-    regs.mmio := 0;
-    regs.port := TEST_PORT;
-    regs.portWrite := @testOut;
-    regs.portRead := @testIn;
+    flags := arch.platform.cpu.lock;
+    savedBase := mem_base;
+    savedPort := io_base;
+    mem_base := 0;
+    io_base := TEST_PORT;
+    portWrite := @testOut;
+    portRead := @testIn;
     testIndex := 0;
     testData := 0;
-    writeRegister(regs, REG_TXDESCLO, $89ABCDF0);
+    writeCommand(REG_TXDESCLO, $89ABCDF0);
     test.harness.Assert(@ctx, (testIndex = REG_TXDESCLO) and (testData = $89ABCDF0),
         'indexed register write sends distinct address and data');
-    test.harness.Assert(@ctx, readReceiveAddress(regs, address) and
+    test.harness.Assert(@ctx, readReceiveAddress(address) and
         (address[0] = $02) and (address[1] = $11) and (address[2] = $22) and
         (address[3] = $33) and (address[4] = $44) and (address[5] = $55),
         'indexed receive address uses both MAC registers');
+    testTipg := $FFFFFFFF;
+    configureTransmit(ctE1000);
+    test.harness.Assert(@ctx, (testTctl = (TCTL_EN or TCTL_PSP or
+        (15 shl TCTL_CT_SHIFT) or (64 shl TCTL_COLD_SHIFT) or TCTL_RTLC)) and
+        (testTipg = $FFFFFFFF), '82540EM keeps its default inter-packet gap');
+    configureTransmit(ctI217);
+    test.harness.Assert(@ctx, (testTctl = $3003F0FA) and (testTipg = $0060200A),
+        'I217 transmit configuration');
+    testTctl := 0;
+    testTipg := 0;
+    configureTransmit(ct82577LM);
+    test.harness.Assert(@ctx, (testTctl = $3003F0FA) and (testTipg = $0060200A),
+        '82577LM transmit configuration');
+    portWrite := @arch.platform.cpu.outl;
+    portRead := @arch.platform.cpu.inl;
+    mem_base := savedBase;
+    io_base := savedPort;
+    arch.platform.cpu.unlock(flags);
     test.harness.Finish(@ctx);
     {$endif}
 end;

@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Commands extracted from io.stdio (Kieron Morris). }
+{
+    Commands extracted from io.stdio (Kieron Morris).
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit io.console.commands;
 
 interface
@@ -19,7 +23,7 @@ procedure writeCPUClock(output: POutBuf);
 procedure init;
 
 implementation
-uses core.version, driver.timer.rtc, arch.platform.cpu;
+uses boot.mgr, core.version, driver.timer.rtc, arch.platform.cpu;
 
 procedure cmd_version(params: PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
 begin
@@ -131,4 +135,7 @@ begin
     registerCommand('TIME', @cmd_time, 'Print the current time.');
     registerCommand('REBOOT', @cmd_reboot, 'Reboot the system.');
 end;
+initialization
+    boot.mgr.registerBoot('io.console.commands', @init, 'Console commands', 'io.stdio');
+
 end.

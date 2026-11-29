@@ -1,3 +1,18 @@
+//  Copyright 2026 Kieron Morris
+//  Copyright 2026 Aaron Hance
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//  http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+
 {
     Driver->Bus->driver.bus.usb->driver.bus.usb.xhci - eXtensible Host Controller Interface Driver.
 
@@ -9,6 +24,7 @@
     slot IDs as device addresses.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.bus.usb.xhci;
 
@@ -500,11 +516,11 @@ var
 begin
     xhci_dma_take_candidate := nil;
     if buffer <> nil then begin
-        first := physicalAddress(PtrUInt(buffer));
+        first := vtop(PtrUInt(buffer));
         if xhci_dma_range(first, bytes, limit) then begin
             offset := 4096 - (PtrUInt(buffer) and $FFF);
             while offset < bytes do begin
-                if physicalAddress(PtrUInt(buffer) + offset) <> first + offset then break;
+                if vtop(PtrUInt(buffer) + offset) <> first + offset then break;
                 inc(offset, 4096);
             end;
             if offset >= bytes then begin
@@ -548,7 +564,7 @@ begin
         memset(PtrUInt(ring.Base), 0, numTRBs * sizeof(TXHCI_TRB));
         { Set up Link TRB at the last entry pointing back to start }
         linkTRB := PXHCI_TRB(PtrUInt(ring.Base) + ((numTRBs - 1) * sizeof(TXHCI_TRB)));
-        phys := physicalAddress(PtrUInt(ring.Base));
+        phys := vtop(PtrUInt(ring.Base));
         linkTRB^.Param0 := phys;
         linkTRB^.Param1 := phys shr 32;
         linkTRB^.Status := 0;
@@ -761,7 +777,7 @@ begin
     irBase := priv^.RTBase + XHCI_RT_IR0_BASE;
 
     { ERDP = physical address of current dequeue position }
-    erdp := physicalAddress(PtrUInt(priv^.EvtRing.Base) + (priv^.EvtRing.Dequeue * sizeof(TXHCI_TRB)));
+    erdp := vtop(PtrUInt(priv^.EvtRing.Base) + (priv^.EvtRing.Dequeue * sizeof(TXHCI_TRB)));
 
     { Set EHB (Event Handler Busy) bit 3 to clear it }
     xhci_writeq(irBase, XHCI_IR_ERDP_LO, erdp OR $08);
@@ -944,13 +960,13 @@ begin
         end;
         priv^.ScratchPages[i] := page;
         memset(PtrUInt(page), 0, 4096);
-        pagePhys := physicalAddress(PtrUInt(page));
+        pagePhys := vtop(PtrUInt(page));
         { Write 64-bit physical address to array entry }
         PUint64(PtrUInt(bufArray) + (i * 8))^ := pagePhys;
     end;
 
     { Store the scratchpad array physical address in DCBAA[0] }
-    bufArrayPhys := physicalAddress(PtrUInt(bufArray));
+    bufArrayPhys := vtop(PtrUInt(bufArray));
     PUint64(PtrUInt(priv^.DCBAA))^ := bufArrayPhys;
 
     io.syslog.logln('driver.bus.usb.xhci', 'Scratchpad buffers allocated.');
@@ -1050,8 +1066,8 @@ begin
         exit;
     end;
     memset(PtrUInt(priv^.ERST), 0, sizeof(TXHCI_ERSTE));
-    priv^.ERST^.BaseAddrLo := physicalAddress(PtrUInt(priv^.EvtRing.Base));
-    priv^.ERST^.BaseAddrHi := physicalAddress(PtrUInt(priv^.EvtRing.Base)) shr 32;
+    priv^.ERST^.BaseAddrLo := vtop(PtrUInt(priv^.EvtRing.Base));
+    priv^.ERST^.BaseAddrHi := vtop(PtrUInt(priv^.EvtRing.Base)) shr 32;
     priv^.ERST^.SegSize := XHCI_EVT_RING_SIZE;
 
     { Step 7: Allocate scratchpad buffers }
@@ -1115,13 +1131,13 @@ begin
     io.syslog.logln('driver.bus.usb.xhci', '  CONFIG set.');
 
     { Step 2: Program DCBAAP }
-    xhci_writeq(opbase, XHCI_OP_DCBAAP_LO, physicalAddress(PtrUInt(priv^.DCBAA)));
+    xhci_writeq(opbase, XHCI_OP_DCBAAP_LO, vtop(PtrUInt(priv^.DCBAA)));
     io.syslog.logln('driver.bus.usb.xhci', '  DCBAAP set.');
 
     { Step 3: Program Command Ring Control Register (CRCR)
       Low 6 bits: RCS (Ring Cycle State) = 1, CS/CA/CRR = 0
       Physical address of ring base in bits 63:6 }
-    crcrPhys := physicalAddress(PtrUInt(priv^.CmdRing.Base));
+    crcrPhys := vtop(PtrUInt(priv^.CmdRing.Base));
     xhci_writeq(opbase, XHCI_OP_CRCR_LO, crcrPhys OR uint32(priv^.CmdRing.CycleBit));
     io.syslog.logln('driver.bus.usb.xhci', '  CRCR set.');
 
@@ -1130,11 +1146,11 @@ begin
     xhci_writel(irBase, XHCI_IR_ERSTSZ, 1);
 
     { ERDP = physical address of event ring start }
-    erdpPhys := physicalAddress(PtrUInt(priv^.EvtRing.Base));
+    erdpPhys := vtop(PtrUInt(priv^.EvtRing.Base));
     xhci_writeq(irBase, XHCI_IR_ERDP_LO, erdpPhys);
 
     { ERSTBA = physical address of ERST (writing this enables the event ring) }
-    erstPhys := physicalAddress(PtrUInt(priv^.ERST));
+    erstPhys := vtop(PtrUInt(priv^.ERST));
     xhci_writeq(irBase, XHCI_IR_ERSTBA_LO, erstPhys);
 
     { Polling mode â€” do NOT enable hardware interrupts (no ISR registered).
@@ -1340,7 +1356,7 @@ begin
         pop_trace;
         exit;
     end;
-    ep0RingPhys := physicalAddress(PtrUInt(ep0Ring^.Base));
+    ep0RingPhys := vtop(PtrUInt(ep0Ring^.Base));
 
     { ---- Allocate Output Device Context ---- }
     outCtx := xhci_alloc_ctx(uint32(priv^.CtxSize) * 32, priv^.DmaLimit);
@@ -1353,7 +1369,7 @@ begin
     end;
 
     { Store output context pointer in DCBAA[slotID] }
-    PUint64(PtrUInt(priv^.DCBAA) + (uint32(slotID) * 8))^ := physicalAddress(PtrUInt(outCtx));
+    PUint64(PtrUInt(priv^.DCBAA) + (uint32(slotID) * 8))^ := vtop(PtrUInt(outCtx));
 
     { ---- Build Input Context for Address Device ---- }
     { Input Context = Input Control Ctx + Slot Ctx + EP0 Ctx (+ more EPs) }
@@ -1392,8 +1408,8 @@ begin
 
     { ---- Address Device Command ---- }
     cmdTRB := xhci_make_trb(
-        physicalAddress(PtrUInt(inputCtx)),  { Input Context pointer (physical) }
-        physicalAddress(PtrUInt(inputCtx)) shr 32,
+        vtop(PtrUInt(inputCtx)),  { Input Context pointer (physical) }
+        vtop(PtrUInt(inputCtx)) shr 32,
         0,
         (XHCI_TRB_ADDRESS_DEVICE SHL XHCI_TRB_TYPE_SHIFT) OR
         (uint32(slotID) SHL 24)  { Slot ID in bits 31:24 }
@@ -1528,7 +1544,7 @@ begin
         pop_trace;
         exit;
     end;
-    ringPhys := physicalAddress(PtrUInt(ring^.Base));
+    ringPhys := vtop(PtrUInt(ring^.Base));
 
     { Build Input Context: ICC + Slot Ctx + EP Ctx }
     inputCtx := xhci_alloc_ctx(uint32(priv^.CtxSize) * 33, priv^.DmaLimit);
@@ -1602,8 +1618,8 @@ begin
 
     { Issue Configure Endpoint command }
     cmdTRB := xhci_make_trb(
-        physicalAddress(PtrUInt(inputCtx)),
-        physicalAddress(PtrUInt(inputCtx)) shr 32,
+        vtop(PtrUInt(inputCtx)),
+        vtop(PtrUInt(inputCtx)) shr 32,
         0,
         (XHCI_TRB_CONFIG_EP SHL XHCI_TRB_TYPE_SHIFT) OR
         (uint32(slotID) SHL 24)
@@ -1675,7 +1691,7 @@ begin
     if limit > length then limit := length;
     offset := 4096 - (PtrUInt(buffer) and $FFF);
     while offset < limit do begin
-        if physicalAddress(PtrUInt(buffer) + offset) <> base + offset then begin
+        if vtop(PtrUInt(buffer) + offset) <> base + offset then begin
             limit := offset;
             break;
         end;
@@ -1803,7 +1819,7 @@ begin
             memcpy(PtrUInt(@small), PtrUInt(spans), sizeof(small));
         end;
         if not xhci_prepare_span(transfer^.Buffer, offset, transfer^.BufferLen - offset,
-                                 physicalAddress(PtrUInt(transfer^.Buffer) + offset), priv^.DmaLimit, epIsIn, bounce, spans^[dataCount]) then break;
+                                 vtop(PtrUInt(transfer^.Buffer) + offset), priv^.DmaLimit, epIsIn, bounce, spans^[dataCount]) then break;
         inc(offset, spans^[dataCount].Bytes);
         inc(dataCount);
     until offset = transfer^.BufferLen;
@@ -2023,7 +2039,7 @@ begin
                                 while n < pend^.Count do begin
                                     entry := @pend^.Ring^.Base[index];
                                     span := entry^.Status and $1FFFF;
-                                    if physicalAddress(PtrUInt(entry)) = ((uint64(evt.Param1) shl 32) or evt.Param0) then break;
+                                    if vtop(PtrUInt(entry)) = ((uint64(evt.Param1) shl 32) or evt.Param0) then break;
                                     if (epID <> 1) or (n <> 0) then inc(bytes, span);
                                     index := (index + 1) mod (pend^.Ring^.Size - 1);
                                     inc(n);
@@ -2346,7 +2362,7 @@ begin
     test.harness.Assert(@context, candidate <> nil, 'DMA64 fragmented fixture allocation');
     if candidate = nil then exit;
     address := PtrUInt(candidate);
-    if physicalAddress(address + 4096) = physicalAddress(address) + 4096 then begin
+    if vtop(address + 4096) = vtop(address) + 4096 then begin
         saved := arch.platform.cpu.lock;
         if not unmap_page(address, first) then bootstrap_halt;
         if not unmap_page(address + 4096, second) then bootstrap_halt;
@@ -2356,7 +2372,7 @@ begin
     end;
     replacement := xhci_dma_take_candidate(candidate, 513 * 8, 64, High(uint64));
     test.harness.Assert(@context, (replacement <> nil) and ((PtrUInt(replacement) and 63) = 0)
-        and (physicalAddress(PtrUInt(replacement) + 4096) = physicalAddress(PtrUInt(replacement)) + 4096),
+        and (vtop(PtrUInt(replacement) + 4096) = vtop(PtrUInt(replacement)) + 4096),
         'DMA64 replaces fragmented scratchpad array with contiguous frames');
     xhci_dma_free(replacement);
 end;
@@ -2387,8 +2403,8 @@ begin
     testFragmentedDMA64(context);
     ctx := xhci_dma_alloc(513 * 8, 64, $FFFFFFFF);
     test.harness.Assert(@context, (ctx <> nil) and ((PtrUInt(ctx) and 63) = 0) and
-        xhci_dma_range(physicalAddress(PtrUInt(ctx)), 513 * 8, $FFFFFFFF) and
-        (physicalAddress(PtrUInt(ctx) + 4096) = physicalAddress(PtrUInt(ctx)) + 4096),
+        xhci_dma_range(vtop(PtrUInt(ctx)), 513 * 8, $FFFFFFFF) and
+        (vtop(PtrUInt(ctx) + 4096) = vtop(PtrUInt(ctx)) + 4096),
         'multi-page DMA32 scratchpad array is contiguous');
     xhci_dma_free(ctx);
     bounce := nil;
@@ -2494,7 +2510,7 @@ begin
     test.harness.Assert(@context, (dest^.Control AND XHCI_TRB_TYPE_MASK) SHR XHCI_TRB_TYPE_SHIFT = XHCI_TRB_LINK,
            'alloc_ring link TRB at end');
     test.harness.Assert(@context, (dest^.Control AND XHCI_TRB_TC) <> 0, 'alloc_ring link TC bit');
-    test.harness.Assert(@context, ((uint64(dest^.Param1) shl 32) or dest^.Param0) = physicalAddress(PtrUInt(ring.Base)), 'alloc_ring link->start');
+    test.harness.Assert(@context, ((uint64(dest^.Param1) shl 32) or dest^.Param0) = vtop(PtrUInt(ring.Base)), 'alloc_ring link->start');
     xhci_free_ring(ring);
 
     { === Ring Enqueue Tests === }

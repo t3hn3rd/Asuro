@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Initialize early serial diagnostics for the 64-bit kernel.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.debug;
 
 interface

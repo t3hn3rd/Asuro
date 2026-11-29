@@ -114,7 +114,7 @@ function storage_write_async(device : PStorage_Device; addr : uint32; sectors : 
 
 implementation
 
-uses
+uses boot.mgr,
     driver.storage.vol.mgr;
 
 { Internal: dequeue head of device queue and dispatch to driver hardware }
@@ -771,5 +771,8 @@ begin
 
     storage_write_async := submit_io(@req);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.mgr', @init, 'Storage Manager', 'driver.storage.vfs');
 
 end.

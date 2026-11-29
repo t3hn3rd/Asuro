@@ -36,6 +36,7 @@
     identify them.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit memory.heap;
 
@@ -86,7 +87,7 @@ function lmm_page_count : uint32;
 
 implementation
 
-uses arch.platform.memory, arch.platform.cpu, arch.platform.diagnostics;
+uses boot.mgr, arch.platform.memory, arch.platform.cpu, arch.platform.diagnostics;
 
 procedure GPF;
 begin
@@ -503,5 +504,12 @@ begin
 end;
 
 
+
+initialization
+    {$ifdef CPUX86_64}
+    boot.mgr.registerBoot('memory.heap', nil, 'Heap ready', BOOT_MGR_BARRIER_EARLY);
+    {$else}
+    boot.mgr.registerBoot('memory.heap', @init, 'Heap Memory Manager', 'arch.*.memory.*');
+    {$endif}
 
 end.

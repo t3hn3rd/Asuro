@@ -17,6 +17,7 @@
 	Driver->Interface->Serial - Serial Driver.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.io.serial;
 
@@ -42,18 +43,20 @@ function sinb(port : uint16) : uint8;
 
 implementation
 
+uses boot.mgr;
+
 { no implementation uses }
 
 procedure soutb(port : uint16; val : uint8);
 begin
     arch.platform.cpu.outb(port, val);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
 end;
 
 function sinb(port : uint16) : uint8;
 begin
     sinb := arch.platform.cpu.inb(port);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
 end;
 
 procedure IRQ_Hook();
@@ -188,5 +191,10 @@ begin
      send(COM1, uint8(10), 10000);
      sendHex:= true;
 end;
+
+initialization
+    {$ifndef CPUX86_64}
+    boot.mgr.registerBoot('driver.io.serial', @init, 'Serial Interface', 'immediate');
+    {$endif}
 
 end.

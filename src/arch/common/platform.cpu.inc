@@ -20,6 +20,7 @@ function inw(port: uint16): uint16;
 procedure copyBytes(source, dest: PtrUInt; bytes: SizeUInt);
 procedure zero(dest: pointer; bytes: SizeUInt);
 procedure idle;
+procedure io_wait;
 procedure outl(port: uint16; value: uint32);
 function inl(port: uint16): uint32;
 

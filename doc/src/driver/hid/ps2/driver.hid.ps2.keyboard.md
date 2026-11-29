@@ -10,7 +10,7 @@ This unit implements a PS/2 keyboard driver. It populates scan code translation 
 
 - `driver.mgr`
 - `driver.hid.keyboard`
-- `core.interrupts`
+- `arch.platform.keyboard`
 - `debug.tracer`
 - `syslog`
 
@@ -24,7 +24,7 @@ Registered with `boot.mgr` as `driver.hid.ps2.keyboard` at the `device` barrier.
 ```pascal
 procedure lang_USA;
 ```
-Populates `key_matrix[1..256]` and `key_matrix_shift[1..256]` with US QWERTY layout characters using PS/2 scan code set 1 index values. Must be called before the ISR is installed.
+Populates `key_matrix[0..255]` and `key_matrix_shift[0..255]` with US QWERTY layout characters using PS/2 scan code set 1 index values. Must be called before the ISR is installed.
 
 ### init
 ```pascal
@@ -32,8 +32,8 @@ procedure init;
 ```
 Calls `lang_USA`, installs the keyboard ISR on IRQ 1, and registers the driver with `driver.mgr` using `force_load := true`.
 
-### keyboard_isr
-Internal ISR. Reads a byte from the PS/2 data port (`$60`). Translates the byte using the appropriate matrix (normal or shifted based on `driver.hid.keyboard.is_shift`), constructs a `TKeyInfo`, and calls `driver.hid.keyboard.reportKeyEvent`.
+### Scan-code callback
+The architecture IRQ handler reads a byte from the PS/2 data port (`$60`). The shared callback translates the byte using the appropriate matrix (normal or shifted based on `driver.hid.keyboard.is_shift`), constructs a `TKeyInfo`, and calls `driver.hid.keyboard.reportKeyEvent`.
 
 ## Notes
 

@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Provide low-level CPU, port I/O and interrupt-state helpers.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.util;
 
 interface

@@ -4,15 +4,16 @@ CMOS Real-Time Clock (RTC) driver.
 
 ## Overview
 
-This unit provides access to the PC CMOS Real-Time Clock via I/O ports `$70` (index) and `$71` (data). It reads all date and time fields from CMOS registers, converts them from BCD to binary, and caches the result in a `TDateTime` record. It also enables the RTC periodic interrupt for use as a system timer tick source.
+This unit provides access to the PC CMOS Real-Time Clock via I/O ports `$70` (index) and `$71` (data). It reads all date and time fields from CMOS registers, converts them from BCD to binary, and caches the result in a `TDateTime` record. It also enables the RTC periodic interrupt in CMOS.
 
 ## Dependencies
 
-- (none — uses direct I/O port access)
+- arch.platform.cpu supplies port I/O and interrupt flag save/restore.
+- arch.platform.interrupts supplies the boot prerequisite for the selected target.
 
 ## Boot Registration
 
-Registered with `boot.mgr` as `driver.timer.rtc`, depending on `arch.x86.fault`.
+Registered with `boot.mgr` as `driver.timer.rtc`, after `arch.x86.fault` on i386 and the early boot barrier on x86-64.
 
 ## Types
 
@@ -36,7 +37,7 @@ Cached date and time record populated by `update`:
 ```pascal
 procedure init;
 ```
-Enables RTC periodic interrupts by setting bit 6 (`$40`) of CMOS register `$8B` (Status Register B). The periodic interrupt rate is left at the CMOS default (typically 1024 Hz).
+Enables RTC periodic interrupts by setting bit 6 (`$40`) of CMOS register `$8B` (Status Register B). Initialization writes `$20` to status register A before setting the enable bit in B. The driver reads the time on demand.
 
 ### update
 ```pascal

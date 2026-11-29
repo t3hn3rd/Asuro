@@ -93,7 +93,7 @@ procedure readDir_async(volume : PStorage_Volume; directory : pchar;
 
 implementation
 
-uses
+uses boot.mgr,
     proc.mgr,
     proc.types;
 
@@ -776,5 +776,8 @@ begin
 
     driver.storage.fs.mgr.register_filesystem(@filesystem);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.fs.iso9660', @Init, 'IS9660 File System', 'driver.storage.fs.mgr');
 
 end.

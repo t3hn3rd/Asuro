@@ -13,6 +13,8 @@
 //  limitations under the License.
 
 {
+    Register and run the kernel test suites for the selected build profile.
+
     @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit test;

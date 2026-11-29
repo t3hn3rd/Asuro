@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Exercise native architecture and shared-driver integration in the kernel test harness.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.regression;
 
 interface
@@ -22,7 +27,7 @@ procedure validateStorage;
 implementation
 
 uses
-    driver.video.bga, arch.x86_64.isr, core.strings, boot.splash, test.harness, debug.tracer, arch.platform.diagnostics, io.stdio, arch.platform.interrupts, driver.storage.ctl.ahci, driver.bus.usb.ohci, arch.platform.cpu, driver.bus.pci, driver.bus.usb.core,
+    arch.video.bga, arch.x86_64.isr, core.strings, boot.splash, test.harness, debug.tracer, arch.platform.diagnostics, io.stdio, arch.platform.interrupts, driver.storage.ctl.ahci, driver.bus.usb.ohci, arch.platform.cpu, driver.bus.pci, driver.bus.usb.core,
     driver.io.serial, driver.storage.types, driver.storage.fs.mgr, driver.storage.mgr, driver.storage.vfs,
     driver.storage.perftest, memory.heap, proc.mgr, debug.early,
     {$ifdef ASURO_TEST_STORAGE}arch.x86_64.irq, driver.dma,{$endif}
@@ -84,6 +89,17 @@ begin
     test.harness.Assert(@ctx, (lineControl = 3) and (lowDivisor = 3) and (highDivisor = 0), name);
 end;
 
+procedure testFramebufferMapping(var ctx: TTestContext);
+const capacity = 16 * 1024 * 1024;
+begin
+    test.harness.Assert(@ctx, (framebufferMappingBytes(uint64(1) shl 32, capacity, 640*480*4) = capacity)
+        and (framebufferMappingBytes(uint64(1) shl 32, capacity, 1920*1080*4) = capacity)
+        and (framebufferMappingBytes($FFF00000, capacity, 4096) = capacity)
+        and (framebufferMappingBytes($E0000000, capacity, 4096) = 4096)
+        and (framebufferMappingBytes(uint64(1) shl 32, capacity, capacity + 1) = 0),
+        'BGA growing modes share one high BAR extent and respect VRAM capacity');
+end;
+
 procedure UnitTest;
 var
     ctx: TTestContext;
@@ -117,7 +133,7 @@ begin
         'platform trace retained in history after pop');
     test.harness.Finish(@ctx);
     test.harness.Start(@ctx, 'driver.video.bga');
-    driver.video.bga.testMapping(ctx);
+    testFramebufferMapping(ctx);
     test.harness.Finish(@ctx);
     test.harness.Start(@ctx, 'arch.x86_64.runtime');
     testCompilerRuntime(ctx);

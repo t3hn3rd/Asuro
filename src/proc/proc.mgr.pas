@@ -28,7 +28,7 @@ unit proc.mgr;
 interface
 
 uses
-    core.ds.dynamic, memory.heap, proc.types, proc.scheduler,
+    core.ds.dynamic, memory.heap, proc.types,
     io.types, driver.storage.fdtable, arch.platform.cpu, arch.common.legacyirq,
     arch.platform.process, arch.platform.diagnostics,
     io.stdio, core.strings;
@@ -71,6 +71,7 @@ function  getProcessByIndex(idx : uint32) : PProcessContext;
 
 { Scheduler - called from context switch ISR }
 function  scheduler_pick_next : PProcessContext;
+procedure reapFinished;
 
 { Init (called from kernel.pas) }
 procedure init;
@@ -95,55 +96,10 @@ var
 
 implementation
 
-uses core.rand;
+uses boot.mgr, core.rand, io.syslog;
 
 type PProcessSlot = ^PtrUInt;
      PProcessState = ^TProcessState;
-
-procedure log(message: pchar);
-begin
-    arch.platform.diagnostics.log('PROCMGR', message);
-end;
-
-procedure releaseFileTable(ctx: PProcessContext);
-begin
-    if ctx^.FDTable <> nil then fd_table_free(PFDTable(ctx^.FDTable));
-    ctx^.FDTable := nil;
-end;
-
-function rootDirectory: pchar;
-begin
-    rootDirectory := pchar(kalloc(2));
-    if rootDirectory <> nil then begin
-        rootDirectory[0] := '/';
-        rootDirectory[1] := #0;
-    end;
-end;
-
-function nameEquals(left, right: pchar): boolean;
-var
-    i: uint32;
-begin
-    nameEquals := false;
-    if (left = nil) or (right = nil) then exit;
-    i := 0;
-    while i < 32 do begin
-        if left[i] <> right[i] then exit;
-        if left[i] = #0 then begin
-            nameEquals := true;
-            exit;
-        end;
-        inc(i);
-    end;
-end;
-var
-    reapPending: boolean;
-
-procedure requestReap;
-begin
-    { Exit, kill and final FD completion publish work under IRQ exclusion. }
-    reapPending := true;
-end;
 
 { ---- Internal helpers ---- }
 procedure copyName(dest : pchar; src : pchar; maxLen : uint32);
@@ -161,7 +117,7 @@ end;
 { Only for unpublished contexts: release each successfully acquired allocation. }
 procedure failProcessCreation(ctx : PProcessContext; message : pchar);
 begin
-    log(message);
+    io.syslog.logln('PROCMGR', message);
     if ctx <> nil then begin
         if ctx^.StackBase <> nil then
             kfree(ctx^.StackBase);
@@ -190,7 +146,6 @@ var
     slotPtr  : PProcessSlot;
     stack    : void;
     prio     : uint8;
-    attempt  : uint8;
     savedFlags: PtrUInt;
 begin
     push_trace('proc.mgr.create');
@@ -210,6 +165,7 @@ begin
     end;
 
     { Identity }
+    ctx^.ProcessID := core.rand.rand32;
     copyName(@ctx^.Name[0], name, 32);
     ctx^.ParentID := 0;
     if CurrentProcess <> nil then
@@ -249,7 +205,7 @@ begin
     end;
 
     { Per-process working directory }
-    ctx^.Cwd := rootDirectory;
+    ctx^.Cwd := stringCopy('/');
     if ctx^.Cwd = nil then begin
         failProcessCreation(ctx, 'Failed to allocate working directory.');
         exit;
@@ -264,22 +220,11 @@ begin
     ctx^.StackBase := stack;
     ctx^.StackTop := PtrUInt(stack) + PROCESS_STACK_SIZE;
 
-    ctx^.SavedStack := arch.platform.process.prepare(pointer(stack), PROCESS_STACK_SIZE,
+    ctx^.SavedESP := arch.platform.process.prepare(pointer(stack), PROCESS_STACK_SIZE,
         @process_trampoline);
 
     { Add to process table }
     savedFlags := arch.platform.cpu.lock;
-    { Reserve a nonzero random PID atomically with table insertion. }
-    for attempt := 1 to 8 do begin
-        ctx^.ProcessID := core.rand.rand32;
-        if (ctx^.ProcessID <> 0) and (findByID(ctx^.ProcessID) = nil) then break;
-        ctx^.ProcessID := 0;
-    end;
-    if ctx^.ProcessID = 0 then begin
-        arch.platform.cpu.unlock(savedFlags);
-        failProcessCreation(ctx, 'Failed to allocate a unique process ID.');
-        exit;
-    end;
     slotPtr := PProcessSlot(DL_Add(Processes));
     if slotPtr = nil then begin
         arch.platform.cpu.unlock(savedFlags);
@@ -292,7 +237,8 @@ begin
     if runnable then ctx^.State := psReady;
     arch.platform.cpu.unlock(savedFlags);
 
-    log(name);
+    io.syslog.log('PROCMGR', 'Created process: ');
+    io.syslog.writestringln(name);
 
     pop_trace;
     createInternal := ctx;
@@ -365,7 +311,7 @@ begin
         slotPtr := PProcessSlot(DL_Get(Processes, i));
         if slotPtr <> nil then begin
             ctx := PProcessContext(slotPtr^);
-            if nameEquals(@ctx^.Name[0], name) then begin
+            if stringEquals(@ctx^.Name[0], name) then begin
                 findByName := ctx;
                 exit;
             end;
@@ -407,7 +353,6 @@ begin
     if (ctx <> nil) and not ctx^.Finalizing then begin
         ctx^.State := psFinished;
         ctx^.ExitCode := High(uint32);
-        requestReap;
     end;
     arch.platform.cpu.unlock(savedFlags);
 end;
@@ -634,7 +579,8 @@ procedure finishProcess;
 var ctx: PProcessContext;
 begin
     ctx := CurrentProcess;
-    releaseFileTable(ctx);
+    if ctx^.FDTable <> nil then fd_table_free(PFDTable(ctx^.FDTable));
+    ctx^.FDTable := nil;
     unbindAllResources(ctx);
     ctx^.State := psFinished;
     while true do arch.platform.cpu.idle;
@@ -645,15 +591,11 @@ procedure reapFinished;
 var i: sint32;
     ctx: PProcessContext;
 begin
-    reapPending := false;
     for i := sint32(DL_Size(Processes)) - 1 downto 0 do begin
         ctx := getProcessByIndex(uint32(i));
         if (ctx = nil) or (ctx = IdleProcess) then continue;
         if (ctx^.State <> psFinished) and (ctx^.State <> psError) then continue;
-        if ctx = CurrentProcess then begin
-            reapPending := true;
-            continue;
-        end;
+        if ctx = CurrentProcess then continue;
         if ctx^.Finalizing then begin
             DL_Delete(Processes, uint32(i));
             if ctx^.ParentID <> 0 then
@@ -664,7 +606,7 @@ begin
         end else if fd_table_begin_close(PFDTable(ctx^.FDTable)) then begin
             ctx^.Finalizing := true;
             ctx^.SavedExceptAddr := nil;
-            ctx^.SavedStack := arch.platform.process.prepare(ctx^.StackBase, PROCESS_STACK_SIZE, @finishProcess);
+            ctx^.SavedESP := arch.platform.process.prepare(ctx^.StackBase, PROCESS_STACK_SIZE, @finishProcess);
             ctx^.State := psReady;
         end;
     end;
@@ -672,12 +614,54 @@ end;
 
 { ---- Scheduler ---- }
 function scheduler_pick_next : PProcessContext;
+var
+    count   : uint32;
+    i       : uint32;
+    idx     : uint32;
+    slotPtr : PProcessSlot;
+    ctx     : PProcessContext;
 begin
     inc(CurrentProcess^.CpuTicks);
-    if (CurrentProcess^.State = psFinished) or (CurrentProcess^.State = psError) then requestReap;
-    if reapPending then reapFinished;
-    scheduler_pick_next := proc.scheduler.pickNext(CurrentProcess, IdleProcess,
-        DL_Size(Processes), SchedulerIndex, @getProcessByIndex);
+    { Reap dead processes first }
+    reapFinished;
+
+    count := DL_Size(Processes);
+
+    { Check if current process still has quantum left }
+    if CurrentProcess^.State = psRunning then begin
+        CurrentProcess^.TicksUsed := CurrentProcess^.TicksUsed + 1;
+        if CurrentProcess^.TicksUsed < CurrentProcess^.Quantum then begin
+            scheduler_pick_next := CurrentProcess;
+            exit;
+        end;
+        { Quantum expired, move to ready }
+        CurrentProcess^.State := psReady;
+        CurrentProcess^.TicksUsed := 0;
+    end;
+
+    { Round-robin: scan from SchedulerIndex, skipping idle }
+    if SchedulerIndex >= count then
+        SchedulerIndex := 0;
+
+    if count > 0 then for i := 0 to count - 1 do begin
+        idx := (SchedulerIndex + i) mod count;
+        slotPtr := PProcessSlot(DL_Get(Processes, idx));
+        if slotPtr = nil then continue;
+        ctx := PProcessContext(slotPtr^);
+        if ctx^.ProcessID = 0 then continue;  { Skip idle in round-robin }
+        if (ctx^.State = psReady) or (ctx^.State = psCreated) then begin
+            ctx^.State := psRunning;
+            ctx^.TicksUsed := 0;
+            SchedulerIndex := (idx + 1) mod count;
+            scheduler_pick_next := ctx;
+            exit;
+        end;
+    end;
+
+    { No runnable process found — fall back to idle }
+    IdleProcess^.State := psRunning;
+    IdleProcess^.TicksUsed := 0;
+    scheduler_pick_next := IdleProcess;
 end;
 
 { ---- Terminal commands ---- }
@@ -804,9 +788,8 @@ var
     slotPtr : PProcessSlot;
 begin
     push_trace('proc.mgr.init');
-    log('INIT BEGIN.');
+    io.syslog.logln('PROCMGR', 'INIT BEGIN.');
 
-    fd_set_idle_hook(@requestReap);
     { Create process table }
     Processes := DL_New(SizeOf(PtrUInt));
     SchedulerIndex := 0;
@@ -821,19 +804,21 @@ begin
     IdleProcess^.PendingMsg := smNone;
     IdleProcess^.Resources := void(DL_New(SizeOf(TResourceBinding)));
     IdleProcess^.FDTable := void(fd_table_new);
-    IdleProcess^.Cwd := rootDirectory;
+    IdleProcess^.Cwd := stringCopy('/');
     { No stack allocation — idle runs on the core.version's original stack }
     slotPtr := PProcessSlot(DL_Add(Processes));
     slotPtr^ := PtrUInt(IdleProcess);
     CurrentProcess := IdleProcess;
-    reapPending := false;
 
-    log('Idle process created (PID 0).');
+    io.syslog.logln('PROCMGR', 'Idle process created (PID 0).');
 
-    log('INIT END.');
+    io.syslog.logln('PROCMGR', 'INIT END.');
     pop_trace;
 end;
 
 
+
+initialization
+    boot.mgr.registerBoot('proc.mgr', @init, 'Process Manager', 'driver.storage.fs*');
 
 end.

@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     Driver->Bus->driver.bus.usb->USB_Keyboard - driver.bus.usb HID Boot Keyboard Class Driver.
 
@@ -6,6 +18,7 @@
     Uses boot protocol with 8-byte reports.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.hid.usb.keyboard;
 
@@ -23,8 +36,6 @@ uses
     core.strings,
     core.util, arch.platform.cpu, arch.platform.diagnostics;
 
-{ Target startup may disable a legacy keyboard when USB becomes active. }
-var onAttach: procedure = nil;
 
 procedure init;
 procedure poll_keyboards;
@@ -32,7 +43,7 @@ procedure UnitTest;
 
 implementation
 
-uses
+uses boot.mgr, driver.hid.ps2.keyboard,
     test.harness;
 
 { ========================= Constants ========================= }
@@ -580,7 +591,7 @@ begin
     io.syslog.writestringln(').');
 
     { Disable PS/2 driver.hid.keyboard to prevent duplicate input from driver.bus.usb legacy emulation }
-    if onAttach <> nil then onAttach;
+    driver.hid.ps2.keyboard.disable;
 
     load := true;
     pop_trace;
@@ -726,5 +737,8 @@ begin
 
     test.harness.Finish(@context);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.hid.usb.keyboard', @init, 'USB Keyboard Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

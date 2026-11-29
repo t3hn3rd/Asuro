@@ -1,4 +1,5 @@
 //  Copyright 2021 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 	Driver->Net->L1->Net - Network Card<->Driver Interface.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.net;
 
@@ -38,7 +40,7 @@ procedure writeToLogLn(str : pchar);
 
 implementation
 
-uses  
+uses boot.mgr,
     io.stdio, driver.net.dev.e1000,              //dev
     driver.net.proto.eth2,               //L2
     driver.net.proto.arp, driver.net.proto.ipv4,          //L3
@@ -149,5 +151,8 @@ begin
     pop_trace;
 end;
 
+
+initialization
+    boot.mgr.registerBoot('driver.net', @init, 'Net Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

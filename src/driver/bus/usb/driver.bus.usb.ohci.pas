@@ -1,4 +1,5 @@
 //  Copyright 2026 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -490,14 +491,14 @@ begin
 
     { Fill all 32 HCCA interrupt table entries with our interrupt sentinel ED (physical) }
     for i := 0 to OHCI_HCCA_INTR_TABLE_SIZE - 1 do
-        hcca^.HccaInterruptTable[i] := arch.platform.memory.physicalAddress(PtrUInt(priv^.EDInterrupt));
+        hcca^.HccaInterruptTable[i] := arch.platform.memory.vtop(PtrUInt(priv^.EDInterrupt));
 
     { Set HC's HCCA pointer (physical) }
-    ohci_write(priv^.MMIOBase, OHCI_REG_HCCA, arch.platform.memory.physicalAddress(PtrUInt(hcca)));
+    ohci_write(priv^.MMIOBase, OHCI_REG_HCCA, arch.platform.memory.vtop(PtrUInt(hcca)));
 
     { Set control and bulk list heads (physical) }
-    ohci_write(priv^.MMIOBase, OHCI_REG_CONTROL_HEAD_ED, arch.platform.memory.physicalAddress(PtrUInt(priv^.EDControl)));
-    ohci_write(priv^.MMIOBase, OHCI_REG_BULK_HEAD_ED, arch.platform.memory.physicalAddress(PtrUInt(priv^.EDBulk)));
+    ohci_write(priv^.MMIOBase, OHCI_REG_CONTROL_HEAD_ED, arch.platform.memory.vtop(PtrUInt(priv^.EDControl)));
+    ohci_write(priv^.MMIOBase, OHCI_REG_BULK_HEAD_ED, arch.platform.memory.vtop(PtrUInt(priv^.EDBulk)));
 
     io.syslog.logln('driver.bus.usb.ohci', 'Schedule configured.');
     pop_trace;
@@ -698,7 +699,7 @@ begin
     if (sentinel = nil) or (ed = nil) then exit;
     ed^.NextED       := sentinel^.NextED;
     ed^.SWNext       := sentinel^.SWNext;
-    sentinel^.NextED := arch.platform.memory.physicalAddress(PtrUInt(ed));
+    sentinel^.NextED := arch.platform.memory.vtop(PtrUInt(ed));
     sentinel^.SWNext := ed;
 end;
 
@@ -746,8 +747,8 @@ begin
     td^.Control := ohci_make_td_control(OHCI_TD_DP_SETUP, OHCI_TD_DT_DATA0,
                                          OHCI_TD_DI_NONE, false);
     td^.Setup := transfer^.Setup;
-    td^.CBP     := arch.platform.memory.physicalAddress(PtrUInt(@td^.Setup));
-    td^.BE      := arch.platform.memory.physicalAddress(PtrUInt(@td^.Setup) + 7);
+    td^.CBP     := arch.platform.memory.vtop(PtrUInt(@td^.Setup));
+    td^.BE      := arch.platform.memory.vtop(PtrUInt(@td^.Setup) + 7);
     td^.NextTD  := 0;
     td^.SWTransfer := Pointer(transfer);
     td^.SWNext  := nil;
@@ -775,9 +776,9 @@ begin
 
         td^.Control := ohci_make_td_control(dirPID, toggle,
                                              OHCI_TD_DI_NONE, true);
-        td^.CBP     := arch.platform.memory.physicalAddress(PtrUInt(payload) + offset);
+        td^.CBP     := arch.platform.memory.vtop(PtrUInt(payload) + offset);
         if pktLen > 0 then
-            td^.BE := arch.platform.memory.physicalAddress(PtrUInt(payload) + offset + uint32(pktLen) - 1)
+            td^.BE := arch.platform.memory.vtop(PtrUInt(payload) + offset + uint32(pktLen) - 1)
         else
             td^.BE := 0;
         td^.SWPad := pktLen; { Original data length, excluding SETUP/status }
@@ -786,7 +787,7 @@ begin
         td^.SWNext  := nil;
 
         { Link previous TD (NextTD = physical) }
-        prevTD^.NextTD := arch.platform.memory.physicalAddress(PtrUInt(td));
+        prevTD^.NextTD := arch.platform.memory.vtop(PtrUInt(td));
         prevTD^.SWNext := td;
         prevTD := td;
 
@@ -818,13 +819,13 @@ begin
     td^.SWTransfer := Pointer(transfer);
     td^.SWNext  := nil;
 
-    prevTD^.NextTD := arch.platform.memory.physicalAddress(PtrUInt(td));
+    prevTD^.NextTD := arch.platform.memory.vtop(PtrUInt(td));
     prevTD^.SWNext := td;
 
     { Allocate a dummy/sentinel TD for the tail pointer (driver.bus.usb.ohci requires HeadP <> TailP to process) }
     tailTD := ohci_alloc_td;
     if tailTD = nil then begin ohci_free_td_chain(firstTD); pop_trace; exit; end;
-    td^.NextTD := arch.platform.memory.physicalAddress(PtrUInt(tailTD));
+    td^.NextTD := arch.platform.memory.vtop(PtrUInt(tailTD));
     td^.SWNext := tailTD;
 
     { === Create ED === }
@@ -833,8 +834,8 @@ begin
 
     ed^.Control := ohci_make_ed_control(devAddr, 0, OHCI_ED_DIR_FROM_TD,
                                          speedBit, maxPkt, false);
-    ed^.HeadP   := arch.platform.memory.physicalAddress(PtrUInt(firstTD));   { First real TD (physical) }
-    ed^.TailP   := arch.platform.memory.physicalAddress(PtrUInt(tailTD));    { Sentinel past last TD (physical) }
+    ed^.HeadP   := arch.platform.memory.vtop(PtrUInt(firstTD));   { First real TD (physical) }
+    ed^.TailP   := arch.platform.memory.vtop(PtrUInt(tailTD));    { Sentinel past last TD (physical) }
     ed^.NextED   := 0;
     ed^.SWTransfer := Pointer(transfer);
     ed^.SWPad1  := PtrUInt(firstTD);  { Virtual firstTD for cleanup }
@@ -935,8 +936,8 @@ begin
         td^.Control := ohci_make_td_control(dirPID, toggle,
                                              OHCI_TD_DI_NONE, transfer^.PipeType <> ptBulk);
         if pktLen > 0 then begin
-            td^.CBP := arch.platform.memory.physicalAddress(PtrUInt(payload) + offset);
-            td^.BE := arch.platform.memory.physicalAddress(PtrUInt(payload) + offset + uint32(pktLen) - 1)
+            td^.CBP := arch.platform.memory.vtop(PtrUInt(payload) + offset);
+            td^.BE := arch.platform.memory.vtop(PtrUInt(payload) + offset + uint32(pktLen) - 1)
         end else begin
             td^.CBP := 0;
             td^.BE := 0;
@@ -947,7 +948,7 @@ begin
         td^.SWNext := nil;
 
         if prevTD <> nil then begin
-            prevTD^.NextTD := arch.platform.memory.physicalAddress(PtrUInt(td));
+            prevTD^.NextTD := arch.platform.memory.vtop(PtrUInt(td));
             prevTD^.SWNext := td;
         end;
         prevTD := td;
@@ -977,7 +978,7 @@ begin
     { Allocate tail sentinel TD }
     tailTD := ohci_alloc_td;
     if tailTD = nil then begin ohci_free_td_chain(firstTD); pop_trace; exit; end;
-    prevTD^.NextTD := arch.platform.memory.physicalAddress(PtrUInt(tailTD));
+    prevTD^.NextTD := arch.platform.memory.vtop(PtrUInt(tailTD));
     prevTD^.SWNext := tailTD;
 
     { Create ED }
@@ -986,10 +987,10 @@ begin
 
     ed^.Control := ohci_make_ed_control(devAddr, epNum, edDir,
                                          speedBit, maxPkt, false);
-    ed^.HeadP   := arch.platform.memory.physicalAddress(PtrUInt(firstTD));
+    ed^.HeadP   := arch.platform.memory.vtop(PtrUInt(firstTD));
     if transfer^.PipeType = ptBulk then
         ed^.HeadP := ed^.HeadP or ((uint32(transfer^.Endpoint^.Toggle) and 1) shl 1);
-    ed^.TailP   := arch.platform.memory.physicalAddress(PtrUInt(tailTD));
+    ed^.TailP   := arch.platform.memory.vtop(PtrUInt(tailTD));
     ed^.NextED   := 0;
     ed^.SWTransfer := Pointer(transfer);
     ed^.SWPad1  := PtrUInt(firstTD);  { Virtual firstTD for cleanup }
@@ -1411,7 +1412,7 @@ begin
         ed := f^.priv.EDBulk^.SWNext;
         td := POHCI_TD(ed^.SWPad1);
         ok := (ed^.Bounce <> nil) and (puint8(ed^.Bounce)[0] = $76) and
-              (td^.CBP = physicalAddress(PtrUInt(ed^.Bounce)));
+              (td^.CBP = vtop(PtrUInt(ed^.Bounce)));
         td^.Control := td^.Control and $0FFFFFFF;
         td^.CBP := 0;
         ed^.HeadP := ed^.TailP;

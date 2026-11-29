@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Mapping policy extracted from memory.heap (Kieron Morris). }
+{
+    Mapping policy extracted from memory.heap (Kieron Morris).
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.platform.memory;
 
 interface
@@ -128,9 +132,9 @@ function totalPhysicalBytes: uint64;
 begin
     totalPhysicalBytes := uint64(pmm_total_blocks) * $400000;
 end;
-function physicalAddress(address: PtrUInt): uint64;
+function vtop(address: PtrUInt): uint64;
 begin
-    physicalAddress := arch.x86.memory.virtual.vtop(address);
+    vtop := arch.x86.memory.virtual.vtop(address);
 end;
 
 function mapDevice(address: uint64; bytes: SizeUInt): pointer;

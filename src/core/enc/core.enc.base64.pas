@@ -17,6 +17,7 @@
 	Include->Base64 - Base64 encode and decode.
 	
     @author(Angus C <angus@actm.uk>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 
 unit core.enc.base64;

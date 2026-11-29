@@ -1,4 +1,5 @@
 //  Copyright 2021 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 	Prog->app.vbeinfo - Print out app.vbeinfo (VESA VGA).
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit app.vbeinfo;
 {$DEFINE NOT_DANGLING} { Selected by i386 startup; requires the i386 platform. }
@@ -28,6 +30,8 @@ uses
 procedure init();
 
 implementation
+
+uses boot.mgr;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 begin
@@ -44,5 +48,8 @@ begin
     debug.tracer.push_trace('vbeinfo.init');
     io.stdio.registerCommand('VBEINFO', @Run, 'Print out app.vbeinfo (VESA VGA).');
 end;
+
+initialization
+    boot.mgr.registerBoot('app.vbeinfo', @init, 'VESA information command', 'io.stdio');
 
 end.

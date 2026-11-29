@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     BGA - Bochs Graphics Adapter Driver.
 
@@ -11,20 +23,21 @@
     driver.bus.pci device: vendor=$1234, device=$1111 (Bochs VBE Extensions)
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.video.bga;
 
 interface
 
 uses
-    {$ifdef CPUX86_64}test.harness,{$endif}
     core.util, arch.platform.cpu, io.syslog, debug.tracer, driver.video.gpu, driver.bus.pci, driver.types, driver.mgr,
     arch.platform.memory, memory.heap;
 
 procedure init;
-{$ifdef CPUX86_64}procedure testMapping(var ctx: TTestContext);{$endif}
 
 implementation
+
+uses boot.mgr, arch.video.bga;
 
 const
     { BGA I/O ports }
@@ -58,8 +71,8 @@ const
 
 var
     BGAPresent    : boolean = false;
-    BGAFramebuffer: uint64 = 0;
-    BGAMemoryBytes: uint64 = 0;
+    BGAFramebuffer: PtrUInt = 0;
+    BGAMemoryBytes: SizeUInt = 0;
     BGAPCIBus     : uint8 = 0;
     BGAPCISlot    : uint8 = 0;
     BGAPCIFunc    : uint8 = 0;
@@ -102,12 +115,16 @@ begin
     { Read framebuffer address from driver.bus.pci BARs.
       Native BGA (vendor $1234): framebuffer is at BAR0.
       VMware SVGA (vendor $15AD): BAR0=I/O ports, framebuffer is at BAR1. }
-    if (dev^.device_id = $15AD) and ((dev^.address0 and 1) <> 0) then
-        framebufferBAR := driver.bus.pci.memoryBAR(dev^.address1, dev^.address2)
-    else
-        framebufferBAR := driver.bus.pci.memoryBAR(dev^.address0, dev^.address1);
+    framebufferBAR := driver.bus.pci.memoryBAR(dev^.address0, dev^.address1);
+    { BAR1 is independent only when it is not the upper half of BAR0. }
+    if (framebufferBAR < $100000) and ((dev^.address0 and 7) <> 4) then
+        framebufferBAR := driver.bus.pci.memoryBAR(dev^.address1, dev^.address2);
+    if framebufferBAR > High(PtrUInt) then begin
+        pop_trace;
+        exit;
+    end;
     if framebufferBAR < $100000 then framebufferBAR := 0;
-    BGAFramebuffer := framebufferBAR;
+    BGAFramebuffer := PtrUInt(framebufferBAR);
 
     { Probe the BGA I/O port for a valid version ID }
     id := bgaReadReg(BGA_REG_ID);
@@ -120,7 +137,7 @@ begin
         if (dev^.device_id = $80EE) or (dev^.device_id = $15AD) then
             BGAMemoryBytes := inl(BGA_PORT_DATA)
         else if id >= $B0C5 then
-            BGAMemoryBytes := uint64(bgaReadReg($0A)) * 65536
+            BGAMemoryBytes := SizeUInt(bgaReadReg($0A)) * 65536
         else if id = $B0C4 then
             BGAMemoryBytes := 8 * 1024 * 1024
         else
@@ -144,42 +161,13 @@ begin
     pop_trace;
 end;
 
-{ Low BARs use the identity map. A high BAR needs one permanent virtual
-  range large enough for every mode, including modes requested later. }
-function mappingBytes(base, capacity, visible: uint64): SizeUInt;
-begin
-    mappingBytes := 0;
-    if (visible = 0) or (visible > capacity) or (visible > High(SizeUInt)) then exit;
-    {$ifdef CPUX86_64}
-    if (base >= uint64($100000000)) or (capacity > uint64($100000000) - base) then begin
-        mappingBytes := capacity;
-        exit;
-    end;
-    {$endif}
-    mappingBytes := SizeUInt(visible);
-end;
-
-{$ifdef CPUX86_64}
-procedure testMapping(var ctx: TTestContext);
-const capacity = 16 * 1024 * 1024;
-begin
-    test.harness.Assert(@ctx, (mappingBytes(uint64(1) shl 32, capacity, 640*480*4) = capacity)
-        and (mappingBytes(uint64(1) shl 32, capacity, 1920*1080*4) = capacity)
-        and (mappingBytes($FFF00000, capacity, 4096) = capacity)
-        and (mappingBytes($E0000000, capacity, 4096) = 4096)
-        and (mappingBytes(uint64(1) shl 32, capacity, capacity + 1) = 0),
-        'BGA growing modes share one high BAR extent and respect VRAM capacity');
-end;
-{$endif}
-
 { GPU framework: setMode callback }
 function bgaSetMode(width, height : uint32; bpp : uint8;
                      var info : TGPUModeInfo) : boolean;
 var
     mapped: pointer;
     extent: SizeUInt;
-    bytes: uint64;
-    oldWidth, oldHeight, oldBPP, oldEnable: uint16;
+    pitch: uint32;
 begin
     push_trace('driver.video.bga.bgaSetMode');
     bgaSetMode := false;
@@ -190,16 +178,25 @@ begin
     end;
 
     if (width = 0) or (height = 0) or (width > 65535) or
-       (height > 65535) or (bpp <> 32) then exit;
-    bytes := uint64(width) * height * 4;
-    extent := mappingBytes(BGAFramebuffer, BGAMemoryBytes, bytes);
-    if extent = 0 then exit;
+       (height > 65535) or not (bpp in [8, 16, 24, 32]) then begin
+        pop_trace;
+        exit;
+    end;
+    pitch := width * (bpp div 8);
+    if height > High(SizeUInt) div pitch then begin
+        pop_trace;
+        exit;
+    end;
+    extent := framebufferMappingBytes(BGAFramebuffer, BGAMemoryBytes, SizeUInt(pitch) * height);
+    if extent = 0 then begin
+        pop_trace;
+        exit;
+    end;
     mapped := arch.platform.memory.mapDevice(BGAFramebuffer, extent);
-    if mapped = nil then exit;
-    oldWidth := bgaReadReg(BGA_REG_XRES);
-    oldHeight := bgaReadReg(BGA_REG_YRES);
-    oldBPP := bgaReadReg(BGA_REG_BPP);
-    oldEnable := bgaReadReg(BGA_REG_ENABLE);
+    if mapped = nil then begin
+        pop_trace;
+        exit;
+    end;
 
     { Disable the display while changing mode }
     bgaWriteReg(BGA_REG_ENABLE, BGA_DISABLED);
@@ -219,29 +216,18 @@ begin
     bgaWriteReg(BGA_REG_ENABLE, BGA_ENABLED or BGA_LFB_ENABLED);
 
     { Verify mode was set }
-    if (bgaReadReg(BGA_REG_XRES) <> width) or
-       (bgaReadReg(BGA_REG_YRES) <> height) or
-       (bgaReadReg(BGA_REG_BPP) <> bpp) then begin
-        bgaWriteReg(BGA_REG_ENABLE, BGA_DISABLED);
-        bgaWriteReg(BGA_REG_XRES, oldWidth);
-        bgaWriteReg(BGA_REG_YRES, oldHeight);
-        bgaWriteReg(BGA_REG_BPP, oldBPP);
-        bgaWriteReg(BGA_REG_VIRT_WIDTH, oldWidth);
-        bgaWriteReg(BGA_REG_VIRT_HEIGHT, oldHeight);
-        bgaWriteReg(BGA_REG_ENABLE, oldEnable);
+    if bgaReadReg(BGA_REG_XRES) <> width then begin
         io.syslog.logln('BGA', 'setMode: XRES verify failed.');
         pop_trace;
         exit;
     end;
-
-
 
     { Fill in the mode info for the caller }
     info.Width       := width;
     info.Height      := height;
     info.BPP         := bpp;
     info.Framebuffer := PtrUInt(mapped);
-    info.Pitch       := (width * uint32(bpp)) div 8;
+    info.Pitch       := pitch;
 
     io.syslog.log('BGA', 'Mode set: ');
     io.syslog.writeint(width);
@@ -249,10 +235,7 @@ begin
     io.syslog.writeint(height);
     io.syslog.writestring('x');
     io.syslog.writeint(bpp);
-    io.syslog.writestring(' framebuffer high/low: ');
-    io.syslog.writehex(uint32(BGAFramebuffer shr 32));
-    io.syslog.writestring('/');
-    io.syslog.writehexln(uint32(BGAFramebuffer));
+    io.syslog.writestringln('');
 
     bgaSetMode := true;
     pop_trace;
@@ -285,5 +268,8 @@ begin
     pop_trace;
 end;
 
+
+initialization
+    boot.mgr.registerBoot('driver.video.bga', @init, 'BGA Display Driver Initialization', 'driver.video');
 
 end.

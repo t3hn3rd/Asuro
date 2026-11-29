@@ -32,6 +32,8 @@ The driver handles the following PCI device IDs (all vendor `$8086`):
 ### RCTL Bits
 `E1000_RCTL_EN`, `E1000_RCTL_SBP`, `E1000_RCTL_UPE` (unicast promiscuous), `E1000_RCTL_MPE` (multicast promiscuous), `E1000_RCTL_LBM`, `E1000_RCTL_BAM` (broadcast accept), `E1000_RCTL_BSIZE_2048`, `E1000_RCTL_SECRC` (strip Ethernet CRC).
 
+Receive setup enables unicast and multicast promiscuous reception, broadcast reception and storage of bad packets. I217 and 82577LM use transmit control `$3003F0FA` and inter-packet gap `$0060200A`. The generic E1000 keeps its default inter-packet gap. The harness checks the transmit register writes for all three models.
+
 ## Functions and Procedures
 
 ### load

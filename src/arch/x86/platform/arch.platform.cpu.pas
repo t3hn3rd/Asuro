@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Build-selected x86 adapter. }
+{
+    Build-selected x86 adapter.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.platform.cpu;
 
 interface
@@ -31,6 +35,11 @@ begin
     if (flags and $200) <> 0 then asm
         sti
     end;
+end;
+
+procedure io_wait;
+begin
+    arch.x86.util.io_wait;
 end;
 
 procedure idle;

@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Compose shared services with the i386 boot manager and platform commands. }
+{
+    Register i386 boot services and initialize the VESA display backend.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86.startup;
 
 interface
@@ -40,9 +44,5 @@ begin
 end;
 
 initialization
-    boot.mgr.registerBoot('driver.timer.rtc', @driver.timer.rtc.init, 'Real Time Clock Driver', 'arch.x86.fault');
-    boot.mgr.registerBoot('driver.io.serial', @driver.io.serial.init, 'Serial Interface', 'immediate');
-    boot.mgr.registerBoot('io.syslog', @io.syslog.init, 'Syslog Interface', 'driver.io.serial');
-    boot.mgr.registerBoot('memory.heap', @memory.heap.init, 'Heap Memory Manager', 'arch.*.memory.*');
-    boot.services.registerServices(@lateInit, @proc.mgr.init);
+    boot.mgr.registerBoot('driver.video_late', @lateInit, 'Video Driver Late Initialization', 'driver.video.*');
 end.

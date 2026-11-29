@@ -93,7 +93,9 @@ procedure writeConfig(bus: uint8; slot : uint8; func : uint8; row : uint8; val :
 procedure setBusMaster(bus : uint8; slot : uint8; func : uint8; master : boolean);
 procedure enableDevice(bus : uint8; slot : uint8; func : uint8);
 
-implementation 
+implementation
+
+uses boot.mgr;
 
 function memoryBAR(low, upper: uint32): uint64;
 begin
@@ -480,5 +482,8 @@ begin
 
     pop_trace;
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.bus.pci', @Init, 'PCI Bus Driver', BOOT_MGR_BARRIER_BUS_LATE);
 
 end.

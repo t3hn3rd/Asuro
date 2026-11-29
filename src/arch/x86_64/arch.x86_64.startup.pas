@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Validate the Multiboot handoff, initialize long-mode kernel services and start the shared boot graph.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.startup;
 
 interface
@@ -115,25 +120,6 @@ begin
     {$endif}
 end;
 
-procedure initProcesses;
-{$ifdef UNIT_TESTS}
-var flags: PtrUInt;
-    masterMask, slaveMask: uint8;
-{$endif}
-begin
-    proc.mgr.init;
-    {$ifdef UNIT_TESTS}
-    flags := arch.platform.cpu.lock;
-    masterMask := arch.platform.cpu.inb($21);
-    slaveMask := arch.platform.cpu.inb($A1);
-    arch.x86_64.proc.sched.init;
-    arch.x86_64.proc.sched.UnitTest;
-    arch.x86_64.proc.context.setSelector(nil, 0);
-    arch.common.legacyirq.masks(masterMask, slaveMask);
-    arch.platform.cpu.unlock(flags);
-    {$endif}
-end;
-
 procedure kmain(info: pointer; magic: uint32); cdecl; [public, alias: 'kmain'];
 var
     wide: PtrUInt;
@@ -217,9 +203,5 @@ end;
 
 initialization
     inc(initializationCount);
-    boot.mgr.registerBoot('memory.heap', nil, 'Heap ready', BOOT_MGR_BARRIER_EARLY);
-    boot.mgr.registerBoot('io.syslog', nil, 'Early serial ready', nil);
-    boot.mgr.registerBoot('driver.timer.rtc', @driver.timer.rtc.init, 'Real Time Clock Driver', BOOT_MGR_BARRIER_EARLY);
-
-    boot.services.registerServices(@init_video, @initProcesses);
+    boot.mgr.registerBoot('driver.video_late', @init_video, 'Video Driver Late Initialization', 'driver.video.*');
 end.

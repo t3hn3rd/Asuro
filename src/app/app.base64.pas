@@ -17,6 +17,7 @@
 	Prog->Base64 - Base64 encode and decode.
 	
 	@author(Angus C <angus@actm.uk>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit app.base64;
 

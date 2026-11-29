@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     Driver->HID->PS2->PS2_Mouse - PS/2 Mouse Driver.
 
@@ -5,6 +17,7 @@
     the abstract driver.hid.mouse API (driver.hid.mouse.setMousePos, driver.hid.mouse.fireMouseEvent, etc.).
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.hid.ps2.mouse;
 
@@ -43,6 +56,8 @@ type
 procedure init();
 
 implementation
+
+uses boot.mgr;
 
 var
     Current, Last : TMousePos;
@@ -325,5 +340,8 @@ begin
     io.syslog.logln('PS/2 MOUSE', 'INIT END.');
     pop_trace;
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.hid.ps2.mouse', @init, 'PS/2 Mouse Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

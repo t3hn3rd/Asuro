@@ -12,7 +12,9 @@
 
 { Dynamic-list implementation shared with the legacy core.ds.lists API.
   Original interface: Kieron Morris. Capacity remains bounded to uint32 bytes;
-  addresses are native-width. Operations require caller-owned synchronization. }
+  addresses are native-width. Operations require caller-owned synchronization.
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit core.ds.dynamic;
 
 interface

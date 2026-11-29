@@ -11,7 +11,9 @@
 // limitations under the License.
 
 { Allocation-free diagnostics. The architecture supplies the character sink;
-  formatting remains independent of UARTs, graphics, heaps, and interrupts. }
+  formatting remains independent of UARTs, graphics, heaps, and interrupts.
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit debug.early;
 
 interface

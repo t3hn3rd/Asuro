@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Shared bitmap operations extracted from memory.heap. }
+{
+    Shared bitmap operations extracted from memory.heap.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit memory.bitmap;
 
 interface

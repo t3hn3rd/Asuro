@@ -17,6 +17,7 @@
 	Driver->Video->Doublebuffer - Implements a very basic double buffer, tested with VESA drivers.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.video.doublebuffer;
 
@@ -27,7 +28,6 @@ uses
 
 //Init the driver, and register with the driver.video interface in a state ready for execution.
 procedure init(Register : FRegisterDriver);
-procedure FlushRect(FrontBuffer, BackBuffer: PVideoBuffer; x, y, width, height: uint32);
 
 implementation
 
@@ -63,36 +63,24 @@ begin
     debug.tracer.push_trace('driver.video.doublebuffer.initBackBuffer.exit');
 end;
 
-procedure FlushRect(FrontBuffer, BackBuffer: PVideoBuffer; x, y, width, height: uint32);
+procedure Flush(FrontBuffer, BackBuffer: PVideoBuffer);
 var
-    row, bytes, pixelBytes: uint32;
+    row: uint32;
     source, dest: PtrUInt;
 begin
     if not (FrontBuffer^.Initialized and BackBuffer^.Initialized) then exit;
-    if (BackBuffer^.Width > FrontBuffer^.Width) or
-       (BackBuffer^.Height > FrontBuffer^.Height) or
-       (BackBuffer^.BitsPerPixel <> FrontBuffer^.BitsPerPixel) then exit;
-    if (width = 0) or (height = 0) or
-       (x >= BackBuffer^.Width) or (y >= BackBuffer^.Height) then exit;
-    if width > BackBuffer^.Width - x then width := BackBuffer^.Width - x;
-    if height > BackBuffer^.Height - y then height := BackBuffer^.Height - y;
-    pixelBytes := BackBuffer^.BitsPerPixel div 8;
-    if (pixelBytes = 0) or (BackBuffer^.BitsPerPixel mod 8 <> 0) then exit;
-    if (uint64(x + width) * pixelBytes > BackBuffer^.Pitch) or
-       (uint64(x + width) * pixelBytes > FrontBuffer^.Pitch) then exit;
-    bytes := width * pixelBytes;
-    source := BackBuffer^.Location + SizeUInt(y) * BackBuffer^.Pitch + SizeUInt(x) * pixelBytes;
-    dest := FrontBuffer^.Location + SizeUInt(y) * FrontBuffer^.Pitch + SizeUInt(x) * pixelBytes;
-    for row := 0 to height - 1 do begin
-        memcpy(source, dest, bytes);
+    if (BackBuffer^.Width <> FrontBuffer^.Width) or (BackBuffer^.Height <> FrontBuffer^.Height)
+       or (BackBuffer^.BitsPerPixel <> FrontBuffer^.BitsPerPixel)
+       or (BackBuffer^.Pitch > FrontBuffer^.Pitch) or (BackBuffer^.Height = 0) then exit;
+    source := BackBuffer^.Location;
+    dest := FrontBuffer^.Location;
+    if FrontBuffer^.Pitch = BackBuffer^.Pitch then
+        arch.platform.cpu.copyBytes(source, dest, SizeUInt(BackBuffer^.Pitch) * BackBuffer^.Height)
+    else for row := 0 to BackBuffer^.Height - 1 do begin
+        arch.platform.cpu.copyBytes(source, dest, BackBuffer^.Pitch);
         inc(source, BackBuffer^.Pitch);
         inc(dest, FrontBuffer^.Pitch);
     end;
-end;
-
-procedure Flush(FrontBuffer : PVideoBuffer; BackBuffer : PVideoBuffer);
-begin
-    FlushRect(FrontBuffer, BackBuffer, 0, 0, BackBuffer^.Width, BackBuffer^.Height);
 end;
 
 function enable(VideoInterface : PVideoInterface) : boolean;

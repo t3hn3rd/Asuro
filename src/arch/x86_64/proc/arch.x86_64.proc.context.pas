@@ -12,7 +12,9 @@
 
 { Architecture context mechanism only. Scheduling policy stays in proc.*.
   A saved context starts with the interrupt-frame pointer and contains a
-  64-byte-aligned FX or XSAVE image at offset 64. Only kernel contexts are supported. }
+  64-byte-aligned FX or XSAVE image at offset 64. Only kernel contexts are supported.
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.proc.context;
 
 interface
@@ -34,7 +36,7 @@ function prepare(stack: pointer; bytes: SizeUInt; entry: pointer; argument: PtrU
 procedure UnitTest;
 
 implementation
-uses proc.types, proc.scheduler, arch.x86_64.util, arch.x86_64.irq, arch.common.legacyirq, memory.heap, debug.early;
+uses proc.types, arch.x86_64.util, arch.x86_64.irq, arch.common.legacyirq, memory.heap, debug.early;
 var
     fpBytes: uint32; external name 'x64_fp_bytes';
     choose: TSelectContext;
@@ -92,18 +94,15 @@ begin
     prepare := fx;
 end;
 
-function testGetProcess(index: uint32): PProcessContext;
-begin
-    if index < 3 then testGetProcess := testProcesses[index] else testGetProcess := nil;
-end;
-
 function testSelect(saved: PtrUInt): PtrUInt;
 begin
-    testCurrent^.SavedStack := saved;
-    testCurrent := proc.scheduler.pickNext(testCurrent, testProcesses[0], 3,
-        testCursor, @testGetProcess);
+    testCurrent^.SavedESP := saved;
+    repeat
+        testCursor := (testCursor + 1) mod 3;
+        testCurrent := testProcesses[testCursor];
+    until testCurrent^.State <> psFinished;
     inc(testSwitches);
-    testSelect := testCurrent^.SavedStack;
+    testSelect := testCurrent^.SavedESP;
 end;
 
 function testRegisters(counter: PUInt32; pattern: uint64): uint32; cdecl; external name 'x64_test_context_registers';
@@ -169,9 +168,9 @@ begin
         testProcesses[i]^.Quantum := 1;
         testProcesses[i]^.State := psReady;
     end;
-    testProcesses[1]^.SavedStack := prepare(pointer(stackA), 16384, @worker, 0);
-    testProcesses[2]^.SavedStack := prepare(pointer(stackB), 16384, @worker, 1);
-    if (testProcesses[1]^.SavedStack = 0) or (testProcesses[2]^.SavedStack = 0) then begin
+    testProcesses[1]^.SavedESP := prepare(pointer(stackA), 16384, @worker, 0);
+    testProcesses[2]^.SavedESP := prepare(pointer(stackB), 16384, @worker, 1);
+    if (testProcesses[1]^.SavedESP = 0) or (testProcesses[2]^.SavedESP = 0) then begin
         puts('FAIL: prepare kernel contexts'#13#10);
         bootstrap_halt;
     end;

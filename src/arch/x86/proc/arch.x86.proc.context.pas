@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ i386 initial frame, extracted from proc.mgr (Kieron Morris). }
+{
+    i386 initial frame, extracted from proc.mgr (Kieron Morris).
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86.proc.context;
 
 interface

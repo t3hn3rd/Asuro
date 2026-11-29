@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     Driver->HID->PS2->PS2_Keyboard - PS/2 Keyboard Driver.
 
@@ -14,8 +26,7 @@ interface
 uses
     driver.hid.keyboard,
     io.syslog,
-    core.util, arch.platform.cpu,
-    arch.platform.interrupts, arch.common.legacyirq;
+    core.util, arch.platform.keyboard;
 
 var
     key_matrix       : array [0..255] of TKeyInfo;
@@ -28,16 +39,15 @@ procedure lang_USA();
 
 implementation
 
-uses
+uses boot.mgr,
     driver.mgr;
 
 var
-    enabled : boolean = false;
     extended_code : boolean = false;
     windows_keys_down : array[$5B..$5C] of boolean;
     delete_down : boolean = false;
 
-procedure callback(scan_code : uint8);
+procedure callback(scan_code : void);
 var
     info     : TKeyInfo;
     raw      : uint8;
@@ -45,7 +55,7 @@ var
     isBreak  : boolean;
     isDelete : boolean;
 begin
-    raw := uint8(scan_code);
+    raw := uint8(PtrUInt(scan_code));
     if raw = $E0 then begin
         extended_code := true;
         exit;
@@ -100,27 +110,16 @@ begin
     end;
 end;
 
-procedure keyboardIRQ;
-var
-    code: uint8;
-begin
-    if (inb($64) and $21) <> 1 then exit;
-    code := inb($60);
-    if enabled then callback(code);
-end;
-
 function load(ptr : void) : boolean;
 begin
-    enabled := true;
-    arch.platform.interrupts.registerIRQ(33, @keyboardIRQ);
-    arch.common.legacyirq.enableLine(1);
+    arch.platform.keyboard.hook(@callback);
     io.syslog.logln('PS/2 KEYBOARD', 'LOADED.');
     load := true;
 end;
 
 procedure disable;
 begin
-    enabled := false;
+    arch.platform.keyboard.unhook(@callback);
     io.syslog.logln('PS/2 KEYBOARD', 'Disabled (driver.bus.usb driver.hid.keyboard active).');
 end;
 
@@ -392,5 +391,8 @@ begin
     key_matrix_shift[52].key_code := $3E;
     key_matrix_shift[53].key_code := $3F;
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.hid.ps2.keyboard', @init, 'PS/2 Keyboard Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

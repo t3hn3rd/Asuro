@@ -1,4 +1,5 @@
 //  Copyright 2021 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -41,7 +42,7 @@ procedure init();
 
 implementation
 
-uses
+uses boot.mgr,
     core.version,
     //command provider units
     app.diskcmd, driver.bus.usb.core, app.diskutil, app.notepad, app.partcmd, app.volcmd,
@@ -81,5 +82,8 @@ begin
     app.filebrowser.init();
 end;
 
+
+initialization
+    boot.mgr.registerBoot('app.mgr', @init, 'Program Manager', BOOT_MGR_BARRIER_LATE);
 
 end.

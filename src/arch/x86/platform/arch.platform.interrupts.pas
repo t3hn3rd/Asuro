@@ -10,9 +10,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Adapt timer and PCI interrupt registration to the selected architecture.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.platform.interrupts;
 
 interface
+const FAULT_HANDLERS_READY_GATE = 'arch.x86.fault';
 {$i ../../common/platform.interrupts.inc}
 
 implementation

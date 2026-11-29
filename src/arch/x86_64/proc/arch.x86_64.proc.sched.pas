@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Adapter between saved CPU contexts and the shared process manager. }
+{
+    Adapter between saved CPU contexts and the shared process manager.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.proc.sched;
 
 interface
@@ -18,7 +22,7 @@ procedure init;
 procedure UnitTest;
 
 implementation
-uses driver.storage.types, proc.mgr, proc.types, io.stdio, core.strings, driver.storage.fdtable, arch.x86_64.proc.context, arch.x86_64.util,
+uses {$ifdef UNIT_TESTS}boot.mgr,{$endif} driver.storage.types, proc.mgr, proc.types, io.stdio, core.strings, driver.storage.fdtable, arch.x86_64.proc.context, arch.x86_64.util,
      arch.x86_64.irq, arch.common.legacyirq, memory.heap, memory.raw,
      core.ds.dynamic, debug.early;
 var
@@ -34,12 +38,12 @@ var
 
 function selectProcess(saved: PtrUInt): PtrUInt;
 begin
-    CurrentProcess^.SavedStack := saved;
+    CurrentProcess^.SavedESP := saved;
     CurrentProcess^.SavedExceptAddr := ExceptAddrStack;
     CurrentProcess := scheduler_pick_next;
     ExceptAddrStack := CurrentProcess^.SavedExceptAddr;
     inc(switches);
-    selectProcess := CurrentProcess^.SavedStack;
+    selectProcess := CurrentProcess^.SavedESP;
 end;
 
 procedure init;
@@ -234,4 +238,23 @@ begin
     field('PROCESS_TESTS_FAILED', failed);
     if failed <> 0 then bootstrap_halt;
 end;
+
+{$ifdef UNIT_TESTS}
+procedure testProcessStartup;
+var flags: PtrUInt;
+    masterMask, slaveMask: uint8;
+begin
+    flags := lockIRQ;
+    masterMask := arch.x86_64.util.inb($21);
+    slaveMask := arch.x86_64.util.inb($A1);
+    init;
+    UnitTest;
+    arch.x86_64.proc.context.setSelector(nil, 0);
+    arch.common.legacyirq.masks(masterMask, slaveMask);
+    unlockIRQ(flags);
+end;
+
+initialization
+    boot.mgr.registerBoot('proc.mgr.selftest', @testProcessStartup, 'Process lifecycle tests', 'proc.mgr');
+{$endif}
 end.

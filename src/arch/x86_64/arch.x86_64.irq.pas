@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Dispatch hardware interrupts and maintain the native timer.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.irq;
 
 interface

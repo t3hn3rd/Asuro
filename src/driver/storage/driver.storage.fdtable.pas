@@ -35,12 +35,10 @@ const
     MAX_FDS = 64;
 
 type
-    TFDIdleHook = procedure;
     PFileDescriptor = ^TFileDescriptor;
     TFileDescriptor = record
         InUse       : boolean;
         Closing     : boolean;
-        WaitClose   : boolean;
         AsyncRefs   : uint32;      { in-flight async ops using this descriptor }
         Volume      : PStorage_Volume;
         Directory   : pchar;       { directory path within the volume }
@@ -98,22 +96,8 @@ procedure fd_close_all(table : PFDTable);
 procedure fd_close_for_volume(table : PFDTable; vol : PStorage_Volume);
 
 procedure UnitTest;
-{ Hook only wakes a worker; called with IRQs excluded, never performs cleanup. }
-procedure fd_set_idle_hook(hook: TFDIdleHook);
-
 implementation
 uses debug.early;
-var
-    idleHook: TFDIdleHook;
-
-procedure fd_set_idle_hook(hook: TFDIdleHook);
-var
-    flags: PtrUInt;
-begin
-    flags := arch.platform.cpu.lock;
-    idleHook := hook;
-    arch.platform.cpu.unlock(flags);
-end;
 
 function fd_table_new : PFDTable;
 begin
@@ -125,7 +109,6 @@ var
     data: pointer;
     hook: PPCloseFileHook;
     flags: PtrUInt;
-    wake: boolean;
 begin
     { Entry is already claimed under IRQ exclusion. Never publish it for reuse
       while its close callback can still re-enter the descriptor API. }
@@ -139,9 +122,7 @@ begin
     if entry^.FileName <> nil then kfree(void(entry^.FileName));
     if entry^.VFSDir <> nil then kfree(void(entry^.VFSDir));
     flags := arch.platform.cpu.lock;
-    wake := entry^.WaitClose;
     memory.raw.fill(pointer(entry), 0, sizeof(TFileDescriptor));
-    if wake and assigned(idleHook) then idleHook;
     arch.platform.cpu.unlock(flags);
 end;
 
@@ -173,7 +154,6 @@ begin
     if not table^.Closing then begin
         for i := 0 to MAX_FDS - 1 do
             if table^.Entries[i].Closing or (table^.Entries[i].AsyncRefs <> 0) then begin
-                table^.Entries[i].WaitClose := true;
                 fd_table_begin_close := false;
             end;
         if not fd_table_begin_close then begin
@@ -251,7 +231,6 @@ begin
     flags := arch.platform.cpu.lock;
     if entry^.AsyncRefs > 0 then begin
         dec(entry^.AsyncRefs);
-        if (entry^.AsyncRefs = 0) and entry^.WaitClose and assigned(idleHook) then idleHook;
     end;
     arch.platform.cpu.unlock(flags);
 end;

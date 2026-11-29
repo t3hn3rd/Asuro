@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     Syslog - Kernel logging with multi-hook fan-out.
 
@@ -6,6 +18,7 @@
     Replaces the logging portion of the old console.pas.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit io.syslog;
 
@@ -45,7 +58,7 @@ procedure init;
 
 implementation
 
-uses
+uses boot.mgr,
     driver.io.serial, core.strings;
 
 const
@@ -294,5 +307,12 @@ begin
       consumers (file logging, debug panels, etc.) that want complete lines.
       If we registered serialHook, driver.io.serial would get double output. }
 end;
+
+initialization
+    {$ifdef CPUX86_64}
+    boot.mgr.registerBoot('io.syslog', nil, 'Early serial ready', nil);
+    {$else}
+    boot.mgr.registerBoot('io.syslog', @init, 'Syslog Interface', 'driver.io.serial');
+    {$endif}
 
 end.

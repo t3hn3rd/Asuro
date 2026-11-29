@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     Driver->Video->UIDebug - Toggleable UI debug overlay.
 
@@ -71,7 +83,6 @@ var
     frame_count   : uint32;
     last_tick     : uint32;
     current_fps   : uint32;
-    last_label_frame: uint32;
 
 { ============================================================
   Safe 32-bit division (avoids FPC promoting to int64)
@@ -364,12 +375,12 @@ begin
     if overlay = nil then exit;
 
     { ---- FPS calculation ---- }
+    frame_count := frame_count + 1;
     now_tick := lvgl_get_ticks;
 
     if (now_tick - last_tick) >= FPS_INTERVAL then begin
-        current_fps := uint32((uint64(uint32(lvgl_get_frame_count - frame_count)) * 1000) div
-            uint32(now_tick - last_tick));
-        frame_count := lvgl_get_frame_count;
+        current_fps := safeDiv32(frame_count * 8000, now_tick - last_tick);
+        frame_count := 0;
         last_tick := now_tick;
 
         { Record FPS sample in ring buffer }
@@ -416,7 +427,7 @@ begin
     mem_mb := uint32(arch.platform.memory.totalPhysicalBytes div (1024 * 1024));
     p := bufAppend('Memory: ', 0);
     p := bufAppendInt(mem_mb, p);
-    p := bufAppend(' MiB', p);
+    p := bufAppend(' MB', p);
     lv_label_set_text(lbl_memory, @buf[0]);
 
     { ---- Resolution ---- }
@@ -443,23 +454,17 @@ begin
             destroyOverlay;
             visible := false;
         end else begin
-            frame_count := lvgl_get_frame_count;
+            frame_count := 0;
             last_tick := lvgl_get_ticks;
             current_fps := 0;
             hist_index := 0;
             hist_count := 0;
             createOverlay;
             visible := true;
-            refreshLabels;
-            last_label_frame := lvgl_get_frame_count;
         end;
     end;
-    { Polling is faster than presentation. Do not rebuild the same labels
-      repeatedly between frames, which adds allocations and invalidations. }
-    if visible and (lvgl_get_frame_count <> last_label_frame) then begin
+    if visible then
         refreshLabels;
-        last_label_frame := lvgl_get_frame_count;
-    end;
 end;
 
 procedure toggle;

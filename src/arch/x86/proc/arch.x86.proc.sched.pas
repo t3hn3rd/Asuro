@@ -22,6 +22,7 @@
     the next process context (or idles) via the returned ESP.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit arch.x86.proc.sched;
 
@@ -36,7 +37,7 @@ uses
 procedure init;
 
 { No idle ESP variable needed — idle is now a formal process (PID 0)
-  with its SavedStack managed like any other process. }
+  with its SavedESP managed like any other process. }
 
 implementation
 
@@ -52,7 +53,7 @@ var
     next : PProcessContext;
 begin
     { 1. Save ESP into the current process }
-    proc.mgr.CurrentProcess^.SavedStack := saved_esp;
+    proc.mgr.CurrentProcess^.SavedESP := saved_esp;
     proc.mgr.CurrentProcess^.SavedExceptAddr := ExceptAddrStack;
 
     { 2. Dispatch all hooks registered on interrupt 32 (timer hooks).
@@ -69,7 +70,7 @@ begin
     ExceptAddrStack := next^.SavedExceptAddr;
 
     { 5. Return the selected process ESP }
-    do_context_switch_work := next^.SavedStack;
+    do_context_switch_work := next^.SavedESP;
 end;
 
 { -----------------------------------------------------------------------

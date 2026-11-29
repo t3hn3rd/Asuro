@@ -1,4 +1,5 @@
 //  Copyright 2021 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 	Driver->Timers->driver.timer.rtc - Real Time Clock Driver.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.timer.rtc;
 
@@ -42,6 +44,8 @@ function weekdayToString(Weekday : uint8) : pchar;
 
 implementation
 
+uses boot.mgr, arch.platform.interrupts;
+
 var
     DateTime : TDateTime;
 
@@ -65,7 +69,7 @@ var
 
 begin
     outb($70, $0A);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     bin:= inb($71);
     is_update_in_progress:= (bin AND ($1 SHL 7)) <> 0;
 end;
@@ -73,7 +77,7 @@ end;
 procedure update();
 begin
     //outb($70, $0C);	// select register C
-    //arch.platform.cpu.outb($80, 0);
+    //io_wait;
     //inb($71);
     //console.writestringln('driver.timer.rtc Update');
     //while not is_update_in_progress do begin 
@@ -81,37 +85,37 @@ begin
     //while is_update_in_progress do begin 
     //end;
     outb($70, $00);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Seconds:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     outb($70, $02);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Minutes:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     outb($70, $04);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Hours:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     outb($70, $06);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Weekday:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     outb($70, $07);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Day:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     outb($70, $08);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Month:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     outb($70, $09);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Year:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     outb($70, $32);
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
     DateTime.Century:= BCDToUint8(inb($71));
-    arch.platform.cpu.outb($80, 0);
+    io_wait;
 end;
 
 function getDateTime : TDateTime;
@@ -121,8 +125,27 @@ begin
 end;
 
 procedure init;
+var flags: PtrUInt;
+    previous: uint8;
 begin
-    update;
+    flags := arch.platform.cpu.lock;
+    outb($70, $8A);
+    io_wait;
+    outb($71, $20);
+    io_wait;
+    outb($70, $8B);
+    io_wait;
+    previous := inb($71);
+    io_wait;
+    outb($70, $8B);
+    io_wait;
+    outb($71, previous or $40);
+    outb($70, $00);
+    inb($71);
+    arch.platform.cpu.unlock(flags);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.timer.rtc', @init, 'Real Time Clock Driver', FAULT_HANDLERS_READY_GATE);
 
 end.

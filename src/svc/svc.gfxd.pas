@@ -1,10 +1,21 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     prog->GraphicsRefresh - Continuous graphics rendering process.
 
     Spawns a dedicated render process that loops indefinitely, driving the
     driver.video.desktop, LVGL and driver.video-flush pipeline.  The loop does real work every
-    iteration. LVGL presents only completed frames; polling does not copy
-    unchanged framebuffer contents.
+    iteration selected by the timer and presents the full back buffer.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
     @author(Aaron Hance <ah@aaronhance.me>)
@@ -22,6 +33,7 @@ procedure init;
 implementation
 
 uses
+    boot.mgr,
     driver.video.desktop,
     app.uidebug,
     driver.video.lvgl,
@@ -30,7 +42,6 @@ uses
     proc.mgr,
     proc.types,
     io.syslog,
-    core.clock,
     arch.platform.interrupts;
 
 { Render process entry point — runs as a normal scheduled process with
@@ -39,8 +50,7 @@ uses
   that would trigger pause-loop exits under NEM/Hyper-V). }
 
 const
-    POLL_INTERVAL_US = 1000;
-    FALLBACK_TICKS = 8;
+    TICKS_PER_FRAME = 32;  { target ticks per frame; adjust as needed to balance refresh rate and CPU usage }
 
 var
     LAST_UPDATE : uint32 = 0;
@@ -49,24 +59,19 @@ var
 procedure render_loop(ctx : PProcessContext);
 var
     should_update : boolean;
-    last_poll, now_us: uint64;
 
 begin
-    last_poll := 0;
     while true do begin
-        if core.clock.ready then begin
-            now_us := core.clock.nowUS;
-            should_update := now_us - last_poll >= POLL_INTERVAL_US;
-        end else
-            should_update := (puint32(@CURRENT_TICK)^ - LAST_UPDATE) >= FALLBACK_TICKS;
+        should_update := (CURRENT_TICK - LAST_UPDATE) >= TICKS_PER_FRAME;
+        should_update := should_update or (CURRENT_TICK < LAST_UPDATE);  { handle tick counter wraparound }
         if (should_update) then begin
-            if core.clock.ready then last_poll := now_us;
-            LAST_UPDATE := puint32(@CURRENT_TICK)^;
+            LAST_UPDATE := CURRENT_TICK;
             lvgl_lock;
             driver.video.windows.reapOrphanedWindows;
             driver.video.desktop.update;
             app.uidebug.update;
             lvgl_handler;
+            driver.video.Flush;
             lvgl_unlock;
         end;
         if SHOULD_CRASH then begin
@@ -91,5 +96,8 @@ begin
     proc.mgr.create('gfxd', @render_loop, nil, 5);
     io.syslog.logln('gfxd', 'Render process spawned.');
 end;
+
+Initialization
+    boot.mgr.registerBoot('svc.gfxd', @init, 'GFX Daemon', BOOT_MGR_BARRIER_LATE);
 
 end.

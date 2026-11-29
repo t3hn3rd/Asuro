@@ -11,7 +11,9 @@
 // limitations under the License.
 
 { Monotonic time must advance while IRQ delivery is masked.
-  Prefer the fixed-rate Hyper-V reference counter; RTC-calibrated TSC is a fallback. }
+  Prefer the fixed-rate Hyper-V reference counter; RTC-calibrated TSC is a fallback.
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit core.clock;
 interface
 function prepare : boolean;

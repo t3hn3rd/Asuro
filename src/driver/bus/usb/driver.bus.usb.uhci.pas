@@ -1,3 +1,18 @@
+//  Copyright 2026 Kieron Morris
+//  Copyright 2026 Aaron Hance
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//  http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+
 {
     Driver->Bus->driver.bus.usb->driver.bus.usb.uhci - Universal Host Controller Interface Driver.
 
@@ -5,6 +20,7 @@
     driver.bus.usb.uhci uses a 1024-entry frame list, Queue Heads (QH) and Transfer Descriptors (TD).
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.bus.usb.uhci;
 {$DEFINE NOT_DANGLING} { Host registration is explicit. }
@@ -354,12 +370,12 @@ begin
       ElementLink starts as Terminate (no TDs yet). }
 
     { Interrupt QH -> Control QH }
-    priv^.QHInterrupt^.HeadLink    := uint32(physicalAddress(PtrUInt(priv^.QHControl))) OR UHCI_LP_QH;
+    priv^.QHInterrupt^.HeadLink    := uint32(vtop(PtrUInt(priv^.QHControl))) OR UHCI_LP_QH;
     priv^.QHInterrupt^.ElementLink := UHCI_LP_TERMINATE;
     priv^.QHInterrupt^.SWNext     := priv^.QHControl;
 
     { Control QH -> Bulk QH }
-    priv^.QHControl^.HeadLink    := uint32(physicalAddress(PtrUInt(priv^.QHBulk))) OR UHCI_LP_QH;
+    priv^.QHControl^.HeadLink    := uint32(vtop(PtrUInt(priv^.QHBulk))) OR UHCI_LP_QH;
     priv^.QHControl^.ElementLink := UHCI_LP_TERMINATE;
     priv^.QHControl^.SWNext     := priv^.QHBulk;
 
@@ -371,7 +387,7 @@ begin
     { Fill frame list: every entry points to the Interrupt QH }
     fl := priv^.FrameList;
     for i := 0 to UHCI_FRAME_LIST_SIZE - 1 do begin
-        PUint32(PtrUInt(fl) + (i * 4))^ := uint32(physicalAddress(PtrUInt(priv^.QHInterrupt))) OR UHCI_FL_PTR_QH;
+        PUint32(PtrUInt(fl) + (i * 4))^ := uint32(vtop(PtrUInt(priv^.QHInterrupt))) OR UHCI_FL_PTR_QH;
     end;
 
     pop_trace;
@@ -392,7 +408,7 @@ begin
     priv := PUHCI_PrivData(hc^.PrivData);
 
     { Set frame list base address }
-    uhci_write32(priv^.IOBase, UHCI_REG_FRBASEADD, uint32(physicalAddress(PtrUInt(priv^.FrameList))));
+    uhci_write32(priv^.IOBase, UHCI_REG_FRBASEADD, uint32(vtop(PtrUInt(priv^.FrameList))));
 
     { Start at frame 0 }
     uhci_write16(priv^.IOBase, UHCI_REG_FRNUM, 0);
@@ -582,7 +598,7 @@ begin
 
     td^.Token         := uhci_make_token(UHCI_TD_PID_SETUP, devAddr, ep, 0, 8);
     td^.ControlStatus := uhci_make_control(isLS, false, 3);
-    td^.BufferPointer := uint32(physicalAddress(PtrUInt(@td^.Setup)));
+    td^.BufferPointer := uint32(vtop(PtrUInt(@td^.Setup)));
     td^.SWTransfer    := Pointer(transfer);
     td^.SWNext        := nil;
     prevTD := td;
@@ -609,12 +625,12 @@ begin
 
         td^.Token         := uhci_make_token(pid, devAddr, ep, toggle, pktLen);
         td^.ControlStatus := uhci_make_control(isLS, false, 3);
-        td^.BufferPointer := uint32(physicalAddress(PtrUInt(payload) + offset));
+        td^.BufferPointer := uint32(vtop(PtrUInt(payload) + offset));
         td^.SWTransfer    := Pointer(transfer);
         td^.SWNext        := nil;
 
         { Link previous TD to this one }
-        prevTD^.LinkPointer := uint32(physicalAddress(PtrUInt(td))) OR UHCI_LP_DEPTH;
+        prevTD^.LinkPointer := uint32(vtop(PtrUInt(td))) OR UHCI_LP_DEPTH;
         prevTD^.SWNext      := td;
         prevTD := td;
 
@@ -640,7 +656,7 @@ begin
     td^.SWNext        := nil;
     td^.LinkPointer   := UHCI_LP_TERMINATE;
 
-    prevTD^.LinkPointer := uint32(physicalAddress(PtrUInt(td))) OR UHCI_LP_DEPTH;
+    prevTD^.LinkPointer := uint32(vtop(PtrUInt(td))) OR UHCI_LP_DEPTH;
     prevTD^.SWNext      := td;
 
     { Store first TD in transfer HCPriv for later cleanup }
@@ -650,7 +666,7 @@ begin
     { Link TD chain into Control QH }
     priv^.QHControl^.Bounce := bounce;
     priv^.QHControl^.ActiveTD := firstTD;
-    priv^.QHControl^.ElementLink := uint32(physicalAddress(PtrUInt(firstTD)));
+    priv^.QHControl^.ElementLink := uint32(vtop(PtrUInt(firstTD)));
 
     uhci_submit_control := true;
     pop_trace;
@@ -712,13 +728,13 @@ begin
 
         td^.Token         := uhci_make_token(pid, devAddr, epNum, toggle, pktLen);
         td^.ControlStatus := uhci_make_control(isLS, false, 3);
-        td^.BufferPointer := uint32(physicalAddress(PtrUInt(payload) + offset));
+        td^.BufferPointer := uint32(vtop(PtrUInt(payload) + offset));
         td^.SWTransfer    := Pointer(transfer);
         td^.SWNext        := nil;
         td^.LinkPointer   := UHCI_LP_TERMINATE;
 
         if prevTD <> nil then begin
-            prevTD^.LinkPointer := uint32(physicalAddress(PtrUInt(td))) OR UHCI_LP_DEPTH;
+            prevTD^.LinkPointer := uint32(vtop(PtrUInt(td))) OR UHCI_LP_DEPTH;
             prevTD^.SWNext      := td;
         end;
         prevTD := td;
@@ -752,7 +768,7 @@ begin
 
     qh^.Bounce := bounce;
     qh^.ActiveTD := firstTD;
-    qh^.ElementLink := uint32(physicalAddress(PtrUInt(firstTD)));
+    qh^.ElementLink := uint32(vtop(PtrUInt(firstTD)));
 
     uhci_submit_async := true;
     pop_trace;
@@ -791,10 +807,10 @@ begin
     reach := driver.dma.reach32(address, transfer^.BufferLen);
     if reach = dmaInvalid then exit;
     if (reach = dmaDirect) and (transfer^.BufferLen <> 0) then begin
-        physical := PtrUInt(physicalAddress(address));
+        physical := PtrUInt(vtop(address));
         offset := 4096 - (address and 4095);
         while offset < transfer^.BufferLen do begin
-            if physicalAddress(address + offset) <> uint64(physical) + offset then begin
+            if vtop(address + offset) <> uint64(physical) + offset then begin
                 reach := dmaHigh;
                 break;
             end;

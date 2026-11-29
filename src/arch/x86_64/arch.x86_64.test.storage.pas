@@ -1,5 +1,11 @@
 // Copyright 2026 Aaron Hance
 // SPDX-License-Identifier: Apache-2.0
+
+{
+    Verify native storage transfers with guarded low- and high-memory buffers.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.x86_64.test.storage;
 
 interface

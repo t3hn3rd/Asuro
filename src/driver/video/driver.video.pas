@@ -17,6 +17,7 @@
 	Driver->Video->Video - Provides an abstract rasterization/drawing interface.
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.video;
 
@@ -31,7 +32,6 @@ procedure DrawPixel(X : uint32; Y : uint32; Pixel : TRGB32);
 procedure DrawLine(x1,y1,x2,y2 : uint32; thickness : uint32; Color : TRGB32);
 procedure DrawRect(x1,y1,x2,y2 : uint32; line_thickness : uint32; Color : TRGB32);
 procedure FillRect(x1,y1,x2,y2 : uint32; line_thickness : uint32; Line_Color : TRGB32; Fill_Color : TRGB32);
-procedure FlushRect(x, y, width, height: uint32);
 procedure Flush();
 procedure reinit(fb_addr : PtrUInt; width, height, pitch : uint32; bpp : uint8);
 
@@ -60,8 +60,7 @@ function DrawInt(X, Y : uint32; Value : uint32; Color : TRGB32) : uint32;
 
 implementation
 
-uses
-    driver.hid.mouse,
+uses boot.mgr,
     driver.video.vesa8, driver.video.vesa16, driver.video.vesa24, driver.video.vesa32, 
     driver.video.doublebuffer;
 
@@ -225,7 +224,6 @@ var
 begin
     debug.tracer.push_trace('driver.video.init.enter');
     io.syslog.logln('VIDEO', 'Initializing Base Video Driver.');
-    driver.hid.mouse.setBounds(0, 0);
     //Ensure the frontbuffer is empty & nil, ready for initialization by a driver.
     VideoInterface.FrontBuffer.Initialized:= false;
     VideoInterface.FrontBuffer.Width:= 0;
@@ -285,7 +283,6 @@ begin
     Value:= core.ds.hashmap.get(DriverMap, DriverIdentifier);
     if (Value <> nil) then begin
         enable:= FEnableDriver(Value)(@VideoInterface);
-        driver.hid.mouse.setBounds(frontBufferWidth, frontBufferHeight);
     end;
     debug.tracer.push_trace('driver.video.enable.exit');
 end;
@@ -299,11 +296,6 @@ begin
     //debug.tracer.push_trace('driver.video.DrawPixel.exit');
 end;
 
-procedure FlushRect(x, y, width, height: uint32);
-begin
-    driver.video.doublebuffer.FlushRect(@VideoInterface.FrontBuffer,
-        @VideoInterface.BackBuffer, x, y, width, height);
-end;
 procedure Flush();
 begin
     //debug.tracer.push_trace('driver.video.Flush.enter');
@@ -472,7 +464,6 @@ begin
     VideoInterface.FrontBuffer.Pitch := pitch;
     VideoInterface.FrontBuffer.Width := width;
     VideoInterface.FrontBuffer.Height := height;
-    driver.hid.mouse.setBounds(width, height);
     VideoInterface.FrontBuffer.BitsPerPixel := bpp;
     if fb_addr <> 0 then
         VideoInterface.FrontBuffer.Initialized := true;
@@ -490,5 +481,8 @@ begin
 
     debug.tracer.push_trace('driver.video.reinit.exit');
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.video', @init, 'Video Driver Initialization', 'driver.video.gpu');
 
 end.

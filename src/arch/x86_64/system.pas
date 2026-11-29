@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Supply compiler runtime primitives and fundamental kernel types.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit system;
 
 interface

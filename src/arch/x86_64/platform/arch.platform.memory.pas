@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Map kernel and device memory for the selected architecture.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.platform.memory;
 
 interface
@@ -53,9 +58,9 @@ function totalPhysicalBytes: uint64;
 begin
     totalPhysicalBytes := total_count * FRAME_SIZE;
 end;
-function physicalAddress(address: PtrUInt): uint64;
+function vtop(address: PtrUInt): uint64;
 begin
-    physicalAddress := arch.x86_64.memory.virtual.translate(address);
+    vtop := arch.x86_64.memory.virtual.translate(address);
 end;
 
 function mapDevice(address: uint64; bytes: SizeUInt): pointer;

@@ -57,6 +57,8 @@ Driver load callback (also called directly from `init`). Reads the BGA version r
 ```pascal
 function setMode(width, height, bpp: uint32; out info: TGPUModeInfo): boolean;
 ```
+The shared driver reads the PCI BAR at its hardware width and checks that the address fits `PtrUInt`. It uses `SizeUInt` for byte counts and computes pitch from the requested 8-, 16-, 24-, or 32-bpp mode. The build selects `arch.video.bga` from the target architecture directory to choose the mapping extent. i386 maps the visible extent. x86-64 reserves the full capacity for a BAR above or crossing 4 GiB so later mode changes reuse the mapping.
+
 Disables the BGA display, writes the new XRES/YRES/BPP registers, re-enables with `BGA_ENABLED or BGA_LFB_ENABLED`, fills `info` with framebuffer address and geometry, and returns `true`.
 
 ## Notes

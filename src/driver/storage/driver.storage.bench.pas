@@ -1,10 +1,26 @@
-{ Read-only raw storage benchmark. No disk I/O is performed by UnitTest. }
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+{
+    Read-only raw storage benchmark. No disk I/O is performed by UnitTest.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit driver.storage.bench;
 interface
 procedure init;
 procedure UnitTest;
 implementation
-uses io.stdio, io.syslog, core.strings, core.util, arch.platform.cpu, memory.heap, proc.mgr, proc.types,
+uses boot.mgr, io.stdio, io.syslog, core.strings, core.util, arch.platform.cpu, memory.heap, proc.mgr, proc.types,
      driver.storage.types, driver.storage.mgr, core.ds.cfifo, core.clock, test.harness;
 const
     MAX_DEPTH = 32;
@@ -627,4 +643,7 @@ begin
 end;
 procedure init;
 begin registerCommand('STORBENCH',@command,'Read-only disk benchmark. STORBENCH help for sizes, queue depths and comparison mode.'); end;
+initialization
+    boot.mgr.registerBoot('driver.storage.bench', @init, 'Storage Benchmark', BOOT_MGR_BARRIER_LATE);
+
 end.

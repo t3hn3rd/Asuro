@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Build-selected x86 adapter. }
+{
+    Build-selected x86 adapter.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.platform.diagnostics;
 
 interface

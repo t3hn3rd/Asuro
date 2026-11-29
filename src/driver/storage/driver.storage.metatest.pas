@@ -1,3 +1,22 @@
+//  Copyright 2026 Aaron Hance
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//  http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+
+{
+    Exercise storage metadata and filesystem operations on memory-backed test devices.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit driver.storage.metatest;
 
 interface
@@ -6,7 +25,7 @@ procedure UnitTest;
 procedure init;
 
 implementation
-uses proc.mgr, proc.types, driver.storage.vfs, driver.storage.fs.mgr, driver.storage.fs.fat32, driver.storage.fs.fat32.core, arch.platform.diagnostics, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
+uses boot.mgr, proc.mgr, proc.types, driver.storage.vfs, driver.storage.fs.mgr, driver.storage.fs.fat32, driver.storage.fs.fat32.core, arch.platform.diagnostics, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
      driver.storage.types, driver.storage.mgr, driver.storage.vol.mbr,
      driver.storage.vol.mgr, driver.storage.fs.fat32.types,
      driver.storage.fs.fat32.vol, driver.storage.fs.fat32.labels, core.strings, test.harness;
@@ -526,5 +545,8 @@ end;
 
 procedure init;
 begin io.stdio.registerCommand('STORMETA',@command,'Run memory-backed storage metadata regression tests'); end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.metatest', @init, 'Storage Metadata Tests', BOOT_MGR_BARRIER_MID);
 
 end.

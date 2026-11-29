@@ -18,6 +18,12 @@
 //
 //  @author  (Kieron Morris <kjm@kieronmorris.me>)
 //  @author  (Aaron Hance  <ah@aaronhance.me>)
+
+{
+    Provide list types and operations for kernel callers.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit core.ds.lists;
 
 interface

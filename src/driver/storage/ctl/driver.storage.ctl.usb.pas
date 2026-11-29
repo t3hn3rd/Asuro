@@ -34,7 +34,7 @@ procedure UnitTest;
 
 implementation
 
-uses {$ifdef ASURO_TEST_STORAGE}core.clock,{$endif} driver.mgr, memory.heap, driver.storage.types,
+uses boot.mgr, {$ifdef ASURO_TEST_STORAGE}core.clock,{$endif} driver.mgr, memory.heap, driver.storage.types,
      driver.storage.mgr, driver.bus.usb.core, driver.bus.usb.types,
      proc.mgr, proc.types, arch.common.legacyirq, arch.platform.process, arch.platform.interrupts,
      core.util, arch.platform.cpu, io.syslog, io.stdio, core.strings,
@@ -1323,5 +1323,8 @@ begin
     driver.mgr.register_driver('USB Mass Storage', @id, @load);
 end;
 
+
+initialization
+    boot.mgr.registerBoot('driver.storage.ctl.usb', @init, 'USB Mass Storage Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

@@ -1,4 +1,5 @@
 //  Copyright 2021 Kieron Morris
+//  Copyright 2026 Aaron Hance
 //
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -20,6 +21,7 @@
 	stored directly - no copy is made.
 
 	@author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit debug.tracer;
 
@@ -36,7 +38,7 @@ procedure print_traces;
 
 implementation
 
-uses
+uses boot.mgr,
     core.util, core.strings, io.stdio, io.syslog;
 
 const
@@ -184,5 +186,9 @@ begin
         get_trace_N:= Traces[slot];
     end;
 end;
+
+initialization
+    boot.mgr.registerBoot('debug.tracer.freeze', @freeze, 'Debug Tracer Freeze', 'io.syslog');
+    boot.mgr.registerBoot('debug.tracer', @init, 'Debug Tracer Initialization', 'io.stdio');
 
 end.

@@ -1,3 +1,15 @@
+// Copyright 2026 Aaron Hance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
     GPU - GPU Driver Abstraction Layer.
 
@@ -9,6 +21,7 @@
     until one succeeds. Drivers self-register during init.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit driver.video.gpu;
 
@@ -69,6 +82,8 @@ function activeDriverName : pchar;
 procedure init;
 
 implementation
+
+uses boot.mgr;
 
 var
     Drivers       : array[0..GPU_MAX_DRIVERS - 1] of TGPUDriver;
@@ -224,5 +239,8 @@ begin
     else
         activeDriverName := 'none';
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.video.gpu', @init, 'GPU Framework', BOOT_MGR_BARRIER_EARLY);
 
 end.

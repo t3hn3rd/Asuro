@@ -103,7 +103,7 @@ type
         EntryPoint  : TProcessEntryPoint;
 
         { Context switch state }
-        SavedStack  : PtrUInt;
+        SavedESP  : PtrUInt;
         SavedExceptAddr: PExceptAddr;
         StackBase   : void;
         StackTop    : PtrUInt;

@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Allocation-free scalar memory operations with native addresses. }
+{
+    Allocation-free scalar memory operations with native addresses.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit memory.raw;
 
 interface

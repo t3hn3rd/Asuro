@@ -15,9 +15,8 @@
 {
     Driver->Storage->driver.storage.fs.flatfs super simple flat filesystem
 
-    @author(Aaron Hance ah@aaronhance.me)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
-
 unit driver.storage.fs.flatfs;
 
 interface
@@ -70,6 +69,8 @@ procedure write_file(volume : PStorage_Volume; fileName : pchar; data : PuInt32;
 procedure read_file(volume : PStorage_Volume; fileName : pchar; data : PuInt32; status : PuInt32);
 
 implementation
+
+uses boot.mgr;
 
 function validate_format(volume : PStorage_Volume; sectors, start : uint32; config : PFSFormatParams) : TError;
 begin
@@ -947,5 +948,8 @@ begin
 
     driver.storage.fs.mgr.register_filesystem(@filesystem);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.fs.flatfs', @init, 'FlatFS Filesystem', 'driver.storage.fs.mgr');
 
 end.

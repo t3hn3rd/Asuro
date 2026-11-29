@@ -12,7 +12,9 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
-{ @author(Aaron Hance <ah@aaronhance.me>) }
+{
+    Register the FAT32 driver and expose its filesystem operations.
+ @author(Aaron Hance <ah@aaronhance.me>) }
 unit driver.storage.fs.fat32;
 
 interface
@@ -25,7 +27,7 @@ procedure init;
 
 implementation
 
-uses
+uses boot.mgr,
     io.syslog,
     core.util,
     driver.storage.fs.fat32.vol,
@@ -69,5 +71,8 @@ begin
     FAT32VolInit(@filesystem);
     driver.storage.fs.mgr.register_filesystem(@filesystem);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.fs.fat32', @init, 'FAT32 Filesystem', 'driver.storage.fs.mgr');
 
 end.

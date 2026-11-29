@@ -11,7 +11,9 @@
 // limitations under the License.
 
 { Shared I/O data contracts without console, driver or runtime dependencies.
-  Types extracted from io.stdio by Kieron Morris. }
+  Types extracted from io.stdio by Kieron Morris.
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit io.types;
 
 interface

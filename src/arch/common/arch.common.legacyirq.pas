@@ -10,7 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-{ Shared PC interrupt-controller programming. Call with interrupts disabled. }
+{
+    Shared PC interrupt-controller programming. Call with interrupts disabled.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit arch.common.legacyirq;
 
 interface

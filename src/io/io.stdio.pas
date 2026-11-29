@@ -21,6 +21,7 @@
     - Halt/resume mechanism for async commands (e.g. PING)
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
+    @author(Aaron Hance <ah@aaronhance.me>)
 }
 unit io.stdio;
 
@@ -97,7 +98,7 @@ procedure UnitTest;
 
 implementation
 
-uses
+uses boot.mgr,
     arch.platform.diagnostics, arch.platform.cpu;
 
 const
@@ -731,5 +732,8 @@ begin
     registerCommand('ECHO', @cmd_echo, 'Echo''s text to the terminal.');
     end;
 
+
+initialization
+    boot.mgr.registerBoot('io.stdio', @init, 'Standard I/O Abstraction', 'memory.heap');
 
 end.

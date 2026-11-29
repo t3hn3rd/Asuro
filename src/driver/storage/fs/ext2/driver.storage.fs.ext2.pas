@@ -12,7 +12,9 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
-{ @author(Aaron Hance <ah@aaronhance.me>) }
+{
+    Register the ext2 driver and expose its filesystem operations.
+ @author(Aaron Hance <ah@aaronhance.me>) }
 unit driver.storage.fs.ext2;
 
 interface
@@ -21,7 +23,7 @@ procedure StartWorker;
 procedure init;
 
 implementation
-uses driver.storage.fs.mgr, driver.storage.vol.mgr,
+uses boot.mgr, driver.storage.fs.mgr, driver.storage.vol.mgr,
      driver.storage.fs.ext2.types, driver.storage.fs.ext2.core,
      driver.storage.fs.ext2.format, memory.heap, core.util, core.strings,
      proc.mgr, proc.types;
@@ -219,5 +221,9 @@ begin
     filesystem.fileSizeCallback:=@FileSize;
     driver.storage.fs.mgr.register_filesystem(@filesystem);
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.fs.ext2', @init, 'Ext2 Filesystem', 'driver.storage.fs.mgr');
+    boot.mgr.registerBoot('driver.storage.ext2.worker', @StartWorker, 'Ext2 I/O Worker', 'proc.mgr*');
 
 end.

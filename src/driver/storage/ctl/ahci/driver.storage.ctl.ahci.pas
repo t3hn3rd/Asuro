@@ -70,7 +70,7 @@ function send_read_capacity(device : PAHCI_Device; sectorCount : puint32; blockS
 
 implementation
 
-uses driver.dma, test.harness, arch.platform.process, arch.platform.diagnostics, io.stdio, core.strings;
+uses boot.mgr, driver.dma, test.harness, arch.platform.process, arch.platform.diagnostics, io.stdio, core.strings;
 
 type
     PControllerSlot = ^PAHCI_Controller;
@@ -223,18 +223,18 @@ begin
             device^.command_list := PHBA_CMD_HEADER(cmd_list_base);
             device^.fis := PHBA_FIS(fis_base);
             device^.command_table := PHBA_CMD_TABLE(cmd_table_base);
-            port^.cmdl_basel := arch.platform.memory.physicalAddress(PtrUInt(cmd_list_base));
-            port^.cmdl_baseu := arch.platform.memory.physicalAddress(PtrUInt(cmd_list_base)) shr 32;
-            port^.fis_basel := arch.platform.memory.physicalAddress(PtrUInt(fis_base));
-            port^.fis_baseu := arch.platform.memory.physicalAddress(PtrUInt(fis_base)) shr 32;
+            port^.cmdl_basel := arch.platform.memory.vtop(PtrUInt(cmd_list_base));
+            port^.cmdl_baseu := arch.platform.memory.vtop(PtrUInt(cmd_list_base)) shr 32;
+            port^.fis_basel := arch.platform.memory.vtop(PtrUInt(fis_base));
+            port^.fis_baseu := arch.platform.memory.vtop(PtrUInt(fis_base)) shr 32;
 
             //set the command table base address and setup command table
             for ii:=0 to 31 do begin
                 //set command header locations
                 command_header := PHBA_CMD_HEADER(PtrUInt(cmd_list_base) + (ii * sizeof(THBA_CMD_HEADER)));
                 command_header^.prdtl := 32;
-                command_header^.cmd_table_base := arch.platform.memory.physicalAddress(PtrUInt(cmd_table_base) + (ii * 4096));
-                command_header^.cmd_table_baseu := arch.platform.memory.physicalAddress(PtrUInt(cmd_table_base) + ii * 4096) shr 32;
+                command_header^.cmd_table_base := arch.platform.memory.vtop(PtrUInt(cmd_table_base) + (ii * 4096));
+                command_header^.cmd_table_baseu := arch.platform.memory.vtop(PtrUInt(cmd_table_base) + ii * 4096) shr 32;
             end;
 
 
@@ -723,7 +723,7 @@ begin
        (bytes > High(PtrUInt) - address) then exit;
     remaining := bytes;
     while remaining > 0 do begin
-        physical := arch.platform.memory.physicalAddress(address);
+        physical := arch.platform.memory.vtop(address);
         if physical = 0 then exit;
         if not dma64 and (physical > $FFFFFFFF) then exit;
         chunk := 4096 - (address and 4095);
@@ -1076,7 +1076,7 @@ begin
         op := PBouncedCommand(device^.pending[0].userdata);
         ok := (pointer(op) <> pointer(@done)) and (op <> nil);
         if ok then ok := (puint8(op^.low)[0] = $57) and
-            (device^.command_table^.prdt[0].dba = physicalAddress(PtrUInt(op^.low))) and
+            (device^.command_table^.prdt[0].dba = vtop(PtrUInt(op^.low))) and
             (device^.command_table^.prdt[0].dbau = 0);
         device^.port^.cmd_issue := 0;
         finish_slots(device, 1, eNone);
@@ -1155,7 +1155,7 @@ begin
     Assert((entries > 0) and (total = $400000), 'PRDs cover the complete transfer');
     Assert(build_prdt(table,aligned-512,1024,entries,true)=eNone,'cross-page transfer accepted');
     Assert((entries=2) and (table^.prdt[0].dbc=511) and (table^.prdt[1].dbc=511),'cross-page segments bounded');
-    Assert(((uint64(table^.prdt[0].dba) or (uint64(table^.prdt[0].dbau) shl 32))=arch.platform.memory.physicalAddress(aligned-512)) and ((uint64(table^.prdt[1].dba) or (uint64(table^.prdt[1].dbau) shl 32))=arch.platform.memory.physicalAddress(aligned)),'each page translated independently');
+    Assert(((uint64(table^.prdt[0].dba) or (uint64(table^.prdt[0].dbau) shl 32))=arch.platform.memory.vtop(aligned-512)) and ((uint64(table^.prdt[1].dba) or (uint64(table^.prdt[1].dbau) shl 32))=arch.platform.memory.vtop(aligned)),'each page translated independently');
     Assert((table^.prdt[0].int=0) and (table^.prdt[1].int=1),'only final PRD interrupts');
     Assert(build_prdt(table,aligned,0,entries,true)=eInvalidArgument,'zero length rejected');
     Assert(build_prdt(table,aligned+1,512,entries,true)=eInvalidArgument,'odd address rejected');
@@ -1228,5 +1228,8 @@ begin
 end;
 procedure cmd_ahcitest(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 begin run_ahci_tests(nil, stdout_buf); end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.ctl.ahci', @init, 'AHCI Controller', 'driver.storage.fs.*');
 
 end.

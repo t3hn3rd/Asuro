@@ -89,7 +89,7 @@ procedure delete_volume(volume : PStorage_Volume);
 
 implementation
 
-uses
+uses boot.mgr,
     driver.storage.vfs,
     proc.mgr,
     proc.types;
@@ -942,5 +942,8 @@ begin
         if driver.storage.vfs.InvalidateVolume(volume) then detach_volume(volume);
     device^.metadataBusy := false;
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.vol.mgr', @init, 'Volume Manager', 'driver.storage.mgr*');
 
 end.

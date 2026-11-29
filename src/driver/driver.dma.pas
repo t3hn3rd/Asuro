@@ -10,6 +10,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+{
+    Allocate DMA buffers and check device addressability.
+
+    @author(Aaron Hance <ah@aaronhance.me>)
+}
 unit driver.dma;
 
 interface
@@ -39,7 +44,7 @@ begin
     if bytes > High(PtrUInt) - address then exit;
     reach32 := dmaDirect;
     while bytes > 0 do begin
-        physical := arch.platform.memory.physicalAddress(address);
+        physical := arch.platform.memory.vtop(address);
         if physical = 0 then begin
             reach32 := dmaInvalid;
             exit;

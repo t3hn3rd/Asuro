@@ -6,11 +6,11 @@ Boot initialization manager providing self-registering, dependency-ordered unit 
 
 Both targets use the same dependency sorter. The i386 kernel calls `boot.mgr.run` from its kernel entry. On x86-64 the kernel registers services and calls `boot.mgr.runChecked` directly before enabling normal process scheduling. A cycle or missing exact dependency makes the checked call return false before any registered callback executes.
 
-Both targets call `boot.services.registerServices` to order console, video, storage, process management, USB, PCI, volume mounting and desktop services. Each target supplies its video setup and process initialization callback. Registration uses static tables so it can run before heap initialization.
+Each subsystem registers its callback and dependency in its own unit initialization section. The boot manager orders these entries by their gates. The architecture startup unit registers its own video backend. Registration uses static tables so it can run before heap initialization.
 
 ## Dependencies
 
-The interface uses built-in system types. The i386 build includes splash progress and generated unit references. The native boot task supplies its platform callbacks.
+The interface uses built-in system types. Both builds include generated unit references and update the splash screen as boot entries run.
 
 ## Constants
 
