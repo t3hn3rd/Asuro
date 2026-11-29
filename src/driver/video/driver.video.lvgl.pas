@@ -1783,7 +1783,7 @@ begin
 end;
 
 { ============================================================
-  LVGL Mutex — recursive, FIFO handoff on the single active CPU
+  LVGL Mutex — recursive, wake all waiters on final release
   ============================================================ }
 const
     LVGL_MTX_MAX_WAITERS = 16;
@@ -1793,7 +1793,6 @@ var
     lvgl_mtx_owner   : pointer = nil;
     lvgl_mtx_depth   : uint32 = 0;
     lvgl_mtx_waiters : array[0..LVGL_MTX_MAX_WAITERS-1] of uint32;
-    lvgl_mtx_head: uint32 = 0;
     lvgl_mtx_nwait   : uint32 = 0;
 
 procedure lvgl_lock;
@@ -1803,14 +1802,6 @@ var
     parked: boolean;
 begin
     cur := proc.mgr.CurrentProcess;
-    irqFlags := arch.platform.cpu.lock;
-    if (lvgl_mtx_locked <> 0) and (lvgl_mtx_owner = pointer(cur)) then begin
-        inc(lvgl_mtx_depth);
-        arch.platform.cpu.unlock(irqFlags);
-        exit;
-    end;
-    arch.platform.cpu.unlock(irqFlags);
-
     while true do begin
         irqFlags := arch.platform.cpu.lock;
         if lvgl_mtx_locked = 0 then begin
@@ -1818,21 +1809,23 @@ begin
             lvgl_mtx_owner := pointer(cur);
             lvgl_mtx_depth := 1;
         end;
-        { Unlock hands ownership directly to the oldest waiting process. }
         if lvgl_mtx_owner = pointer(cur) then begin
             arch.platform.cpu.unlock(irqFlags);
             exit;
         end;
         parked := lvgl_mtx_nwait < LVGL_MTX_MAX_WAITERS;
         if parked then begin
-            lvgl_mtx_waiters[(lvgl_mtx_head + lvgl_mtx_nwait) mod LVGL_MTX_MAX_WAITERS] := cur^.ProcessID;
+            lvgl_mtx_waiters[lvgl_mtx_nwait] := cur^.ProcessID;
             inc(lvgl_mtx_nwait);
             cur^.State := psAwaiting;
         end;
         arch.platform.cpu.unlock(irqFlags);
+            arch.platform.cpu.unlock(irqFlags);
+            exit;
         if parked then
             proc.mgr.proc_await
         else
+            inc(lvgl_mtx_depth);
             proc.mgr.proc_yield;
     end;
 end;
@@ -1854,22 +1847,16 @@ begin
         exit;
     end;
     while lvgl_mtx_nwait <> 0 do begin
-        pid := lvgl_mtx_waiters[lvgl_mtx_head];
-        lvgl_mtx_head := (lvgl_mtx_head + 1) mod LVGL_MTX_MAX_WAITERS;
         dec(lvgl_mtx_nwait);
         next := proc.mgr.findByID(pid);
-        if (next <> nil) and (next^.State = psAwaiting) then begin
-            lvgl_mtx_owner := pointer(next);
-            lvgl_mtx_depth := 1;
+        if (next <> nil) and (next^.State = psAwaiting) then
             next^.State := psReady;
-            arch.platform.cpu.unlock(irqFlags);
-            exit;
-        end;
     end;
     lvgl_mtx_locked := 0;
     lvgl_mtx_owner := nil;
     lvgl_mtx_depth := 0;
     arch.platform.cpu.unlock(irqFlags);
+        pid := lvgl_mtx_waiters[lvgl_mtx_nwait];
 end;
 { ============================================================
   Flush callback — copies LVGL render buffer to driver.video back buffer
