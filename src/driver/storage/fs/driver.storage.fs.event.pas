@@ -2,6 +2,8 @@ unit driver.storage.fs.event;
 
 interface
 
+function DeclareEvent(endpoint, topic : PChar; retained : Boolean) : Boolean;
+function PublishEvent(endpoint, topic : PChar) : Boolean;
 procedure UnitTest;
 
 implementation
@@ -18,6 +20,42 @@ uses
     proc.mgr,
     proc.types,
     test.harness;
+
+function DeclareEvent(endpoint, topic : PChar; retained : Boolean) : Boolean;
+var
+    prefix, path, policy : PChar;
+    handle : TFileHandle;
+begin
+    DeclareEvent := false;
+    prefix := stringConcat(endpoint, '/pub/');
+    if prefix = nil then exit;
+    path := stringConcat(prefix, topic);
+    kfree(void(prefix));
+    if path = nil then exit;
+    handle := OpenFile(path, omCreate, nil);
+    kfree(void(path));
+    if handle = 0 then exit;
+    if retained then policy := 'retained' else policy := 'transient';
+    DeclareEvent := WriteFile(handle, 0, PUInt8(policy), stringSize(policy)) =
+                    stringSize(policy);
+    CloseFile(handle);
+end;
+
+function PublishEvent(endpoint, topic : PChar) : Boolean;
+var
+    path : PChar;
+    handle : TFileHandle;
+begin
+    PublishEvent := false;
+    path := stringConcat(endpoint, '/queue');
+    if path = nil then exit;
+    handle := OpenFile(path, omWrite, nil);
+    kfree(void(path));
+    if handle = 0 then exit;
+    PublishEvent := WriteFile(handle, 0, PUInt8(topic), stringSize(topic)) =
+                    stringSize(topic);
+    CloseFile(handle);
+end;
 
 type
     TEndpointVisitor = procedure(name : PChar; context : Pointer);

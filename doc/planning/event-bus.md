@@ -103,9 +103,33 @@ The `overflow` file stays observable even after the queue drains. Its contents a
 
 ## Registry readiness and live settings
 
-`svc.regd` declares a retained local topic `discoveryComplete` and publishes it once initial discovery finishes. `gfxd` subscribes to `svc.regd:discoveryComplete`. This mirrors the current `WaitReady` outcome, which includes discovery without a usable registry. After consuming it, `gfxd` checks `/cfg` and applies defaults if needed. Mount the bus before registry discovery and let `gfxd` subscribe independently of whether the registry has published. See [registry startup readiness](../src/svc/svc.regd.md#startup-readiness).
+`svc.regd` declares a retained local topic `discoveryComplete` and publishes it once initial discovery finishes, including when the registry is unavailable. `gfxd` subscribes to `svc.regd:discoveryComplete` through the VFS. After consuming it, `gfxd` checks `/cfg` and applies defaults if needed. Mount the bus before registry discovery and let `gfxd` subscribe independently of whether the registry has published. See [registry startup readiness](../src/svc/svc.regd.md#startup-readiness).
 
 `svc.cfgd` declares a transient `<section>.<item>.changed` topic for each configured menu item after registry discovery. A successful Settings Apply queues one event per changed menu item, even when several target keys belong to one control. Direct `/cfg` edits and rejected batches emit no Settings events. The deferred save to disk is independent of these notifications.
+
+## Network publishers
+
+Subscribe to topics as `publisher:topic`. Events carry topic names and may
+be coalesced. Read the VFS for current state when subscribing or after
+receiving a change event.
+
+| Publisher | Topic | Policy | Meaning |
+| --- | --- | --- | --- |
+| `driver.net` | `ready` | Retained | The interface listing is available. |
+| `driver.net` | `net.adapters.changed` | Transient | The interface listing has changed. |
+| `driver.net` | `net.adapter.up`, `net.adapter.down` | Transient | Adapter carrier changed. Read the per-adapter `link` files for current state. |
+| `svc.netd` | `ready` | Retained | Registry and protocol endpoints are available. |
+| `svc.netd` | `net.adapter.selected` | Transient | The service attached to the configured adapter. |
+| `svc.netd` | `net.ipv4.changed` | Transient | The effective address, netmask, gateway, or up state changed. |
+| `svc.dhcpd` | `ready`, `stopped` | Transient | The DHCP worker opened its required endpoints or completed orderly shutdown. |
+| `svc.dhcpd` | `dhcp.lease.acquired`, `dhcp.lease.renewed`, `dhcp.lease.lost` | Transient | The worker's lease update or withdrawal was accepted. Loss includes expiry, NAK, and orderly release. |
+| `svc.dnsd` | `ready` | Retained | The resolver mount and its watches are available. |
+| `svc.dnsd` | `dns.nameservers.changed` | Transient | The effective nameserver list changed. |
+
+The network driver publishes from a scheduled process. Interrupt handlers
+continue to signal the existing VFS carrier and packet watches. A forced
+DHCP worker exit can be observed through the effective IPv4 and DNS state
+changes when its lease session is revoked.
 
 `gfxd` subscribes to `svc.cfgd:display.display-mode.changed` and `svc.cfgd:desktop.background.changed` before reading its initial configuration. It rereads `/cfg` when it receives an update. Topic strings carry no configuration values or commit revision. The GPU driver checks the registry revision around its reads of width, height, and colour depth to avoid mixing values from concurrent commits.
 

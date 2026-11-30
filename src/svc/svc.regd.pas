@@ -13,10 +13,6 @@ const
 
 { Set the value cache budget before the registry mounts. }
 procedure SetCacheBudget(bytes : uint32);
-{ Readiness means the initial scan is complete, even without a database.
-  WaitReady is for scheduled processes. }
-function IsReady : Boolean;
-procedure WaitReady;
 function Revision : uint32;
 type
     PRegistryChange = ^TRegistryChange;
@@ -124,16 +120,6 @@ begin
     if not mounted then Exit;
     Inc(changeVersion);
     if node^.PersistVersion = 0 then node^.PersistVersion := changeVersion;
-end;
-
-function IsReady : Boolean;
-begin
-    Result := scanComplete;
-end;
-
-procedure WaitReady;
-begin
-    while not IsReady do proc.mgr.proc_sleep_ms(10);
 end;
 
 function Revision : uint32;
@@ -792,7 +778,7 @@ end;
 
 function ApplyChanges(changes : PRegistryChange) : Boolean;
 begin
-    Result := IsReady and ApplyChangesTo(root, changes);
+    Result := scanComplete and ApplyChangesTo(root, changes);
 end;
 
 function NodeSize(data : Pointer) : uint32;
@@ -1462,6 +1448,13 @@ begin
     if not PublishDiscovery then DeleteDirectory(EVENT_ENDPOINT, nil);
 end;
 
+procedure CompleteDiscovery;
+begin
+    scanComplete := true;
+    if not PublishDiscovery then
+        io.syslog.logln('registry', 'Could not publish discovery completion.');
+end;
+
 type
     PRegistryListPage = ^TRegistryListPage;
     TRegistryListPage = record
@@ -1859,8 +1852,8 @@ var
 begin
     control := OpenFile(REGISTRY_CONTROL, omReadWrite, nil);
     if control = 0 then begin
-        scanComplete := true;
         io.syslog.logln('registry', 'Could not open registry service control.');
+        CompleteDiscovery;
         exit;
     end;
     bindResource(ctx, rkCustom, @root, @ReleaseRegistryState);
@@ -1872,8 +1865,7 @@ begin
         if mounted then io.syslog.logln('registry', 'Mounted /cfg.')
         else io.syslog.logln('registry', 'Could not mount /cfg.');
     end;
-    scanComplete := True;
-    if not PublishDiscovery then io.syslog.logln('registry', 'Could not publish discovery completion.');
+    CompleteDiscovery;
     savedVersion := 1;
     RegistryPump(ctx, control, savedVersion);
     if ctx^.PendingMsg = smTerminate then DeleteDirectory(EVENT_ENDPOINT, nil);
@@ -1891,7 +1883,7 @@ procedure Init;
 begin
     if proc.mgr.create('regd', @RegistryMain, nil, 2) = nil then begin
         io.syslog.logln('registry', 'Could not start registry loader.');
-        scanComplete := True;
+        CompleteDiscovery;
     end;
 end;
 

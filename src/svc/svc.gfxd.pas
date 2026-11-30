@@ -59,7 +59,7 @@ const
     ENDPOINT = '/dev/event/svc.gfxd';
 begin
     if CreateDirectory(ENDPOINT, nil) <> eNone then exit;
-    if WaitRegistryDiscovery(ENDPOINT, ChangeDeadlineAfter(1000)) then
+    if WaitRegistryDiscovery(ENDPOINT, 0) then
         io.syslog.logln('gfxd', 'Received registry discovery event.');
 end;
 

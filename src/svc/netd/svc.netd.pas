@@ -13,6 +13,7 @@ uses
     driver.net.types,
     driver.net.config,
     driver.net.util,
+    driver.storage.fs.event,
     driver.storage.fs.registry,
     driver.storage.types,
     driver.storage.vfs,
@@ -53,6 +54,7 @@ var
     dhcpDesired, dhcpStart, dhcpStopping, leaseOpen :   Boolean;
     leaseToken, restartToken, nameserverToken :   uint8;
     nameserverRevision :   uint64;
+    ipv4Changed : Boolean;
     leaseNameservers :   array[0..DHCP_MAX_NAMESERVERS * 16] of Char;
 
 function LockNetwork : uint32;
@@ -179,8 +181,13 @@ procedure SetIPv4(var frame : TNetworkFrame; up : Boolean);
 var 
     index :   uint32;
 begin
+    if ipv4Config.UP <> up then ipv4Changed := true;
     for index := 0 to 3 do
         begin
+            if (ipv4Config.Address[index] <> Ord(frame[2 + index])) or
+               (ipv4Config.Netmask[index] <> Ord(frame[6 + index])) or
+               (ipv4Config.Gateway[index] <> Ord(frame[10 + index])) then
+                ipv4Changed := true;
             ipv4Config.Address[index] := Ord(frame[2 + index]);
             ipv4Config.Netmask[index] := Ord(frame[6 + index]);
             ipv4Config.Gateway[index] := Ord(frame[10 + index]);
@@ -215,9 +222,24 @@ begin
 end;
 
 procedure WithdrawLease;
+var
+    frame : TNetworkFrame;
 begin
-    memset(uint32(@ipv4Config), 0, SizeOf(ipv4Config));
+    memset(uint32(@frame[0]), 0, SizeOf(frame));
+    SetIPv4(frame, false);
     SetLeaseNameservers(nil, 0);
+end;
+
+procedure PublishIPv4Change;
+var
+    flags : uint32;
+    changed : Boolean;
+begin
+    flags := LockNetwork;
+    changed := ipv4Changed;
+    ipv4Changed := false;
+    UnlockNetwork(flags);
+    if changed then PublishEvent(ENDPOINT, 'net.ipv4.changed');
 end;
 
 procedure ApplyIPv4(var frame : TNetworkFrame);
@@ -570,6 +592,8 @@ begin
     if GetChangeRevision(transmit, csObject, watches[3].Revision) <> eNone then exit;
     carrier := CarrierUp(link);
     ApplyNetwork(registry, control, carrier);
+    PublishEvent(ENDPOINT, 'net.adapter.selected');
+    PublishIPv4Change;
     lastTick := Counters.c32;
     deadline := ChangeDeadlineAfter(TIMER_INTERVAL_MS);
     while context^.PendingMsg <> smTerminate do begin
@@ -599,6 +623,7 @@ begin
             if count <> 0 then ethernet.ReceiveFrame(@frame[0], uint16(count));
         end;
         SuperviseDHCP;
+        PublishIPv4Change;
     end;
 end;
 
@@ -611,9 +636,20 @@ var
     missing : Boolean;
 begin
     if CreateDirectory(ENDPOINT, nil) <> eNone then exit;
+    if not (DeclareEvent(ENDPOINT, 'ready', true) and
+            DeclareEvent(ENDPOINT, 'net.adapter.selected', false) and
+            DeclareEvent(ENDPOINT, 'net.ipv4.changed', false)) then
+        io.syslog.logln('netd', 'Could not declare network events.');
     if WaitRegistryDiscovery(ENDPOINT, 0) then begin
         registry := OpenDirectory('/cfg', nil);
         if registry <> 0 then begin
+            if (PathValid('/dev/net/protocol/arp') = pvDirectory) and
+               (PathValid('/dev/net/protocol/ipv4') = pvDirectory) and
+               (PathValid('/dev/net/protocol/icmp') = pvDirectory) and
+               (PathValid('/dev/net/protocol/tcp') = pvDirectory) and
+               (PathValid('/dev/net/protocol/udp') = pvDirectory) and
+               (PathValid(DHCP_CONTROL) = pvDirectory) then
+                PublishEvent(ENDPOINT, 'ready');
             missing := false;
             while context^.PendingMsg <> smTerminate do begin
                 if GetChangeRevision(registry, csSubtree, revision) <> eNone then break;
@@ -627,6 +663,7 @@ begin
                         RunNetworkLoop(context, adapter, registry, control, receive, link, transmit);
                     end;
                     DisableNetwork(control);
+                    PublishIPv4Change;
                     if transmit <> 0 then CloseFile(transmit);
                     if link <> 0 then CloseFile(link);
                     if receive <> 0 then CloseFile(receive);

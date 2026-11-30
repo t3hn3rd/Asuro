@@ -20,6 +20,9 @@ uses
     driver.net.types,
     driver.storage.vfs;
 
+const
+    DHCP_EVENT_ENDPOINT = '/dev/event/svc.dhcpd';
+
 procedure Init(transmit, settings : TFileHandle; const mac : TMACAddress);
 procedure Receive(recordData : PUInt8; length : uint32; now : uint64);
 procedure Tick(now : uint64);
@@ -32,6 +35,7 @@ uses
     core.rand,
     core.util,
     driver.net.util,
+    driver.storage.fs.event,
     io.syslog;
 
 const
@@ -187,6 +191,12 @@ begin
     PublishLease := WriteFile(settingsHandle, 0, @recordData[0], length) = length;
 end;
 
+procedure ClearLease;
+begin
+    if PublishLease(false) and leased then
+        PublishEvent(DHCP_EVENT_ENDPOINT, 'dhcp.lease.lost');
+end;
+
 procedure StartDiscovery(now : uint64);
 begin
     transaction := rand32;
@@ -233,7 +243,7 @@ begin
     if not (phase in [dpRequest, dpRenew, dpRebind]) then exit;
     if (phase <> dpRebind) and not IPEqual(@reply.Server[0], @server[0]) then exit;
     if reply.MessageType = NAK then begin
-        PublishLease(false);
+        ClearLease;
         StartDiscovery(now);
         exit;
     end;
@@ -247,6 +257,8 @@ begin
         nameservers := reply.Nameservers;
     end;
     if not PublishLease(true) then exit;
+    if leased then PublishEvent(DHCP_EVENT_ENDPOINT, 'dhcp.lease.renewed')
+    else PublishEvent(DHCP_EVENT_ENDPOINT, 'dhcp.lease.acquired');
     leased := true;
     phase := dpBound;
     expireAt := now + uint64(reply.Lifetime) * CLOCK_HZ;
@@ -261,7 +273,7 @@ end;
 procedure Tick(now : uint64);
 begin
     if leased and (now >= expireAt) then begin
-        PublishLease(false);
+        ClearLease;
         StartDiscovery(now);
     end else if (phase = dpBound) and (now >= renewAt) then begin
         phase := dpRenew;
@@ -294,7 +306,7 @@ procedure Release;
 begin
     if leased then begin
         SendMessage(RELEASE_MESSAGE);
-        PublishLease(false);
+        ClearLease;
         leased := false;
     end;
 end;

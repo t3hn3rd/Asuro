@@ -267,6 +267,7 @@ nav:
       - DHCP Client: src/app/app.dhclient.md
       - Disk Commands: src/app/app.diskcmd.md
       - Disk Utility: src/app/app.diskutil.md
+      - Events: src/app/app.events.md
       - Text Editor: src/app/app.edit.md
       - File Picker: src/app/app.filepicker.md
       - Init I/O: src/app/app.inio.md
@@ -275,6 +276,7 @@ nav:
       - Notepad: src/app/app.notepad.md
       - Partition Commands: src/app/app.partcmd.md
       - Ping: src/app/app.ping.md
+      - Registry: src/app/app.registry.md
       - TCP Commands: src/app/app.tcp.md
       - Network Information: src/app/app.netinfo.md
       - Set Resolution: src/app/app.setres.md
@@ -313,6 +315,7 @@ nav:
     - Tracer: planning/tracer.md
     - VFS: planning/vfs.md
     - VFS Event Bus: planning/event-bus.md
+    - Executable Namespace and Service Boot: planning/executable-services.md
     - WASM: planning/wasm.md
     - JSON: planning/json.md
     - WebGPU: planning/webgpu.md

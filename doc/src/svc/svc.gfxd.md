@@ -24,7 +24,7 @@ A timer hook (`tick`) increments `CURRENT_TICK` on every timer interrupt. The re
 
 ## Boot Registration
 
-Registered with `boot.mgr` as `svc.gfxd` after the registry worker is created. The render process waits for registry discovery before reading display settings.
+Registered with `boot.mgr` as `svc.gfxd` after the registry worker is created. The render process waits for the retained registry discovery event through the VFS before reading display settings. If the registry is unavailable after the scan, the desktop starts with its defaults.
 
 ## Live settings
 

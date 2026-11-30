@@ -38,6 +38,8 @@ uses
     driver.hid.keyboard,
     app.tasks,
     app.settings,
+    app.events,
+    app.registry,
     driver.storage.vfs,
     driver.storage.types,
     core.fmt.targa,
@@ -1050,6 +1052,8 @@ begin
     registerProgram('System Information', @openSysInfo);
     registerProgram('Tasks', @openTasks);
     registerProgram('Settings', @app.settings.Launch);
+    registerProgram('Events', @app.events.Launch);
+    registerProgram('Registry', @app.registry.Launch);
 
     { Register for resolution-change notifications from GPU framework }
     driver.video.gpu.registerModeChangeCallback(@desktopModeChanged);

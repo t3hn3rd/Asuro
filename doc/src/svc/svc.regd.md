@@ -114,16 +114,11 @@ the service keeps it intact and disables disk saves for that session.
 
 ## Startup readiness
 
-A scheduled process can call `svc.regd.WaitReady` before reading
-`/cfg`, or use `IsReady` to check without waiting. Readiness means the
-initial discovery completed, including when no database was found. A
-boot-manager dependency on `svc.regd` orders worker creation only.
-
-The registry worker publishes the retained event `svc.regd:discoveryComplete`
-through `/dev/event` when discovery finishes. If no persistence worker is
-needed, it remains suspended so late subscribers can still receive the event.
-The graphics service subscribes while the splash is visible and falls back
-to `WaitReady` if it cannot receive the event promptly.
+A boot-manager dependency on `svc.regd` orders worker creation only.
+Consumers wait for the retained `svc.regd:discoveryComplete` event through
+`/dev/event` before reading `/cfg`. Discovery completion includes cases
+where the registry could not be loaded. The graphics service waits for
+this event while the splash is visible.
 The GPU reads the mode from `/cfg/asuro/driver/video/gpu` and tries the
 available drivers in priority order, just as it does for `SETRES`.
 `resolution/width.u32` and `resolution/height.u32` are UINT32 values,

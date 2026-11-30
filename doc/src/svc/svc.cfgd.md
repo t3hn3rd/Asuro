@@ -134,7 +134,12 @@ description without regard to case.
 | Item | `description` | Text | Optional help text. |
 | Item | `order` | UInt32 | Optional sort order. |
 | Item | `control` | Text | Required. Use a control from the table below. |
-| Item | `target` | Text | Required for single-value controls. Also used by inline dropdowns with a shared target. |
+| Item | `target` | Text | Required for single-value controls and string-row dropdowns. Also used by inline dropdowns with a shared target. |
+| Item | `status-source` | Text | Optional absolute VFS path. Settings reads up to 256 bytes of text and displays it beside the title, refreshing while the entry is displayed. |
+| Item | `disabled-when` | Map | Optional map with an `item` text field naming a toggle in the same section and a `value` Boolean field. The control is disabled when the toggle's current edit matches that Boolean. |
+
+Disabled controls retain their saved values and any open drafts. Apply
+skips disabled drafts until the control is enabled again.
 
 Sections, items and inline choices sort by ascending `order`, then by ID.
 Entries that omit `order` use the maximum UInt32 sort value.
@@ -298,7 +303,7 @@ An `IntegerTarget` is a `TypedTarget` ending in one of `.u8`, `.u16`,
 | Map | Key | Type | Rule |
 | --- | --- | --- | --- |
 | `choices-source` | `source` | Text | Required absolute VFS path to the file. |
-| `choices-source` | `format` | Text | Required format identifier. The first format is `integer-rows-v1`. |
+| `choices-source` | `format` | Text | Required format identifier. Use `integer-rows-v1` or `string-rows-v1`. |
 | `choices-source` | `label` | Text | Required single-line template. Each `{column-id}` refers to a key in `columns`. |
 | `choices-source` | `columns` | Map | Required nonempty map of column IDs to definitions. |
 | Column | `index` | UInt32 | Required zero-based field position. Indexes must be unique and contiguous from zero. |
@@ -312,6 +317,13 @@ malformed rows and preserves source order for valid rows. Source files
 are limited to 64 KiB and definitions to 256 columns. The expanded label
 must fit within 4096 bytes. An invalid source definition or a source with
 no valid rows leaves the dropdown unavailable.
+
+`string-rows-v1` uses two whitespace-separated text fields per line.
+Settings displays the first field and stores the second in the item's
+existing `.txt` target. The source map supplies `source` and `format`.
+Settings skips malformed rows and preserves source order. The Network
+adapter uses `/dev/net/interfaces` as its source and
+`/cfg/asuro/net/interface.txt` as its target.
 
 The GPU framework publishes `/dev/video/gpu/modes` after driver probing.
 It lists distinct resolution and colour depth combinations that the

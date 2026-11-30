@@ -44,9 +44,12 @@ uses
     core.ds.lists,
     core.strings,
     core.util,
+    driver.storage.fs.event,
     driver.storage.types,
     driver.storage.vfs,
-    memory.heap;
+    memory.heap,
+    proc.mgr,
+    proc.types;
 
 const
     NET_CONTROL_SIZE = 14;
@@ -56,6 +59,7 @@ const
     HEX_DIGITS = '0123456789abcdef';
     RX_QUEUE_CAPACITY = 32;
     MAX_ETHERNET_FRAME = 1514;
+    EVENT_ENDPOINT = '/dev/event/driver.net';
 
 type
     PRxFrame = ^TRxFrame;
@@ -77,6 +81,8 @@ type
         rxHead, rxCount, rxQueuedTotal, rxDroppedTotal, rxReadTotal : uint32;
         txToken, macToken, configToken : uint8;
         txRevision, carrierRevision : uint64;
+        publishedCarrierRevision : uint64;
+        announced : Boolean;
     end;
 
 var
@@ -519,10 +525,67 @@ begin
     adapter^.Mounted := true;
 end;
 
+procedure PublishCarrier(up : Boolean);
+begin
+    if up then PublishEvent(EVENT_ENDPOINT, 'net.adapter.up')
+    else PublishEvent(EVENT_ENDPOINT, 'net.adapter.down');
+end;
+
+procedure PublishAdapterEvents(context : PProcessContext);
+var
+    adapter : PAdapter;
+    flags : uint32;
+    revision, changes : uint64;
+    up, listed : Boolean;
+begin
+    if CreateDirectory(EVENT_ENDPOINT, nil) <> eNone then exit;
+    if not (DeclareEvent(EVENT_ENDPOINT, 'ready', true) and
+            DeclareEvent(EVENT_ENDPOINT, 'net.adapters.changed', false) and
+            DeclareEvent(EVENT_ENDPOINT, 'net.adapter.up', false) and
+            DeclareEvent(EVENT_ENDPOINT, 'net.adapter.down', false)) then begin
+        io.syslog.logln('net', 'Could not declare adapter events.');
+        exit;
+    end;
+    PublishEvent(EVENT_ENDPOINT, 'ready');
+    while not (context^.PendingMsg in [smTerminate, smKill]) do begin
+        listed := false;
+        adapter := adapters;
+        while adapter <> nil do begin
+            if adapter^.Mounted then begin
+                if not adapter^.announced then begin
+                    adapter^.announced := true;
+                    listed := true;
+                end;
+                asm
+                    pushfd
+                    cli
+                    pop flags
+                end;
+                revision := adapter^.carrierRevision;
+                up := adapter^.carrierUp;
+                asm
+                    push flags
+                    popfd
+                end;
+                changes := revision - adapter^.publishedCarrierRevision;
+                adapter^.publishedCarrierRevision := revision;
+                { Coalesce bursts but preserve the final carrier direction. }
+                if changes > 1 then PublishCarrier(not up);
+                if changes <> 0 then PublishCarrier(up);
+            end;
+            adapter := adapter^.Next;
+        end;
+        if listed then PublishEvent(EVENT_ENDPOINT, 'net.adapters.changed');
+        proc_sleep_ms(25);
+    end;
+    DeleteDirectory(EVENT_ENDPOINT, nil);
+end;
+
 procedure init;
 var
     ops : TVFSDeviceOps;
     adapter : PAdapter;
+    listReady : Boolean;
 begin
     if newVirtualDirectory('/dev/net') <> eNone then
         if PathValid('/dev/net') <> pvDirectory then exit;
@@ -531,7 +594,8 @@ begin
     ops.Read := @ReadInterfaces;
     ops.Write := nil;
     ops.Size := @InterfacesSize;
-    if RegisterDevice('/dev/net/interfaces', @ops, nil) <> eNone then
+    listReady := RegisterDevice('/dev/net/interfaces', @ops, nil) = eNone;
+    if not listReady then
         io.syslog.logln('net', 'Could not expose the interface list.');
     namespaceReady := true;
     adapter := adapters;
@@ -539,6 +603,9 @@ begin
         MountLink(adapter);
         adapter := adapter^.Next;
     end;
+    if listReady then
+        if proc.mgr.create('net-events', @PublishAdapterEvents, nil, 2) = nil then
+            io.syslog.logln('net', 'Could not start adapter event publisher.');
 end;
 
 initialization

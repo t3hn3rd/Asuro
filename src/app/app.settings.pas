@@ -32,6 +32,7 @@ const
     MAX_FIELD_BYTES = 4096;
     MAX_SOURCE_BYTES = 64 * 1024;
     MAX_SOURCE_COLUMNS = 256;
+    MAX_STATUS_BYTES = 256;
 
 type
     TControl = (scUnavailable, scDropdown, scToggle, scText, scFile, scSlider);
@@ -41,11 +42,15 @@ type
         Next, Children : PEntry;
         Path, ID, LabelText, Description, Current : PChar;
         Target, Draft : PChar;
+        StatusSource, DisabledBy : PChar;
+        DisableValue : uint8;
+        DisableToggle : PEntry;
         Length, Order : uint32;
         Control : TControl;
         OriginalChoice, SelectedChoice : PEntry;
         OriginalNumber, Number, Minimum, Maximum, Step : sint32;
         Button, ValueLabel : Plv_obj;
+        Widget, StatusText : Plv_obj;
     end;
 
     PSourceColumns = ^TSourceColumns;
@@ -281,6 +286,8 @@ begin
         if entry^.Current <> nil then kfree(void(entry^.Current));
         if entry^.Target <> nil then kfree(void(entry^.Target));
         if entry^.Draft <> nil then kfree(void(entry^.Draft));
+        if entry^.StatusSource <> nil then kfree(void(entry^.StatusSource));
+        if entry^.DisabledBy <> nil then kfree(void(entry^.DisabledBy));
         kfree(void(entry));
         entry := next;
     end;
@@ -616,6 +623,47 @@ begin
     else FreeEntries(choice);
 end;
 
+function ParseStringChoice(row, target : PChar) : PEntry;
+var
+    labelText, value : PChar;
+    choice, change : PEntry;
+begin
+    ParseStringChoice := nil;
+    while row^ in [' ', #9] do Inc(row);
+    labelText := row;
+    while not (row^ in [#0, ' ', #9, #13]) do Inc(row);
+    if (row = labelText) or not (row^ in [' ', #9]) then exit;
+    row^ := #0;
+    Inc(row);
+    while row^ in [' ', #9] do Inc(row);
+    value := row;
+    while not (row^ in [#0, ' ', #9, #13]) do Inc(row);
+    if (row = value) or (uint32(row) - uint32(value) > MAX_FIELD_BYTES) or
+       (stringSize(labelText) > MAX_FIELD_BYTES) then exit;
+    if row^ <> #0 then begin
+        row^ := #0;
+        Inc(row);
+        while row^ in [' ', #9, #13] do Inc(row);
+        if row^ <> #0 then exit;
+    end;
+    choice := PEntry(kalloc(SizeOf(TEntry)));
+    if choice = nil then exit;
+    change := PEntry(kalloc(SizeOf(TEntry)));
+    choice^.Children := change;
+    if change <> nil then begin
+        choice^.LabelText := stringCopy(labelText);
+        change^.Target := stringCopy(target);
+        change^.Current := stringCopy(value);
+        change^.Length := stringSize(value);
+        if (choice^.LabelText <> nil) and (change^.Target <> nil) and
+           (change^.Current <> nil) then begin
+            ParseStringChoice := choice;
+            exit;
+        end;
+    end;
+    FreeEntries(choice);
+end;
+
 procedure LoadSourceRows(item : PEntry; data, template : PChar;
                          columns : PSourceColumns; count : uint32);
 var
@@ -634,7 +682,8 @@ begin
             Inc(cursor);
         end;
 
-        choice := ParseSourceRow(row, template, columns, count);
+        if columns = nil then choice := ParseStringChoice(row, item^.Target)
+        else choice := ParseSourceRow(row, template, columns, count);
         if choice = nil then continue;
         if last = nil then item^.Children := choice
         else last^.Next := choice;
@@ -650,9 +699,11 @@ var
     list, column : PEntry;
     columns : PSourceColumns;
     count, length : uint32;
+    stringRows : Boolean;
 begin
     format := ReadField(base, 'format.txt');
-    if not stringEquals(format, 'integer-rows-v1') then begin
+    stringRows := stringEquals(format, 'string-rows-v1');
+    if not stringRows and not stringEquals(format, 'integer-rows-v1') then begin
         kfree(void(format));
         exit;
     end;
@@ -664,6 +715,17 @@ begin
         data := ReadLimitedValue(path, MAX_SOURCE_BYTES, length);
     kfree(void(path));
     if data = nil then exit;
+
+    if stringRows then begin
+        if stringStartsWith(item^.Target, '/cfg/') and
+           stringEndsWith(item^.Target, '.txt') and (stringSize(data) = length) then begin
+            path := ReadValue(item^.Target, length);
+            if path <> nil then LoadSourceRows(item, data, nil, nil, 0);
+            kfree(void(path));
+        end;
+        kfree(void(data));
+        exit;
+    end;
 
     template := ReadField(base, 'label.txt');
     path := JoinPath(base, 'columns');
@@ -741,8 +803,22 @@ end;
 
 procedure ReadItem(item : PEntry);
 var
-    control : PChar;
+    control, condition, bytes : PChar;
+    length : uint32;
 begin
+    item^.StatusSource := ReadField(item^.Path, 'status-source.txt');
+    condition := ReadField(item^.Path, 'disabled-when/item.txt');
+    if condition <> nil then begin
+        control := JoinPath(item^.Path, 'disabled-when/value.bool');
+        bytes := ReadValue(control, length);
+        kfree(void(control));
+        if (bytes <> nil) and (length = 1) and (Ord(bytes^) <= 1) then begin
+            item^.DisableValue := Ord(bytes^);
+            item^.DisabledBy := condition;
+        end else
+            kfree(void(condition));
+        kfree(void(bytes));
+    end;
     control := ReadField(item^.Path, 'control.txt');
     item^.Target := ReadField(item^.Path, 'target.txt');
     if stringEquals(control, 'dropdown') then
@@ -780,7 +856,7 @@ end;
 
 function LoadSections : PEntry;
 var
-    section, item : PEntry;
+    section, item, toggle : PEntry;
     path : PChar;
 begin
     LoadSections := ListDirectories(SETTINGS_ROOT);
@@ -792,6 +868,21 @@ begin
         item := section^.Children;
         while item <> nil do begin
             ReadItem(item);
+            item := item^.Next;
+        end;
+        item := section^.Children;
+        while item <> nil do begin
+            if item^.DisabledBy <> nil then begin
+                toggle := section^.Children;
+                while toggle <> nil do begin
+                    if (toggle <> item) and (toggle^.Control = scToggle) and
+                       stringEquals(toggle^.ID, item^.DisabledBy) then begin
+                        item^.DisableToggle := toggle;
+                        break;
+                    end;
+                    toggle := toggle^.Next;
+                end;
+            end;
             item := item^.Next;
         end;
         section := section^.Next;
@@ -830,6 +921,30 @@ begin
         ItemMatches := stringContainsCI(item^.Description, query);
 end;
 
+function IsDisabled(item : PEntry) : Boolean;
+begin
+    IsDisabled := (item^.DisableToggle <> nil) and
+                  (item^.DisableToggle^.Number = item^.DisableValue);
+end;
+
+procedure UpdateDisabledControls;
+var
+    section, item : PEntry;
+begin
+    section := sections;
+    while section <> nil do begin
+        item := section^.Children;
+        while item <> nil do begin
+            if (item^.Widget <> nil) and (item^.DisableToggle <> nil) then begin
+                if IsDisabled(item) then lv_obj_add_state(item^.Widget, LV_STATE_DISABLED)
+                else lv_obj_remove_state(item^.Widget, LV_STATE_DISABLED);
+            end;
+            item := item^.Next;
+        end;
+        section := section^.Next;
+    end;
+end;
+
 function IsDirty(item : PEntry) : Boolean;
 begin
     IsDirty := false;
@@ -848,7 +963,7 @@ begin
     while section <> nil do begin
         item := section^.Children;
         while item <> nil do begin
-            if IsDirty(item) then begin
+            if IsDirty(item) and not IsDisabled(item) then begin
                 lv_obj_remove_state(applyButton, LV_STATE_DISABLED);
                 lv_label_set_text(statusLabel, 'Unapplied changes');
                 exit;
@@ -913,7 +1028,11 @@ begin
                 SetDraft(item, lv_textarea_get_text(widget));
                 exit;
             end;
-        scToggle: item^.Number := Ord(lv_obj_has_state(widget, LV_STATE_CHECKED));
+        scToggle:
+            begin
+                item^.Number := Ord(lv_obj_has_state(widget, LV_STATE_CHECKED));
+                UpdateDisabledControls;
+            end;
         scSlider:
             begin
                 value := lv_slider_get_value(widget);
@@ -1004,7 +1123,7 @@ end;
 
 procedure ShowItem(item : PEntry);
 var
-    card, widget : Plv_obj;
+    card, widget, header, title : Plv_obj;
 begin
     card := CreateColumn(results);
     lv_obj_set_size(card, lv_pct(100), LV_SIZE_CONTENT);
@@ -1013,7 +1132,24 @@ begin
     lv_obj_set_style_radius(card, 8, 0);
     lv_obj_set_style_bg_color(card, lv_color_hex($273043), 0);
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    AddLabel(card, EntryLabel(item), $E9EDF7);
+    if stringStartsWith(item^.StatusSource, '/') then begin
+        header := lv_obj_create(card);
+        lv_obj_remove_style_all(header);
+        lv_obj_remove_flag(header, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(header, lv_pct(100), LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(header, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(header, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                              LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+        lv_obj_set_style_pad_column(header, 8, 0);
+        title := AddLabel(header, EntryLabel(item), $E9EDF7);
+        lv_obj_set_width(title, 0);
+        lv_obj_set_flex_grow(title, 1);
+        item^.StatusText := AddLabel(header, '', $A4AFC4);
+        lv_obj_set_width(item^.StatusText, LV_SIZE_CONTENT);
+        lv_obj_set_style_max_width(item^.StatusText, lv_pct(45), 0);
+        lv_obj_set_style_text_align(item^.StatusText, LV_TEXT_ALIGN_RIGHT, 0);
+    end else
+        AddLabel(card, EntryLabel(item), $E9EDF7);
     if item^.Description <> nil then AddLabel(card, item^.Description, $A4AFC4);
 
     case item^.Control of
@@ -1040,6 +1176,7 @@ begin
             begin
                 AddLabel(card, EditText(item), $BCCBE7);
                 widget := AddButton(card, 'Browse');
+                item^.Widget := widget;
                 lv_obj_add_event_cb(widget, @BrowseFile, LV_EVENT_CLICKED, item);
                 exit;
             end;
@@ -1057,6 +1194,7 @@ begin
         AddLabel(card, 'Unavailable', $BCCBE7);
         exit;
     end;
+    item^.Widget := widget;
     lv_group_add_obj(lvgl_get_kb_group, widget);
     lv_obj_add_event_cb(widget, @ControlChanged, LV_EVENT_VALUE_CHANGED, item);
 end;
@@ -1131,7 +1269,7 @@ begin
     while section <> nil do begin
         item := section^.Children;
         while item <> nil do begin
-            if IsDirty(item) then begin
+            if IsDirty(item) and not IsDisabled(item) then begin
                 if stringSize(item^.Draft) > MAX_FIELD_BYTES then tooLong := true
                 else CollectChanges(item, changes);
             end;
@@ -1158,13 +1296,15 @@ begin
     while section <> nil do begin
         item := section^.Children;
         while item <> nil do begin
-            if IsDirty(item) then PostApplied(section^.ID, item^.ID);
-            item^.OriginalChoice := item^.SelectedChoice;
-            item^.OriginalNumber := item^.Number;
-            if item^.Draft <> nil then begin
-                kfree(void(item^.Current));
-                item^.Current := item^.Draft;
-                item^.Draft := nil;
+            if IsDirty(item) and not IsDisabled(item) then begin
+                PostApplied(section^.ID, item^.ID);
+                item^.OriginalChoice := item^.SelectedChoice;
+                item^.OriginalNumber := item^.Number;
+                if item^.Draft <> nil then begin
+                    kfree(void(item^.Current));
+                    item^.Current := item^.Draft;
+                    item^.Draft := nil;
+                end;
             end;
             item := item^.Next;
         end;
@@ -1187,6 +1327,12 @@ begin
     shown := false;
     section := sections;
     while section <> nil do begin
+        item := section^.Children;
+        while item <> nil do begin
+            item^.Widget := nil;
+            item^.StatusText := nil;
+            item := item^.Next;
+        end;
         if (selectedSection = nil) or (selectedSection = section) then begin
             heading := false;
             item := section^.Children;
@@ -1208,6 +1354,7 @@ begin
         end;
         section := section^.Next;
     end;
+    UpdateDisabledControls;
     if sections = nil then AddLabel(results, 'No settings are registered.', $A4AFC4)
     else if not shown then AddLabel(results, 'No settings match your search.', $A4AFC4);
     lv_obj_scroll_to_y(results, 0, LV_ANIM_OFF);
@@ -1320,6 +1467,53 @@ begin
     lv_group_focus_obj(searchBox);
 end;
 
+procedure RefreshStatus(owner : uint32);
+var
+    section, item : PEntry;
+    path : PChar;
+    handle : TFileHandle;
+    bytes : array[0..MAX_STATUS_BYTES] of Char;
+    length : uint32;
+begin
+    lvgl_lock;
+    section := sections;
+    while (windowOwner = owner) and (section <> nil) do begin
+        item := section^.Children;
+        while item <> nil do begin
+            if item^.StatusText <> nil then begin
+                path := stringCopy(item^.StatusSource);
+                lvgl_unlock;
+                length := 0;
+                if path <> nil then begin
+                    handle := OpenFile(path, omRead, nil);
+                    if handle <> 0 then begin
+                        length := ReadFile(handle, 0, PUInt8(@bytes[0]), SizeOf(bytes));
+                        CloseFile(handle);
+                    end;
+                    kfree(void(path));
+                end;
+                if length > MAX_STATUS_BYTES then length := 0;
+                while (length > 0) and (bytes[length - 1] in [#10, #13]) do
+                    Dec(length);
+                bytes[length] := #0;
+                if stringSize(@bytes[0]) <> length then bytes[0] := #0;
+
+                lvgl_lock;
+                if windowOwner <> owner then begin
+                    lvgl_unlock;
+                    exit;
+                end;
+                if (item^.StatusText <> nil) and
+                   not stringEquals(lv_label_get_text(item^.StatusText), @bytes[0]) then
+                    lv_label_set_text(item^.StatusText, @bytes[0]);
+            end;
+            item := item^.Next;
+        end;
+        section := section^.Next;
+    end;
+    lvgl_unlock;
+end;
+
 function SettingsMilliseconds(ticks : uint32) : uint32;
 begin
     SettingsMilliseconds := uint32(uint64(ticks) * PIT_DIVISOR * 1000 div PIT_INPUT_HZ);
@@ -1383,7 +1577,10 @@ begin
     io.syslog.writeint(SettingsMilliseconds(Counters.c32 - loadedAt));
     io.syslog.writestringln(' ms');
 
-    while windowOwner = pid do proc.mgr.proc_sleep_ms(25);
+    while windowOwner = pid do begin
+        RefreshStatus(pid);
+        proc.mgr.proc_sleep_ms(500);
+    end;
     proc.mgr.proc_exit(0);
 end;
 

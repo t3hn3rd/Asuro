@@ -14,6 +14,7 @@ uses
     core.strings,
     driver.net.types,
     driver.net.config,
+    driver.storage.fs.event,
     driver.storage.types,
     driver.storage.vfs,
     io.syslog,
@@ -65,6 +66,7 @@ var
     action, receive, transmit, settings : TFileHandle;
     port : PChar;
     mac : TMACAddress;
+    events : Boolean;
 begin
     if not ReadMAC(mac) then exit;
     settings := OpenFile('/dev/net/protocol/dhcp/lease', omWrite, nil);
@@ -80,14 +82,28 @@ begin
         end;
         CloseFile(action);
     end;
+    events := false;
     if (receive <> 0) and (transmit <> 0) then begin
+        events := CreateDirectory(DHCP_EVENT_ENDPOINT, nil) = eNone;
+        if events then
+            if not (DeclareEvent(DHCP_EVENT_ENDPOINT, 'ready', false) and
+                    DeclareEvent(DHCP_EVENT_ENDPOINT, 'stopped', false) and
+                    DeclareEvent(DHCP_EVENT_ENDPOINT, 'dhcp.lease.acquired', false) and
+                    DeclareEvent(DHCP_EVENT_ENDPOINT, 'dhcp.lease.renewed', false) and
+                    DeclareEvent(DHCP_EVENT_ENDPOINT, 'dhcp.lease.lost', false)) then
+                io.syslog.logln('dhcpd', 'Could not declare DHCP events.');
         svc.dhcpd.proto.Init(transmit, settings, mac);
+        if events then PublishEvent(DHCP_EVENT_ENDPOINT, 'ready');
         Run(context, receive);
         svc.dhcpd.proto.Release;
     end else io.syslog.logln('dhcpd', 'Could not open UDP port 68.');
     if receive <> 0 then CloseFile(receive);
     if transmit <> 0 then CloseFile(transmit);
     CloseFile(settings);
+    if events then begin
+        PublishEvent(DHCP_EVENT_ENDPOINT, 'stopped');
+        DeleteDirectory(DHCP_EVENT_ENDPOINT, nil);
+    end;
 end;
 
 end.

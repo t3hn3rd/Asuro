@@ -13,6 +13,7 @@ uses
     driver.net.types,
     driver.net.config,
     driver.net.util,
+    driver.storage.fs.event,
     driver.storage.fs.registry,
     driver.storage.types,
     driver.storage.vfs,
@@ -168,7 +169,7 @@ var
     flag : uint8;
     length, timeout, attempts : uint32;
     before, after : uint64;
-    wantAutomatic : Boolean;
+    wantAutomatic, nameserversChanged : Boolean;
 begin
     if GetChangeRevision(registry, csSubtree, before) <> eNone then exit;
     if not ReadNetworkNumber('/cfg/asuro/net/protocol/dns/query-timeout-ms.u32', 4, timeout) or
@@ -207,13 +208,15 @@ begin
         inc(manualRevision);
         NotifyChange(@manualToken);
     end;
-    if not stringEquals(@effectiveList[0], @selected[0]) then begin
+    nameserversChanged := not stringEquals(@effectiveList[0], @selected[0]);
+    if nameserversChanged then begin
         memcpy(uint32(@selected[0]), uint32(@effectiveList[0]), stringSize(@selected[0]) + 1);
         inc(nameserverRevision);
         InvalidateAnswers;
         NotifyChange(@nameserverToken);
     end;
     UnlockDNS(flags);
+    if nameserversChanged then PublishEvent(EVENT_PATH, 'dns.nameservers.changed');
 end;
 
 function IsRoot(path : PChar) : Boolean;
@@ -660,6 +663,7 @@ begin
     watches[1].Handle := root;
     watches[1].Scope := csObject;
     if GetChangeRevision(root, csObject, watches[1].Revision) <> eNone then exit;
+    PublishEvent(EVENT_PATH, 'ready');
     dhcp := 0;
     while context^.PendingMsg <> smTerminate do begin
         if dhcp = 0 then begin
@@ -702,6 +706,9 @@ var
     node : PDNSLabel;
 begin
     if CreateDirectory(EVENT_PATH, nil) <> eNone then exit;
+    if not (DeclareEvent(EVENT_PATH, 'ready', true) and
+            DeclareEvent(EVENT_PATH, 'dns.nameservers.changed', false)) then
+        io.syslog.logln('dnsd', 'Could not declare resolver events.');
     if WaitRegistryDiscovery(EVENT_PATH, 0) then begin
         registry := OpenDirectory('/cfg', nil);
         if registry <> 0 then begin
