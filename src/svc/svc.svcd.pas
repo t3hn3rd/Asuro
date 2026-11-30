@@ -11,6 +11,7 @@ uses
     core.strings,
     driver.storage.filedispatch,
     driver.storage.fs.event,
+    driver.storage.fs.layerfs,
     driver.storage.fs.registry,
     driver.storage.types,
     driver.storage.vfs,
@@ -407,6 +408,7 @@ begin
         exit;
     end;
     CloseFile(registry);
+    ConfigureBin;
 
     queue := OpenFile(ENDPOINT + '/queue', omRead, nil);
     if queue = 0 then begin

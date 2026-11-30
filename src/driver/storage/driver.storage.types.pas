@@ -226,6 +226,8 @@ type
     PPOpenFileHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
     { Mode-aware open avoids creating a missing file during a read-only open. }
     PPOpenFileModeHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; allowCreate : boolean; var fileSize : uint32) : pointer;
+    PPOpenFileAccessHook = function(volume : PStorage_Volume; directory, fileName : PChar;
+        writable, allowCreate : Boolean; var fileSize : uint32; var status : TError) : Pointer;
     { Per-file close hook: frees the context allocated by openFileCallback. }
     PPCloseFileHook = procedure(ctx : pointer);
     PPOpenDirectoryHook = function(volume : PStorage_Volume; path : PChar;
@@ -336,6 +338,7 @@ type
         { Per-file open/close — nil if FS does not cache per-file metadata }
         openFileCallback        : PPOpenFileHook;
         openFileModeCallback    : PPOpenFileModeHook;
+        openFileAccessCallback  : PPOpenFileAccessHook;
         closeFileCallback       : PPCloseFileHook;
         openDirectoryCallback   : PPOpenDirectoryHook;
         closeDirectoryCallback  : PPCloseFileHook;

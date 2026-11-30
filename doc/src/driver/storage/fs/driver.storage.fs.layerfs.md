@@ -10,4 +10,12 @@ After the storage-volume mount pass, the first view mounts at `/bin`. It discove
 
 `AddVirtualFile` copies read-only contents into a view and associates a caller-supplied identity with the entry. Populate virtual files before exposing the view to running processes. Virtual files appear in merged listings and support offset reads. A registered virtual file hides a non-ISO backing entry at the same path and rejects registration if an ISO source already supplies the path.
 
-The first mount exposes read operations. After the mount, [proc.virtual](../../../proc/proc.virtual.md) publishes built-in executable headers through `AddBinVirtualFile`. The [executable services plan](../../../../planning/executable-services.md) covers priority configuration and writes.
+After the mount, [proc.virtual](../../../proc/proc.virtual.md) publishes built-in executable headers through `AddBinVirtualFile`. Once the registry reports ready, the service controller applies the `bin` view configuration before launching the other services.
+
+`ConfigureView` selects discovered volume roots for a named view under `/cfg/asuro/driver/storage/fs/layerfs/<view>/`. The caller supplies the directory to look for on each volume. Apply configuration during startup, before other processes use the view. The view's virtual entries remain available after configuration.
+
+- `include/*.txt` lists volume paths such as `/disk/vol1`. An empty or absent list includes every discovered volume with the backing directory.
+- `exclude/*.txt` removes listed volumes even when they appear in the include list.
+- `priority.txt` names one eligible volume by its `/disk/<volume>` path. It moves to the front of the lookup order. An unavailable priority falls back to the boot volume if that volume is eligible.
+
+Existing files on writable backing filesystems are updated in place. For an existing file on a read-only filesystem, LayerFS copies it to the writable priority volume before returning a writable handle. New files also use the writable priority volume. LayerFS returns `eReadOnly` when a write would require a writable priority volume and none is available, or when the target is a virtual executable.

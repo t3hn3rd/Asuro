@@ -12,7 +12,9 @@ type
     TLayerSource = record
         Next : PLayerSource;
         Root : PChar;
+        VolumePath : PChar;
         ISO : Boolean;
+        Writable : Boolean;
     end;
 
     PLayerFile = ^TLayerFile;
@@ -26,6 +28,7 @@ type
 
     TLayerView = record
         First, Last : PLayerSource;
+        Priority : PLayerSource;
         VirtualFiles : PLayerFile;
     end;
 
@@ -50,6 +53,8 @@ function MountView(path : PChar; var volume : TStorage_Volume;
 function AddBinVirtualFile(path : PChar; data : PUInt8; length : uint32;
                            identity : Pointer) : TError;
 function OpenBinVirtualIdentity(handle : TFileHandle) : Pointer;
+function ConfigureView(var view : TLayerView; name, directory : PChar) : TError;
+procedure ConfigureBin;
 procedure UnitTest;
 
 implementation
@@ -69,6 +74,7 @@ var
     binVolume : TStorage_Volume;
     binMounted : Boolean;
     layerFilesystem : TFilesystem;
+    copySequence : uint32;
 
 function AddSource(var view : TLayerView; root : PChar) : TError;
 var
@@ -90,6 +96,8 @@ begin
     end;
     source^.Next := nil;
     source^.ISO := false;
+    source^.Writable := false;
+    source^.VolumePath := nil;
     if view.Last = nil then view.First := source
     else view.Last^.Next := source;
     view.Last := source;
@@ -105,9 +113,11 @@ begin
         source := view.First;
         view.First := source^.Next;
         kfree(void(source^.Root));
+        kfree(void(source^.VolumePath));
         kfree(void(source));
     end;
     view.Last := nil;
+    view.Priority := nil;
     while view.VirtualFiles <> nil do begin
         item := view.VirtualFiles;
         view.VirtualFiles := item^.Next;
@@ -519,41 +529,206 @@ begin
     end;
     status^ := Ord(listing.Status);
 end;
+function EnsureBackingParents(path : PChar) : TError;
+var
+    index : uint32;
+    kind : TIsPathValid;
+    status : TError;
+begin
+    index := 1;
+    while path[index] <> #0 do begin
+        if path[index] = '/' then begin
+            path[index] := #0;
+            kind := PathValid(path);
+            status := eNone;
+            if kind = pvInvalid then begin
+                status := CreateDirectory(path, nil);
+                if (status <> eNone) and (PathValid(path) = pvDirectory) then
+                    status := eNone;
+            end else if kind <> pvDirectory then status := eNotADirectory;
+            path[index] := '/';
+            if status <> eNone then exit(status);
+        end;
+        Inc(index);
+    end;
+    EnsureBackingParents := eNone;
+end;
+
+function OpenCopyFile(target : PChar; var temporary, leaf : PChar;
+                      var output : TFileHandle) : TError;
+const
+    HEX_DIGITS : PChar = '0123456789ABCDEF';
+var
+    name : array[0..12] of Char;
+    prefix : PChar;
+    index, separator, sequence : uint32;
+    status : TError;
+    first : Char;
+begin
+    temporary := nil;
+    output := 0;
+    separator := 0;
+    index := 0;
+    while target[index] <> #0 do begin
+        if target[index] = '/' then separator := index;
+        Inc(index);
+    end;
+    leaf := PChar(uint32(target) + separator + 1);
+    first := leaf^;
+    leaf^ := #0;
+    prefix := stringCopy(target);
+    leaf^ := first;
+    if prefix = nil then exit(eOutOfMemory);
+
+    name[0] := 'L';
+    name[8] := '.';
+    name[9] := 'T';
+    name[10] := 'M';
+    name[11] := 'P';
+    name[12] := #0;
+    repeat
+        asm pushf; cli end;
+        Inc(copySequence);
+        sequence := copySequence;
+        asm popf end;
+        for index := 1 to 7 do begin
+            name[index] := HEX_DIGITS[sequence and $F];
+            sequence := sequence shr 4;
+        end;
+        kfree(void(temporary));
+        temporary := stringConcat(prefix, @name[0]);
+        if temporary = nil then break;
+    until (PathValid(temporary) = pvInvalid) and not stringEqualsCI(temporary, target);
+    kfree(void(prefix));
+    if temporary = nil then exit(eOutOfMemory);
+    output := OpenFile(temporary, omCreate, @status);
+    OpenCopyFile := status;
+end;
+
+function CopyBackingFile(backing, target : PChar) : TError;
+const
+    COPY_BUFFER_SIZE = 4096;
+var
+    input, output : TFileHandle;
+    size, offset, chunk : uint32;
+    buffer : PUInt8;
+    temporary, leaf : PChar;
+    status : TError;
+begin
+    input := OpenFile(backing, omRead, @status);
+    if input = 0 then exit(status);
+    buffer := PUInt8(kalloc(COPY_BUFFER_SIZE));
+    if buffer = nil then begin
+        CloseFile(input);
+        exit(eOutOfMemory);
+    end;
+    status := OpenCopyFile(target, temporary, leaf, output);
+    if output <> 0 then begin
+        size := FileSizeFromHandle(input);
+        offset := 0;
+        if size = 0 then WriteFile(output, 0, buffer, 0);
+        while (status = eNone) and (offset < size) do begin
+            chunk := size - offset;
+            if chunk > COPY_BUFFER_SIZE then chunk := COPY_BUFFER_SIZE;
+            if (ReadFile(input, offset, buffer, chunk) <> chunk) or
+               (WriteFile(output, offset, buffer, chunk) <> chunk) then status := eIOError
+            else Inc(offset, chunk);
+        end;
+        CloseFile(output);
+        if status = eNone then begin
+            if PathValid(target) = pvFile then status := eAlreadyExists
+            else status := RenameFile(temporary, leaf, nil);
+        end;
+        if status <> eNone then DeleteFile(temporary, nil);
+        if status = eAlreadyExists then status := eNone;
+    end;
+    kfree(void(temporary));
+    kfree(void(buffer));
+    CloseFile(input);
+    CopyBackingFile := status;
+end;
+
+function SelectWriteBacking(const view : TLayerView; path : PChar;
+                            var backing : PChar) : TError;
+var
+    source : PLayerSource;
+    target : PChar;
+    status : TError;
+begin
+    if backing <> nil then begin
+        source := view.First;
+        while source <> nil do begin
+            if DescendsFrom(backing, source^.Root) then begin
+                if source^.Writable then exit(eNone);
+                break;
+            end;
+            source := source^.Next;
+        end;
+    end;
+    if (view.Priority = nil) or not view.Priority^.Writable then exit(eReadOnly);
+    target := BackingPath(view.Priority, path);
+    if target = nil then exit(eOutOfMemory);
+    status := EnsureBackingParents(target);
+    if (status = eNone) and (backing <> nil) then
+        status := CopyBackingFile(backing, target);
+    if status = eNone then begin
+        kfree(void(backing));
+        backing := target;
+    end else kfree(void(target));
+    SelectWriteBacking := status;
+end;
 
 function OpenLayerFile(volume : PStorage_Volume; directory, name : PChar;
-                       allowCreate : Boolean; var size : uint32) : Pointer;
+                       writable, allowCreate : Boolean; var size : uint32;
+                       var status : TError) : Pointer;
 var
     path, backing : PChar;
     kind : TIsPathValid;
-    status : TError;
     handle : TFileHandle;
     context : PLayerHandle;
     item : PLayerFile;
+    view : PLayerView;
+    empty : uint8;
 begin
     OpenLayerFile := nil;
     size := 0;
-    if allowCreate then exit;
+    status := eOutOfMemory;
     path := ViewPath(directory, name);
     if path = nil then exit;
-    status := ResolveEntry(PLayerView(volume^.fsPrivate)^, path, backing, kind);
-    item := FindVirtualFile(PLayerView(volume^.fsPrivate)^, path);
+    view := PLayerView(volume^.fsPrivate);
+    status := ResolveEntry(view^, path, backing, kind);
+    item := FindVirtualFile(view^, path);
+    if status = eNone then begin
+        if kind <> pvFile then status := eInvalidFileName
+        else if writable and (item <> nil) then status := eReadOnly;
+    end else if (status = eFileDoesNotExist) and allowCreate then status := eNone;
+
+    context := nil;
+    if status = eNone then begin
+        context := PLayerHandle(kalloc(SizeOf(TLayerHandle)));
+        if context = nil then status := eOutOfMemory;
+    end;
+    if (status = eNone) and writable then
+        status := SelectWriteBacking(view^, path, backing);
     kfree(void(path));
-    if (status <> eNone) or (kind <> pvFile) then begin
-        kfree(void(backing));
-        exit;
-    end;
-    if item <> nil then size := item^.Length
-    else begin
-        handle := OpenFile(backing, omRead, nil);
-        if handle = 0 then begin
-            kfree(void(backing));
-            exit;
+    if (status = eNone) and (item <> nil) then size := item^.Length;
+    if (status = eNone) and (item = nil) then begin
+        if kind = pvFile then handle := OpenFile(backing, omRead, @status)
+        else begin
+            handle := OpenFile(backing, omCreate, @status);
+            if handle <> 0 then begin
+                empty := 0;
+                WriteFile(handle, 0, @empty, 0);
+                if PathValid(backing) <> pvFile then status := eIOError;
+            end;
         end;
-        size := FileSizeFromHandle(handle);
-        CloseFile(handle);
+        if handle <> 0 then begin
+            size := FileSizeFromHandle(handle);
+            CloseFile(handle);
+        end;
     end;
-    context := PLayerHandle(kalloc(SizeOf(TLayerHandle)));
-    if context = nil then begin
+    if status <> eNone then begin
+        kfree(void(context));
         kfree(void(backing));
         exit;
     end;
@@ -593,12 +768,28 @@ begin
     CloseFile(handle);
 end;
 
+function WriteLayerFile(volume : PStorage_Volume; directory, name : PChar;
+                        offset : uint32; buffer : PUInt32; length : uint32;
+                        context : Pointer) : uint32;
+var
+    handle : TFileHandle;
+begin
+    WriteLayerFile := 0;
+    if context = nil then exit;
+    if PLayerHandle(context)^.Backing = nil then exit;
+    handle := OpenFile(PLayerHandle(context)^.Backing, omReadWrite, nil);
+    if handle = 0 then exit;
+    WriteLayerFile := WriteFile(handle, offset, PUInt8(buffer), length);
+    CloseFile(handle);
+end;
+
 function LayerFileSize(volume : PStorage_Volume; directory, name : PChar) : uint32;
 var
     context : Pointer;
     size : uint32;
+    status : TError;
 begin
-    context := OpenLayerFile(volume, directory, name, false, size);
+    context := OpenLayerFile(volume, directory, name, false, false, size, status);
     CloseLayerFile(context);
     LayerFileSize := size;
 end;
@@ -608,9 +799,10 @@ function MountView(path : PChar; var volume : TStorage_Volume;
 begin
     layerFilesystem.sName := 'layerfs';
     layerFilesystem.readDirCallback := @ReadDirectory;
-    layerFilesystem.openFileModeCallback := @OpenLayerFile;
+    layerFilesystem.openFileAccessCallback := @OpenLayerFile;
     layerFilesystem.closeFileCallback := @CloseLayerFile;
     layerFilesystem.readOffsetCallback := @ReadLayerFile;
+    layerFilesystem.writeOffsetCallback := @WriteLayerFile;
     layerFilesystem.fileSizeCallback := @LayerFileSize;
     volume.filesystem := @layerFilesystem;
     volume.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
@@ -638,13 +830,22 @@ begin
                 root := stringConcat('/disk/', item^.Key);
                 if root = nil then exit(eOutOfMemory);
                 path := stringConcat(root, directory);
-                kfree(void(root));
-                if path = nil then exit(eOutOfMemory);
+                if path = nil then begin
+                    kfree(void(root));
+                    exit(eOutOfMemory);
+                end;
                 status := AddSource(view, path);
                 kfree(void(path));
-                if status = eDirectoryDoesNotExist then exit(eNone);
-                if status = eNone then
+                if status = eNone then begin
+                    view.Last^.VolumePath := root;
                     view.Last^.ISO := stringEqualsCI(volume^.filesystem^.sName, 'ISO9660');
+                    view.Last^.Writable := (volume^.filesystem^.writeOffsetCallback <> nil) or
+                                           (volume^.filesystem^.writeOffsetAsyncCallback <> nil);
+                    if (view.Priority = nil) and
+                       (volume^.isBootDrive or volume^.device^.isBootDevice) then
+                        view.Priority := view.Last;
+                end else kfree(void(root));
+                if status = eDirectoryDoesNotExist then exit(eNone);
                 exit(status);
             end;
             item := item^.Next;
@@ -680,6 +881,144 @@ begin
     until status <> eNone;
     FreeDirectoryListing(listing);
     DiscoverSources := status;
+end;
+
+function ReadConfigText(root, key : PChar) : PChar;
+var
+    path, value : PChar;
+    handle : TFileHandle;
+    length : uint32;
+begin
+    ReadConfigText := nil;
+    path := stringConcat(root, key);
+    if path = nil then exit;
+    handle := OpenFile(path, omRead, nil);
+    kfree(void(path));
+    if handle = 0 then exit;
+    length := FileSizeFromHandle(handle);
+    if (length > 0) and (length <= 512) then begin
+        value := stringNew(length);
+        if value <> nil then begin
+            if (ReadFile(handle, 0, PUInt8(value), length) = length) and
+               (stringSize(value) = length) then ReadConfigText := value
+            else kfree(void(value));
+        end;
+    end;
+    CloseFile(handle);
+end;
+
+function VolumeSelected(directory, volume : PChar; var hasEntries : Boolean) : Boolean;
+var
+    entries : PHashMap;
+    item : PHashItem;
+    value : PChar;
+    index : uint32;
+begin
+    VolumeSelected := false;
+    hasEntries := false;
+    entries := GetDirectoryListingFrom(directory, '/');
+    if entries = nil then exit;
+    index := 0;
+    while (index < entries^.Size) and not VolumeSelected do begin
+        item := entries^.Table[index];
+        while item <> nil do begin
+            if (PVFSObject(item^.Data)^.ObjectType = otFILE) and
+               stringEndsWith(item^.Key, '.txt') then begin
+                hasEntries := true;
+                value := ReadConfigText(directory, item^.Key);
+                if value <> nil then begin
+                    VolumeSelected := stringEqualsCI(value, volume);
+                    kfree(void(value));
+                    if VolumeSelected then break;
+                end;
+            end;
+            item := item^.Next;
+        end;
+        Inc(index);
+    end;
+    FreeDirectoryListing(entries);
+end;
+
+procedure FilterSources(var view : TLayerView; includes, excludes, priority : PChar);
+var
+    source, next, previous, selected : PLayerSource;
+    included, excluded, hasIncludes, hasExcludes : Boolean;
+begin
+    source := view.First;
+    previous := nil;
+    selected := nil;
+    while source <> nil do begin
+        next := source^.Next;
+        included := VolumeSelected(includes, source^.VolumePath, hasIncludes);
+        excluded := VolumeSelected(excludes, source^.VolumePath, hasExcludes);
+        if excluded or (hasIncludes and not included) then begin
+            if source = view.Priority then view.Priority := nil;
+            if previous = nil then view.First := next
+            else previous^.Next := next;
+            kfree(void(source^.VolumePath));
+            kfree(void(source^.Root));
+            kfree(void(source));
+        end else begin
+            if (priority <> nil) and stringEqualsCI(priority, source^.VolumePath) then
+                selected := source;
+            previous := source;
+        end;
+        source := next;
+    end;
+    view.Last := previous;
+    if selected <> nil then view.Priority := selected;
+    if (view.Priority = nil) or (view.Priority = view.First) then exit;
+    source := view.First;
+    while source^.Next <> view.Priority do source := source^.Next;
+    source^.Next := view.Priority^.Next;
+    if view.Last = view.Priority then view.Last := source;
+    view.Priority^.Next := view.First;
+    view.First := view.Priority;
+end;
+
+function ConfigureView(var view : TLayerView; name, directory : PChar) : TError;
+const
+    CONFIG_ROOT = '/cfg/asuro/driver/storage/fs/layerfs/';
+var
+    root, path, includes, excludes, priority : PChar;
+    replacement, old : TLayerView;
+    status : TError;
+begin
+    path := stringConcat(CONFIG_ROOT, name);
+    if path = nil then exit(eOutOfMemory);
+    root := stringConcat(path, '/');
+    kfree(void(path));
+    if root = nil then exit(eOutOfMemory);
+    if PathValid(root) <> pvDirectory then begin
+        kfree(void(root));
+        exit(eNone);
+    end;
+    includes := stringConcat(root, 'include/');
+    excludes := stringConcat(root, 'exclude/');
+    priority := ReadConfigText(root, 'priority.txt');
+    kfree(void(root));
+
+    memset(uint32(@replacement), 0, SizeOf(replacement));
+    if (includes = nil) or (excludes = nil) then status := eOutOfMemory
+    else status := DiscoverSources(replacement, directory);
+    if status = eNone then begin
+        FilterSources(replacement, includes, excludes, priority);
+        old := view;
+        old.VirtualFiles := nil;
+        replacement.VirtualFiles := view.VirtualFiles;
+        view := replacement;
+        ClearSources(old);
+    end else ClearSources(replacement);
+    kfree(void(includes));
+    kfree(void(excludes));
+    kfree(void(priority));
+    ConfigureView := status;
+end;
+
+procedure ConfigureBin;
+begin
+    if binMounted and (ConfigureView(binView, 'bin', '/bin') <> eNone) then
+        io.syslog.logln('layerfs', 'Could not apply /bin registry configuration.');
 end;
 
 procedure MountBin;

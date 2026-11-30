@@ -43,7 +43,9 @@ The driver starts after filesystems have loaded and discovers eligible backing d
 
 The priority layer wins conflicts between backing entries and is also the destination for writes. If a file and a directory share a path, the higher-priority entry determines the visible type. Built-in executable paths are reserved across all layers. A non-ISO backing entry that collides with a built-in is reported and the built-in remains visible. An ISO collision is a boot image error.
 
-The default priority layer for `/bin` is the read-only boot layer, so writes through `/bin` make no changes by default. Once `/cfg` is available, the `driver.layerfs.bin` registry configuration can select a priority volume by its `/disk/<volume>` path. If that volume is unavailable, the view falls back to the boot layer and writes make no changes. When a file that exists only on a lower read-only layer is opened for modification, `layerfs` copies it to the writable priority layer and applies the change there. Future reads see that copy because the write destination also has lookup priority. The original file stays on its backing volume.
+The boot layer is the default priority for `/bin`. Once `/cfg` is available, `/cfg/asuro/driver/storage/fs/layerfs/bin/` can select volumes with `include/` and `exclude/` lists of text values and choose a priority volume with `priority.txt`. Each value names a `/disk/<volume>` path. An empty include list admits all discovered volumes, exclusions win, and an unavailable priority falls back to the boot volume if it is eligible. The controller applies the configuration before starting the other services.
+
+Existing files on writable layers are updated directly. Opening an existing read-only backing file for modification copies the file to the writable priority volume, where future lookups find the copy. New files also use the writable priority volume. When no writable priority volume is available, those opens return `eReadOnly` and leave the backing file intact.
 
 The desktop reads its app menu from `/cfg/asuro/driver/video/desktop/applications/`. Tasks remains a window-manager applet and does not receive an executable entry or a registry app-menu entry.
 
@@ -133,8 +135,6 @@ The common loader's standard I/O contract gives the terminal a place to attach i
 These details require agreement before they become part of the design.
 
 - How `layerfs` verifies the identity of a registered virtual node.
-- The per-view registry schema, including how include and exclude rules interact, how backing directories and volumes are identified, and when configuration changes take effect.
-- Whether writes copy up from a lower writable layer as well as a lower read-only layer, and which VFS error represents a read-only priority layer.
 - The exact descriptor and loader APIs, including launch error types and the representation and ownership of arguments and I/O.
 - The exact catalog schema, dependency encoding, readiness deadlines, failure policy for dependents, and controller status surface.
 - Where the kernel detects an unexpected exit of the bootstrapped `regd` process and invokes the panic path.

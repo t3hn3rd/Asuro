@@ -1762,6 +1762,7 @@ var
     vol      : PStorage_Volume;
     dir      : pchar;
     fname    : pchar;
+    openError : TError;
 begin
     debug.tracer.push_trace('driver.storage.vfs.OpenFile.enter');
     OpenFile := 0;
@@ -1822,25 +1823,28 @@ begin
 
     { Cache per-file metadata and populate DataSize via FS open hook }
     if (vol^.filesystem <> nil) and ((vol^.filesystem^.openFileCallback <> nil) or
-       (vol^.filesystem^.openFileModeCallback <> nil)) then begin
+       (vol^.filesystem^.openFileModeCallback <> nil) or
+       (vol^.filesystem^.openFileAccessCallback <> nil)) then begin
         if not PinVolumeHandle(fd) then begin
             fd_close(tbl, slot);
             if Error <> nil then Error^ := eDeviceRemoved;
             exit;
         end;
-        if vol^.filesystem^.openFileModeCallback <> nil then
+        if (OpenMode = omCreate) or (OpenMode = omWrite) then
+            openError := eInvalidFileName
+        else openError := eFileDoesNotExist;
+        if vol^.filesystem^.openFileAccessCallback <> nil then
+            fd^.FSPrivate := vol^.filesystem^.openFileAccessCallback(vol, dir, fname,
+                OpenMode <> omRead, (OpenMode = omCreate) or (OpenMode = omWrite),
+                fd^.DataSize, openError)
+        else if vol^.filesystem^.openFileModeCallback <> nil then
             fd^.FSPrivate := vol^.filesystem^.openFileModeCallback(vol, dir, fname,
                 (OpenMode = omCreate) or ((OpenMode = omWrite) and (vol^.device <> nil)),
                 fd^.DataSize)
         else fd^.FSPrivate := vol^.filesystem^.openFileCallback(vol, dir, fname, fd^.DataSize);
         if fd^.FSPrivate = nil then begin
             fd_end_async(fd);
-            if Error <> nil then begin
-                if (OpenMode = omCreate) or (OpenMode = omWrite) then
-                    Error^ := eInvalidFileName
-                else
-                    Error^ := eFileDoesNotExist;
-            end;
+            if Error <> nil then Error^ := openError;
             fd_close(tbl, slot);
             debug.tracer.push_trace('driver.storage.vfs.OpenFile.exit');
             exit;
@@ -2145,7 +2149,8 @@ begin
     OutHandle := slot;
 
     if (vol^.filesystem <> nil) and ((vol^.filesystem^.openFileCallback <> nil) or
-       (vol^.filesystem^.openFileModeCallback <> nil)) then begin
+       (vol^.filesystem^.openFileModeCallback <> nil) or
+       (vol^.filesystem^.openFileAccessCallback <> nil)) then begin
         if not PinVolumeHandle(fd) then begin
             fd_close(tbl, slot);
             if Error <> nil then Error^ := eDeviceRemoved;
@@ -2153,17 +2158,20 @@ begin
             if Callback <> nil then Callback(eDeviceRemoved, CallbackData);
             exit;
         end;
-        if vol^.filesystem^.openFileModeCallback <> nil then
+        if (OpenMode = omCreate) or (OpenMode = omWrite) then
+            openError := eInvalidFileName
+        else openError := eFileDoesNotExist;
+        if vol^.filesystem^.openFileAccessCallback <> nil then
+            fd^.FSPrivate := vol^.filesystem^.openFileAccessCallback(vol, dir, fname,
+                OpenMode <> omRead, (OpenMode = omCreate) or (OpenMode = omWrite),
+                fd^.DataSize, openError)
+        else if vol^.filesystem^.openFileModeCallback <> nil then
             fd^.FSPrivate := vol^.filesystem^.openFileModeCallback(vol, dir, fname,
                 (OpenMode = omCreate) or ((OpenMode = omWrite) and (vol^.device <> nil)),
                 fd^.DataSize)
         else fd^.FSPrivate := vol^.filesystem^.openFileCallback(vol, dir, fname, fd^.DataSize);
         if fd^.FSPrivate = nil then begin
             fd_end_async(fd);
-            if (OpenMode = omCreate) or (OpenMode = omWrite) then
-                openError := eInvalidFileName
-            else
-                openError := eFileDoesNotExist;
             if Error <> nil then Error^ := openError;
             fd_close(tbl, slot);
             OutHandle := 0;
