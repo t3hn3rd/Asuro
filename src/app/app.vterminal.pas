@@ -5,8 +5,7 @@
     on the heap.  All callbacks retrieve their state via LVGL
     user_data, so multiple terminals can coexist independently.
 
-    Commands are executed as preemptive processes via
-    proc.mgr.runCommand.  A per-instance LVGL timer polls the
+    Commands are executed through file dispatch.  A per-instance LVGL timer polls the
     foreground process for incremental output.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
@@ -15,14 +14,27 @@ unit app.vterminal;
 
 interface
 
-uses
-    driver.video.lvgl, driver.video, driver.video.windows, driver.video.desktop, driver.hid.keyboard, debug.tracer,
-    core.strings, core.util, arch.x86.util, memory.heap, core.version, io.stdio, driver.storage.vfs,
-    proc.mgr, proc.types, core.ds.lists, core.ds.hashmap, driver.storage.filedispatch;
-
-procedure init;
-
 implementation
+
+uses
+    driver.video.lvgl,
+    driver.video,
+    driver.video.windows,
+    driver.hid.keyboard,
+    debug.tracer,
+    core.strings,
+    core.util,
+    arch.x86.util,
+    memory.heap,
+    core.version,
+    io.stdio,
+    driver.storage.vfs,
+    proc.mgr,
+    proc.types,
+    proc.virtual,
+    core.ds.lists,
+    core.ds.hashmap,
+    driver.storage.filedispatch;
 
 const
     TERM_W        = 640;
@@ -95,6 +107,9 @@ type
   Loops yielding until terminated.  This makes each terminal
   visible in PS and manageable via KILL/TERMINATE.
   ============================================================ }
+var
+    executable : TVirtualExecutable;
+
 procedure terminal_entry(ctx : PProcessContext);
 begin
     while (ctx^.State <> psFinished) and (ctx^.PendingMsg <> smKill) and (ctx^.PendingMsg <> smTerminate) do
@@ -434,11 +449,57 @@ end;
 { ============================================================
   processCommand — execute the current input line
   ============================================================ }
+function FindCommandExecutable(name : PChar) : PChar;
+var
+    lowered, path : PChar;
+begin
+    FindCommandExecutable := nil;
+    if stringContains(name, '/') or stringEquals(name, '.') or
+       stringEquals(name, '..') then exit;
+    lowered := stringToLower(name);
+    if lowered = nil then exit;
+    path := stringConcat('/bin/cmd/', lowered);
+    kfree(void(lowered));
+    if path = nil then exit;
+    if PathValid(path) = pvFile then exit(path);
+    kfree(void(path));
+end;
+
+procedure RemoveBackgroundMarker(params : PParamList);
+var
+    previous, current : PParamList;
+begin
+    previous := params;
+    current := params^.Next;
+    while (current <> nil) and (current^.Param <> nil) do begin
+        if (current^.Next = nil) or (current^.Next^.Param = nil) then begin
+            previous^.Next := nil;
+            io.stdio.freeParams(current);
+            exit;
+        end;
+        previous := current;
+        current := current^.Next;
+    end;
+end;
+
+procedure ShowBuiltinHelp(state : PVTermState);
+begin
+    appendText(state, 'Terminal built-ins:'#10);
+    appendText(state, '  help          Show this list'#10);
+    appendText(state, '  clear         Clear the screen'#10);
+    appendText(state, '  cd <path>     Change directory'#10);
+    appendText(state, '  ls [path]     List a directory'#10);
+    appendText(state, '  pushd <path>  Save and change directory'#10);
+    appendText(state, '  popd          Restore the saved directory'#10);
+    appendText(state, '  jobs          List background jobs'#10);
+    appendText(state, '  fg            Bring a job to the foreground'#10);
+    appendText(state, 'Use <command> --help for an executable command.'#10);
+end;
+
 procedure processCommand(state : PVTermState);
 var
     params     : PParamList;
     uppera     : pchar;
-    cmd        : PCommand;
     ctx        : PProcessContext;
     is_bg      : boolean;
     pcount     : uint32;
@@ -446,6 +507,7 @@ var
     job        : PBackgroundJob;
     slotPtr    : ^uint32;
     absPath    : pchar;
+    commandFile : Boolean;
     dispatchPID : uint32;
 begin
     { Null-terminate input }
@@ -476,6 +538,16 @@ begin
 
     if (params <> nil) and (params^.Param <> nil) then begin
         uppera := stringToUpper(params^.Param);
+
+        if stringEquals(uppera, 'HELP') then begin
+            ShowBuiltinHelp(state);
+            kfree(void(uppera));
+            io.stdio.freeParams(params);
+            state^.line_len := 0;
+            memset(uint32(@state^.line_buf[0]), 0, MAX_LINE);
+            showPrompt(state);
+            exit;
+        end;
 
         { CLEAR handled locally }
         if stringEquals(uppera, 'CLEAR') then begin
@@ -613,12 +685,17 @@ begin
                 is_bg := true;
         end;
 
-        cmd := io.stdio.findCommand(uppera);
+        absPath := FindCommandExecutable(params^.Param);
+        commandFile := absPath <> nil;
         kfree(void(uppera));
 
-        if cmd <> nil then begin
+        { Resolve an explicit or working-directory path when no command file matched. }
+        if absPath = nil then
+            absPath := driver.storage.vfs.MakeAbsolutePathFrom(params^.Param, state^.cwd);
+        if absPath <> nil then begin
             if is_bg then begin
-                { --- Background launch --- }
+                RemoveBackgroundMarker(params);
+                { Background file dispatch }
                 job := PBackgroundJob(kalloc(SizeOf(TBackgroundJob)));
                 if job <> nil then begin
                     memset(uint32(job), 0, SizeOf(TBackgroundJob));
@@ -628,21 +705,15 @@ begin
                     job^.LastDrainE := 0;
                     inc(state^.bg_next_job);
                     job^.JobNum := state^.bg_next_job;
-
-                    { Copy command name }
                     pcount := stringSize(params^.Param);
                     if pcount > 31 then pcount := 31;
                     memcpy(uint32(params^.Param), uint32(@job^.CmdName[0]), pcount);
                     job^.CmdName[pcount] := #0;
 
-                    { Launch but don't set ForegroundPID }
-                    ctx := proc.mgr.runCommand(
-                        params^.Param, cmd^.method, params,
-                        nil, job^.StdOut, job^.StdErr
-                    );
-
-                    if ctx <> nil then begin
-                        job^.PID := ctx^.ProcessID;
+                    dispatchPID := driver.storage.filedispatch.dispatch(absPath, params,
+                                                         nil, job^.StdOut, job^.StdErr);
+                    if dispatchPID > 0 then begin
+                        job^.PID := dispatchPID;
                         if state^.bg_jobs = nil then
                             state^.bg_jobs := DL_New(SizeOf(uint32));
                         slotPtr := DL_Add(state^.bg_jobs);
@@ -657,17 +728,19 @@ begin
                         kfree(void(lastParam));
                         appendChar(state, #10);
                     end else begin
-                        appendText(state, 'Error: failed to create process.');
+                        if commandFile then appendText(state, 'Could not launch command.')
+                        else appendText(state, 'Unknown command or executable.');
                         appendChar(state, #10);
                         io.stdio.freeOutBuf(job^.StdOut);
                         io.stdio.freeOutBuf(job^.StdErr);
                         kfree(void(job));
                     end;
                 end;
+                kfree(void(absPath));
                 io.stdio.freeParams(params);
                 showPrompt(state);
             end else begin
-                { --- Foreground launch --- }
+                { Foreground file dispatch }
                 state^.fg_stdout := io.stdio.createOutBuf(1024);
                 state^.fg_stderr := io.stdio.createOutBuf(1024);
                 state^.fg_stdin  := io.stdio.createOutBuf(0);
@@ -675,15 +748,15 @@ begin
                 state^.last_drain_err := 0;
                 state^.fg_params := params;
 
-                ctx := proc.mgr.runCommand(
-                    params^.Param, cmd^.method, params,
-                    state^.fg_stdin, state^.fg_stdout, state^.fg_stderr
-                );
+                dispatchPID := driver.storage.filedispatch.dispatch(absPath, params,
+                                                     state^.fg_stdin, state^.fg_stdout, state^.fg_stderr);
+                kfree(void(absPath));
 
-                if ctx <> nil then begin
-                    state^.ForegroundPID := ctx^.ProcessID;
+                if dispatchPID > 0 then begin
+                    state^.ForegroundPID := dispatchPID;
                 end else begin
-                    appendText(state, 'Error: failed to create process.');
+                    if commandFile then appendText(state, 'Could not launch command.')
+                    else appendText(state, 'Unknown command or executable.');
                     appendChar(state, #10);
                     io.stdio.freeOutBuf(state^.fg_stdout);  state^.fg_stdout := nil;
                     io.stdio.freeOutBuf(state^.fg_stderr);  state^.fg_stderr := nil;
@@ -695,86 +768,10 @@ begin
                 end;
             end;
         end else begin
-            { No built-in command found — try file dispatch }
-            absPath := driver.storage.vfs.MakeAbsolutePathFrom(params^.Param, state^.cwd);
-            if absPath <> nil then begin
-                if is_bg then begin
-                    { Background file dispatch }
-                    job := PBackgroundJob(kalloc(SizeOf(TBackgroundJob)));
-                    if job <> nil then begin
-                        memset(uint32(job), 0, SizeOf(TBackgroundJob));
-                        job^.StdOut := io.stdio.createOutBuf(1024);
-                        job^.StdErr := io.stdio.createOutBuf(1024);
-                        job^.LastDrain := 0;
-                        job^.LastDrainE := 0;
-                        inc(state^.bg_next_job);
-                        job^.JobNum := state^.bg_next_job;
-                        pcount := stringSize(params^.Param);
-                        if pcount > 31 then pcount := 31;
-                        memcpy(uint32(params^.Param), uint32(@job^.CmdName[0]), pcount);
-                        job^.CmdName[pcount] := #0;
-
-                        dispatchPID := driver.storage.filedispatch.dispatch(absPath, params,
-                                                             nil, job^.StdOut, job^.StdErr);
-                        if dispatchPID > 0 then begin
-                            job^.PID := dispatchPID;
-                            if state^.bg_jobs = nil then
-                                state^.bg_jobs := DL_New(SizeOf(uint32));
-                            slotPtr := DL_Add(state^.bg_jobs);
-                            slotPtr^ := uint32(job);
-                            appendText(state, '[');
-                            lastParam := intToString(job^.JobNum);
-                            appendText(state, lastParam);
-                            kfree(void(lastParam));
-                            appendText(state, '] ');
-                            lastParam := intToString(job^.PID);
-                            appendText(state, lastParam);
-                            kfree(void(lastParam));
-                            appendChar(state, #10);
-                        end else begin
-                            appendText(state, 'Unknown command. Type HELP for a list.');
-                            appendChar(state, #10);
-                            io.stdio.freeOutBuf(job^.StdOut);
-                            io.stdio.freeOutBuf(job^.StdErr);
-                            kfree(void(job));
-                        end;
-                    end;
-                    kfree(void(absPath));
-                    io.stdio.freeParams(params);
-                    showPrompt(state);
-                end else begin
-                    { Foreground file dispatch }
-                    state^.fg_stdout := io.stdio.createOutBuf(1024);
-                    state^.fg_stderr := io.stdio.createOutBuf(1024);
-                    state^.fg_stdin  := io.stdio.createOutBuf(0);
-                    state^.last_drain := 0;
-                    state^.last_drain_err := 0;
-                    state^.fg_params := params;
-
-                    dispatchPID := driver.storage.filedispatch.dispatch(absPath, params,
-                                                         state^.fg_stdin, state^.fg_stdout, state^.fg_stderr);
-                    kfree(void(absPath));
-
-                    if dispatchPID > 0 then begin
-                        state^.ForegroundPID := dispatchPID;
-                    end else begin
-                        appendText(state, 'Unknown command. Type HELP for a list.');
-                        appendChar(state, #10);
-                        io.stdio.freeOutBuf(state^.fg_stdout);  state^.fg_stdout := nil;
-                        io.stdio.freeOutBuf(state^.fg_stderr);  state^.fg_stderr := nil;
-                        io.stdio.freeOutBuf(state^.fg_stdin);   state^.fg_stdin := nil;
-                        io.stdio.freeParams(params);
-                        state^.fg_params := nil;
-                        state^.ForegroundPID := 0;
-                        showPrompt(state);
-                    end;
-                end;
-            end else begin
-                appendText(state, 'Unknown command. Type HELP for a list.');
-                appendChar(state, #10);
-                io.stdio.freeParams(params);
-                showPrompt(state);
-            end;
+            appendText(state, 'Unknown command or executable.');
+            appendChar(state, #10);
+            io.stdio.freeParams(params);
+            showPrompt(state);
         end;
     end else begin
         if params <> nil then io.stdio.freeParams(params);
@@ -1010,10 +1007,9 @@ end;
 { ============================================================
   launch — create a new terminal instance
   ============================================================ }
-procedure launch;
+procedure OpenTerminal(ctx : PProcessContext);
 var
     state        : PVTermState;
-    ctx          : PProcessContext;
     scr_w, scr_h : sint32;
     wx, wy       : sint32;
 begin
@@ -1077,32 +1073,33 @@ begin
     { Create per-instance drain timer }
     state^.drain_timer := lv_timer_create(@drain_timer_cb, DRAIN_PERIOD, state);
 
-    { Create terminal process so it appears in PS }
-    ctx := proc.mgr.create('Terminal', @terminal_entry, void(state), 1);
-    if ctx <> nil then begin
-        state^.TerminalPID := ctx^.ProcessID;
-        driver.video.windows.setWindowOwner(state^.win_id, ctx^.ProcessID);
-    end else
-        state^.TerminalPID := 0;
+    ctx^.Local := void(state);
+    state^.TerminalPID := ctx^.ProcessID;
+    driver.video.windows.setWindowOwner(state^.win_id, ctx^.ProcessID);
 
     { Welcome message }
     appendText(state, 'Asuro Terminal');
     appendChar(state, #10);
-    appendText(state, 'Type HELP for a list of commands.');
+    appendText(state, 'Type HELP for terminal built-ins.');
     appendChar(state, #10);
     appendChar(state, #10);
     showPrompt(state);
     focusInput(state);
 end;
 
-{ ============================================================
-  init — register Terminal in the driver.video.desktop program launcher
-  ============================================================ }
-procedure init;
+procedure Main(ctx : PProcessContext);
 begin
-    debug.tracer.push_trace('app.vterminal.init');
-    driver.video.desktop.registerProgram('Terminal', @launch);
-    debug.tracer.pop_trace;
+    lvgl_lock;
+    OpenTerminal(ctx);
+    lvgl_unlock;
+    if ctx^.Local <> nil then terminal_entry(ctx);
 end;
+
+initialization
+    executable.Path := '/bin/app/terminal';
+    executable.DisplayName := 'Terminal';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 1;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

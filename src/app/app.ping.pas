@@ -14,8 +14,6 @@ interface
 uses
     io.stdio;
 
-procedure init();
-
 implementation
 
 uses
@@ -25,7 +23,11 @@ uses
     driver.storage.types,
     driver.storage.vfs,
     proc.mgr,
-    proc.types;
+    proc.types,
+    proc.virtual;
+
+var
+    executable : TVirtualExecutable;
 
 function ResolveHost(host : PChar; addressText : PChar) : Boolean;
 const
@@ -166,9 +168,8 @@ begin
     CloseFile(echo);
 end;
 
-procedure Init;
-begin
-    registerCommand('PING', @Run, 'Ping a host.');
-end;
+initialization
+    RegisterCommandExecutable(executable, '/bin/cmd/ping', 'ping',
+        'Usage: ping <IPv4 address or hostname> - send ten ICMP echo requests', @Run);
 
 end.

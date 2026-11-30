@@ -61,8 +61,16 @@ procedure init;
 implementation
 
 uses
-    driver.storage.vfs, driver.storage.types, memory.heap, core.strings,
-    core.strings.helpers, debug.tracer, io.syslog, core.util, arch.x86.util;
+    boot.mgr,
+    driver.storage.vfs,
+    driver.storage.types,
+    memory.heap,
+    core.strings,
+    core.strings.helpers,
+    debug.tracer,
+    io.syslog,
+    core.util,
+    arch.x86.util;
 
 type
     THandlerEntry = record
@@ -274,5 +282,9 @@ begin
     HandlerCount := 0;
     io.syslog.logln('FILEDISPATCH', 'INIT END.');
 end;
+
+initialization
+    boot.mgr.registerBoot('driver.storage.filedispatch', @init,
+                          'Initialize File Dispatch', 'driver.storage.vfs');
 
 end.

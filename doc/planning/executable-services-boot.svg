@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1170" height="1000" viewBox="0 0 1170 1000" role="img" aria-labelledby="title desc">
+<title id="title">Asuro boot sequence</title>
+<desc id="desc">Sequence diagram showing kernel dispatch, concurrent registry discovery and controller wait, then service startup on success or a fatal registry error.</desc>
+<rect width="1170" height="1000" fill="#ffffff"/>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#233247"/></marker></defs>
+<g font-family="system-ui, sans-serif" fill="#101828" font-size="15">
+<text x="30" y="37" font-size="25" font-weight="700">Asuro boot sequence</text>
+<path d="M125 94V974" stroke="#a8b2c1" stroke-dasharray="4 5"/>
+<rect x="22" y="58" width="206" height="36" rx="5" fill="#e7edf6" stroke="#667085"/>
+<text x="125" y="81" text-anchor="middle" font-weight="700">Kernel / boot manager</text>
+<path d="M365 94V974" stroke="#a8b2c1" stroke-dasharray="4 5"/>
+<rect x="262" y="58" width="206" height="36" rx="5" fill="#e7edf6" stroke="#667085"/>
+<text x="365" y="81" text-anchor="middle" font-weight="700">File dispatch / loader</text>
+<path d="M585 94V974" stroke="#a8b2c1" stroke-dasharray="4 5"/>
+<rect x="482" y="58" width="206" height="36" rx="5" fill="#e7edf6" stroke="#667085"/>
+<text x="585" y="81" text-anchor="middle" font-weight="700">regd</text>
+<path d="M805 94V974" stroke="#a8b2c1" stroke-dasharray="4 5"/>
+<rect x="702" y="58" width="206" height="36" rx="5" fill="#e7edf6" stroke="#667085"/>
+<text x="805" y="81" text-anchor="middle" font-weight="700">VFS event bus</text>
+<path d="M1045 94V974" stroke="#a8b2c1" stroke-dasharray="4 5"/>
+<rect x="942" y="58" width="206" height="36" rx="5" fill="#e7edf6" stroke="#667085"/>
+<text x="1045" y="81" text-anchor="middle" font-weight="700">svcd</text>
+<rect x="28" y="110" width="510" height="30" rx="5" fill="#f0f4fa" stroke="#667085"/>
+<text x="283" y="130" text-anchor="middle" font-weight="400">Initialize kernel facilities, mount boot media, and publish /bin</text>
+<path d="M125 181H365" fill="none" stroke="#233247" marker-end="url(#arrow)"/>
+<text x="245" y="173" text-anchor="middle" font-weight="400">Dispatch /bin/svc/regd</text>
+<path d="M365 221H125" fill="none" stroke="#233247" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+<text x="245" y="213" text-anchor="middle" font-weight="400">PID or fatal launch error</text>
+<path d="M125 271H365" fill="none" stroke="#233247" marker-end="url(#arrow)"/>
+<text x="245" y="263" text-anchor="middle" font-weight="400">Dispatch /bin/svc/svcd</text>
+<path d="M365 311H125" fill="none" stroke="#233247" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+<text x="245" y="303" text-anchor="middle" font-weight="400">Controller launch result</text>
+<rect x="28" y="333" width="510" height="30" rx="5" fill="#f0f4fa" stroke="#667085"/>
+<text x="283" y="353" text-anchor="middle" font-weight="400">Finish boot callbacks and enable normal scheduling</text>
+<rect x="474" y="389" width="680" height="245" rx="5" fill="none" stroke="#667085"/>
+<rect x="474" y="389" width="680" height="26" rx="5" fill="#e9eef5" stroke="#667085"/>
+<text x="484" y="407" text-anchor="start" font-weight="700">Parallel registry discovery and controller wait</text>
+<rect x="489" y="428" width="390" height="30" rx="5" fill="#f0f4fa" stroke="#667085"/>
+<text x="684" y="448" text-anchor="middle" font-weight="400">regd loads the database and attempts to mount /cfg</text>
+<path d="M585 505H805" fill="none" stroke="#233247" marker-end="url(#arrow)"/>
+<text x="695" y="497" text-anchor="middle" font-weight="400">Publish retained discoveryComplete</text>
+<path d="M1045 552H805" fill="none" stroke="#233247" marker-end="url(#arrow)"/>
+<text x="925" y="544" text-anchor="middle" font-weight="400">Subscribe and await discoveryComplete</text>
+<path d="M805 599H1045" fill="none" stroke="#233247" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+<text x="925" y="591" text-anchor="middle" font-weight="400">Live event or retained replay</text>
+<rect x="255" y="660" width="899" height="305" rx="5" fill="none" stroke="#667085"/>
+<rect x="255" y="660" width="899" height="26" rx="5" fill="#e9eef5" stroke="#667085"/>
+<text x="265" y="678" text-anchor="start" font-weight="700">Registry outcome</text>
+<text x="275" y="709" text-anchor="start" font-weight="700">/cfg mounted successfully</text>
+<rect x="676" y="697" width="455" height="30" rx="5" fill="#f0f4fa" stroke="#667085"/>
+<text x="903.5" y="717" text-anchor="middle" font-weight="400">svcd reads and validates /cfg/asuro/services/</text>
+<rect x="274" y="745" width="863" height="134" rx="5" fill="none" stroke="#667085"/>
+<rect x="274" y="745" width="863" height="26" rx="5" fill="#e9eef5" stroke="#667085"/>
+<text x="284" y="763" text-anchor="start" font-weight="700">Repeat for eligible services in boot-priority order</text>
+<path d="M1045 797H365" fill="none" stroke="#233247" marker-end="url(#arrow)"/>
+<text x="705" y="789" text-anchor="middle" font-weight="400">Dispatch configured executable</text>
+<path d="M365 831H1045" fill="none" stroke="#233247" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+<text x="705" y="823" text-anchor="middle" font-weight="400">Launch result</text>
+<path d="M805 865H1045" fill="none" stroke="#233247" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+<text x="925" y="857" text-anchor="middle" font-weight="400">Readiness events unlock dependents</text>
+<path d="M255 895H1154" stroke="#667085" stroke-dasharray="5 4"/>
+<text x="275" y="921" text-anchor="start" font-weight="700">/cfg mount failed</text>
+<rect x="676" y="907" width="455" height="30" rx="5" fill="#f0f4fa" stroke="#667085"/>
+<text x="903.5" y="927" text-anchor="middle" font-weight="400">Kernel panics independently of svcd</text>
+</g>
+</svg>

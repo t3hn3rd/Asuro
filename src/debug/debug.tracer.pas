@@ -38,7 +38,16 @@ implementation
 
 uses
     boot.mgr,
-    core.util, arch.x86.util, core.strings, io.stdio, io.syslog;
+    core.util,
+    arch.x86.util,
+    core.strings,
+    io.stdio,
+    io.syslog,
+    proc.virtual;
+
+var
+    tracerExecutable : TVirtualExecutable;
+
 
 const
     MAX_TRACE = 40;
@@ -145,7 +154,7 @@ begin
         t_ready:= true;
         push_trace('kmain');
     end;
-    io.stdio.registerCommand('TRACER', @terminal_command_tracer, 'System.Tracer Interface.');
+
 end;
 
 function get_trace_count : uint32;
@@ -187,6 +196,8 @@ begin
 end;
 
 initialization
+    RegisterCommandExecutable(tracerExecutable, '/bin/cmd/tracer', 'tracer',
+        'Usage: tracer - show kernel trace information', @terminal_command_tracer);
     //procedure registerBoot(Name: PChar; InitProc: TBootProc; Status: PChar; DependsOn: PChar);
     boot.mgr.registerBoot('debug.tracer.freeze', @freeze, 'Debug Tracer Freeze', 'io.syslog' );
     boot.mgr.registerBoot('debug.tracer', @init, 'Debug Tracer Initialization', 'io.stdio' );

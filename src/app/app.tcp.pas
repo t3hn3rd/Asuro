@@ -16,8 +16,6 @@ unit app.tcp;
 
 interface
 
-procedure Init;
-
 implementation
 
 uses
@@ -27,7 +25,11 @@ uses
     io.stdio,
     memory.heap,
     proc.mgr,
-    proc.types;
+    proc.types,
+    proc.virtual;
+
+var
+    tcplistenExecutable, tcpconnectExecutable, tcphttpExecutable : TVirtualExecutable;
 
 procedure RecordTransferStatus(error : TError; context : Pointer);
 begin
@@ -280,11 +282,12 @@ begin
     RunTCPClient(params, stdout_buf, stderr_buf, true);
 end;
 
-procedure Init;
-begin
-    registerCommand('TCPLISTEN', @terminal_command_tcplisten, 'Listen on a TCP port and echo received data.');
-    registerCommand('TCPCONNECT', @terminal_command_tcpconnect, 'Connect to a TCP host and send Hello World.');
-    registerCommand('TCPHTTP', @terminal_command_tcphttp, 'Send HTTP GET to a host IP (port 80 default).');
-end;
+initialization
+    RegisterCommandExecutable(tcplistenExecutable, '/bin/cmd/tcplisten', 'tcplisten',
+        'Usage: tcplisten <port>', @terminal_command_tcplisten);
+    RegisterCommandExecutable(tcpconnectExecutable, '/bin/cmd/tcpconnect', 'tcpconnect',
+        'Usage: tcpconnect <ip> <port>', @terminal_command_tcpconnect);
+    RegisterCommandExecutable(tcphttpExecutable, '/bin/cmd/tcphttp', 'tcphttp',
+        'Usage: tcphttp <ip> [port]', @terminal_command_tcphttp);
 
 end.

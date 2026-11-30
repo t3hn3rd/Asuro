@@ -7,9 +7,13 @@ uses
     debug.tracer,
     core.panic;
 
-procedure init;
-
 implementation
+
+uses
+    proc.virtual;
+
+var
+    bsodExecutable : TVirtualExecutable;
 
 procedure terminal_command_bsod(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 begin
@@ -25,9 +29,8 @@ begin
     pop_trace;
 end;
 
-procedure init;
-begin
-    io.stdio.registerCommand('BSOD', @terminal_command_bsod, 'Force a Panic Screen.');
-end;
+initialization
+    RegisterCommandExecutable(bsodExecutable, '/bin/cmd/bsod', 'bsod',
+        'Usage: bsod <error> <info> - trigger the kernel panic screen', @terminal_command_bsod);
 
 end.

@@ -6,13 +6,13 @@ implementation
 
 uses
     arch.x86.bda,
-    boot.mgr,
     core.strings,
     core.ds.lists,
     core.util,
     driver.net.types,
     driver.net.config,
     driver.net.util,
+    driver.storage.filedispatch,
     driver.storage.fs.event,
     driver.storage.fs.registry,
     driver.storage.types,
@@ -21,7 +21,7 @@ uses
     memory.heap,
     proc.mgr,
     proc.types,
-    svc.dhcpd,
+    proc.virtual,
     svc.netd.arp,
     svc.netd.eth,
     svc.netd.icmp,
@@ -41,6 +41,7 @@ type
     end;
 
 var 
+    executable : TVirtualExecutable;
     ethernet :   TEthernetHooks;
     ipv4Config :   TIPv4Configuration;
     advanceTCPTimers :   TTCPAdvanceTimers;
@@ -50,7 +51,8 @@ var
     profileApplied : Boolean;
     dhcpVolume :   TStorage_Volume;
     dhcpFilesystem :   TFilesystem;
-    dhcpPID :   uint32;
+    netdPID, dhcpPID : uint32;
+    dhcpLaunching : Boolean;
     dhcpDesired, dhcpStart, dhcpStopping, leaseOpen :   Boolean;
     leaseToken, restartToken, nameserverToken :   uint8;
     nameserverRevision :   uint64;
@@ -260,37 +262,50 @@ UnlockNetwork(flags);
 end;
 
 procedure SuperviseDHCP;
-
 var
-    flags : uint32;
-    daemon :   PProcessContext;
+    flags, pid : uint32;
+    daemon : PProcessContext;
+    launch : Boolean;
 begin
     flags := LockNetwork;
-if dhcpPID <> 0 then
-    begin
+    if dhcpPID <> 0 then begin
         daemon := findByID(dhcpPID);
-        if daemon = nil then
-            begin
-                dhcpPID := 0;
-                dhcpStopping := false;
-                if dhcpDesired then WithdrawLease;
-            end
-        else if (daemon^.State In [psFinished, psError]) and dhcpDesired then WithdrawLease;
+        if daemon = nil then begin
+            dhcpPID := 0;
+            dhcpStopping := false;
+            if dhcpDesired then WithdrawLease;
+        end else if (daemon^.State in [psFinished, psError]) and dhcpDesired then
+            WithdrawLease;
     end;
-if dhcpDesired and dhcpStart and (dhcpPID = 0) then
-    begin
+    launch := dhcpDesired and dhcpStart and (dhcpPID = 0);
+    if launch then begin
         dhcpStart := false;
-        daemon := proc.mgr.create('dhcpd', @svc.dhcpd.Main, nil, 2);
-        if daemon <> nil then dhcpPID := daemon^.ProcessID
-        else io.syslog.logln('netd', 'Could not start dhcpd.');
+        dhcpLaunching := true;
     end;
-UnlockNetwork(flags);
+    UnlockNetwork(flags);
+    if not launch then exit;
+
+    pid := driver.storage.filedispatch.dispatch('/bin/svc/dhcpd', nil,
+                                              nil, nil, nil);
+    flags := LockNetwork;
+    dhcpPID := pid;
+    dhcpLaunching := false;
+    if (pid <> 0) and dhcpStart then begin
+        dhcpStopping := true;
+        proc.mgr.terminate(pid);
+    end;
+    UnlockNetwork(flags);
+    if pid = 0 then io.syslog.logln('netd', 'Could not start dhcpd.');
 end;
 
-function IsDHCPChild :   Boolean;
+function IsDHCPChild : Boolean;
 begin
-    IsDHCPChild := dhcpDesired and not dhcpStopping and (dhcpPID <> 0) and
-                   (CurrentProcess <> nil) and (CurrentProcess^.ProcessID = dhcpPID);
+    IsDHCPChild := false;
+    if not dhcpDesired or dhcpStopping or (CurrentProcess = nil) then exit;
+    if dhcpPID <> 0 then exit(CurrentProcess^.ProcessID = dhcpPID);
+    { The child can open the lease before dispatch returns its PID to netd. }
+    IsDHCPChild := dhcpLaunching and (CurrentProcess^.ParentID = netdPID) and
+                   stringEquals(@CurrentProcess^.Name[0], 'dhcpd');
 end;
 
 function OpenDHCPControl(volume : PStorage_Volume; directory, name : PChar;
@@ -712,11 +727,15 @@ begin
         proc_sleep_ms(1);
 end;
 
+procedure InitEndpoints; forward;
+
 procedure NetMain(context : PProcessContext);
 
 var 
     deadline :   uint64;
 begin
+    netdPID := context^.ProcessID;
+    InitEndpoints;
     ServeNetwork(context);
     deadline := ChangeDeadlineAfter(250);
     while (dhcpPID <> 0) and (Counters.c64 < deadline) do
@@ -729,7 +748,7 @@ begin
     io.syslog.logln('netd', 'Network service stopped.');
 end;
 
-procedure Init;
+procedure InitEndpoints;
 
 var 
     ipv4Hooks :   TIPv4Hooks;
@@ -741,14 +760,14 @@ begin
     svc.netd.tcp.Init(ethernet, @ipv4Config, arpHooks, ipv4Hooks, advanceTCPTimers);
     svc.netd.udp.Init(ipv4Hooks, ethernet, arpHooks, @ipv4Config);
     MountDHCPControl;
-    if proc.mgr.create('netd', @NetMain, nil, 2) = nil then
-        begin
-            io.syslog.logln('netd', 'Could not start network configuration service.');
-            StopEndpoints;
-        end;
 end;
 
 initialization
-boot.mgr.registerBoot('svc.netd', @Init, 'Network Configuration Service', 'driver.net');
+    executable.Path := '/bin/svc/netd';
+    executable.DisplayName := 'netd';
+    executable.EntryPoint := @NetMain;
+    executable.DefaultPriority := 2;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

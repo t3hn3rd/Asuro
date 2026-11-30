@@ -1,6 +1,6 @@
 # svc.dhcpd
 
-`netd` starts one DHCP daemon when its Ethernet profile enables DHCP. The
+`netd` dispatches `/bin/svc/dhcpd` when its Ethernet profile enables DHCP and tracks the returned child PID. The
 daemon reads the adapter MAC from `/dev/net/interface/e1000/mac`, binds UDP port 68
 through `/dev/net/protocol/udp/bind`, and opens `rx` and `tx` before closing the
 allocation handle.

@@ -165,7 +165,11 @@ function readStatus : uint32;
 
 implementation
 
+uses
+    proc.virtual;
+
 var
+    e1000Executable, macExecutable : TVirtualExecutable;
     bus, slot, func : uint8;
     loaded : boolean;
     card_type : TCardType;
@@ -458,6 +462,10 @@ end;
 
 procedure console_command_mac(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 begin
+    if not loaded then begin
+        io.stdio.bufWriteStrLn(stderr_buf, 'E1000 adapter is unavailable.');
+        exit;
+    end;
     writeMACAddress(@mac[0], stdout_buf);
 end;
 
@@ -500,6 +508,10 @@ procedure terminal_command_e1000status(Params : PParamList; stdin_buf, stdout_bu
 var
     queued, dropped, dispatched : uint32;
 begin
+    if not loaded then begin
+        io.stdio.bufWriteStrLn(stderr_buf, 'E1000 adapter is unavailable.');
+        exit;
+    end;
     io.stdio.bufWriteStr(stdout_buf, 'Card: ');
     case card_type of
         ctUnknown:io.stdio.bufWriteStrLn(stdout_buf, 'Unknown');
@@ -607,8 +619,7 @@ begin
         load:= true;   
         loaded := true;
 
-        if load then registercommand('E1000', @terminal_command_e1000status, 'driver.net.dev.e1000 Information.');
-        if load then registercommand('MAC', @console_command_mac, 'Print MAC Address.');
+
     end;
 
     io.syslog.logln('driver.net.dev.e1000 Driver', 'Load Finish.');
@@ -706,6 +717,10 @@ begin
 end;
 
 Initialization
+    RegisterCommandExecutable(e1000Executable, '/bin/cmd/e1000', 'e1000',
+        'Usage: e1000 - show Ethernet controller status', @terminal_command_e1000status);
+    RegisterCommandExecutable(macExecutable, '/bin/cmd/mac', 'mac',
+        'Usage: mac - show the Ethernet controller MAC address', @console_command_mac);
     boot.mgr.registerBoot('driver.net.dev.e1000', @Init, 'E1000 Network Card Driver', BOOT_MGR_BARRIER_DEVICE);
 
 end.

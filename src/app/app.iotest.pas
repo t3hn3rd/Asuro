@@ -18,15 +18,22 @@ interface
 uses
     io.stdio, debug.tracer;
 
-procedure init();
-
 implementation
 
 uses
-    driver.storage.vfs, driver.storage.types,
-    memory.heap, core.util, arch.x86.util,
-    core.strings, arch.x86.bda,
-    proc.mgr, proc.types;
+    driver.storage.vfs,
+    driver.storage.types,
+    memory.heap,
+    core.util,
+    arch.x86.util,
+    core.strings,
+    arch.x86.bda,
+    proc.mgr,
+    proc.types,
+    proc.virtual;
+
+var
+    iotestExecutable : TVirtualExecutable;
 
 const
     DEFAULT_FILE_SIZE = 25 * 1024 * 1024;  { 25 MB }
@@ -600,10 +607,8 @@ begin
     kfree(puint32(verBuf));
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('iotest.init');
-    io.stdio.registerCommand('IOTEST', @run, 'Write and read-verify a file. Usage: IOTEST [size] [path]');
-end;
+initialization
+    RegisterCommandExecutable(iotestExecutable, '/bin/cmd/iotest', 'iotest',
+        'Usage: iotest [size] [path] - write and read-verify a file', @run);
 
 end.

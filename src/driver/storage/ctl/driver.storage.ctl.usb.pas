@@ -29,12 +29,33 @@ procedure UnitTest;
 
 implementation
 
-uses boot.mgr, driver.mgr, memory.heap, driver.storage.types,
-     driver.storage.mgr, driver.bus.usb.core, driver.bus.usb.types,
-     proc.mgr, proc.types, arch.x86.bda, arch.x86.isr.tmr0,
-     core.util, arch.x86.util, io.syslog, io.stdio, core.strings,
-     driver.storage.vfs, driver.storage.vol.mgr, core.ds.lists,
-     driver.storage.iorequest, test.harness;
+uses
+    boot.mgr,
+    driver.mgr,
+    memory.heap,
+    driver.storage.types,
+    driver.storage.mgr,
+    driver.bus.usb.core,
+    driver.bus.usb.types,
+    proc.mgr,
+    proc.types,
+    arch.x86.bda,
+    arch.x86.isr.tmr0,
+    core.util,
+    arch.x86.util,
+    io.syslog,
+    io.stdio,
+    core.strings,
+    driver.storage.vfs,
+    driver.storage.vol.mgr,
+    core.ds.lists,
+    driver.storage.iorequest,
+    test.harness,
+    proc.virtual;
+
+var
+    usbmsctestExecutable : TVirtualExecutable;
+
 
 const
     CBW_SIGNATURE = $43425355;
@@ -1215,7 +1236,7 @@ end;
 procedure init;
 var id : TDeviceIdentifier;
 begin
-    io.stdio.registerCommand('USBMSCTEST', @test_command, 'Test USB mass storage protocol without disk I/O');
+
     Worker := proc.mgr.create('usb.storage', @worker_loop, nil, 1);
     if Worker = nil then exit;
     register_completion_hook(@wake_worker);
@@ -1226,5 +1247,7 @@ begin
 end;
 
 initialization
+    RegisterCommandExecutable(usbmsctestExecutable, '/bin/cmd/usbmsctest', 'usbmsctest',
+        'Usage: usbmsctest - run simulated USB mass-storage tests', @test_command);
     boot.mgr.registerBoot('driver.storage.ctl.usb', @init, 'USB Mass Storage Driver', BOOT_MGR_BARRIER_DEVICE);
 end.

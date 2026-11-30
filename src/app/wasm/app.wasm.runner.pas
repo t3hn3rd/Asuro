@@ -14,17 +14,32 @@ unit app.wasm.runner;
 interface
 
 uses
-    io.stdio, debug.tracer;
+    io.stdio,
+    debug.tracer;
 
 procedure init;
 
 implementation
 
 uses
-    driver.storage.vfs, driver.storage.types, memory.heap, core.strings, io.syslog, core.util, arch.x86.util,
-    proc.mgr, proc.types, driver.storage.filedispatch,
-    app.wasm.shim, app.wasm.io, app.wasm.cleanup,
-    wasm, wasm.types.builtin, wasm.types.context, wasm.types.constants;
+    driver.storage.vfs,
+    driver.storage.types,
+    memory.heap,
+    core.strings,
+    io.syslog,
+    core.util,
+    arch.x86.util,
+    proc.loader,
+    proc.mgr,
+    proc.types,
+    driver.storage.filedispatch,
+    app.wasm.shim,
+    app.wasm.io,
+    app.wasm.cleanup,
+    wasm,
+    wasm.types.builtin,
+    wasm.types.context,
+    wasm.types.constants;
 
 const
     WASM_TICK_BUDGET = 1024;  { opcodes per yield iteration }
@@ -35,7 +50,7 @@ const
 { Serialize a PParamList into a flat null-terminated buffer stored
   in the shim.  Each param becomes a null-terminated string packed
   consecutively.  Sets shim^.ArgCount, ArgBuf, ArgBufSize. }
-procedure serializeParams(shim : PProcessWASMShim; params : PParamList);
+function serializeParams(shim : PProcessWASMShim; params : PParamList) : Boolean;
 var
     p       : PParamList;
     total   : uint32;
@@ -43,6 +58,7 @@ var
     slen    : uint32;
     dest    : uint32;
 begin
+    serializeParams := false;
     { First pass: count params and total buffer size }
     count := 0;
     total := 0;
@@ -50,6 +66,7 @@ begin
     while p <> nil do begin
         if p^.Param <> nil then begin
             slen := core.strings.stringSize(p^.Param);
+            if slen >= High(uint32) - total then exit;
             total := total + slen + 1; { string + null terminator }
             inc(count);
         end;
@@ -61,11 +78,12 @@ begin
 
     if (count = 0) or (total = 0) then begin
         shim^.ArgBuf := nil;
-        exit;
+        exit(true);
     end;
 
     { Allocate and fill }
     shim^.ArgBuf := pchar(kalloc(total));
+    if shim^.ArgBuf = nil then exit;
     memset(uint32(shim^.ArgBuf), 0, total);
     dest := 0;
     p := params;
@@ -79,6 +97,7 @@ begin
         end;
         p := p^.Next;
     end;
+    serializeParams := true;
 end;
 
 { ---- Process entry point ---- }
@@ -142,6 +161,11 @@ end;
 
 { ---- File handler (called by driver.storage.filedispatch) ---- }
 
+procedure prepare_wasm_process(ctx : PProcessContext);
+begin
+    PProcessWASMShim(ctx^.Local)^.ProcessCtx := ctx;
+end;
+
 function wasm_file_handler(path : pchar;
                            params : PParamList;
                            stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
@@ -150,26 +174,23 @@ var
     wctx     : PWASMProcessContext;
     buf      : puint8;
     fh       : TFileHandle;
-    err      : TError;
     fsize    : uint32;
     bytesRead : uint32;
-    processCtx : PProcessContext;
 begin
     debug.tracer.push_trace('wasmrunner.handler');
     wasm_file_handler := 0;
 
-    { 1. Open file once — omRead pre-loads the data and gives us the size }
-    err := eNone;
-    fh := driver.storage.vfs.OpenFile(path, omRead, @err);
-    if (fh = 0) or (err <> eNone) then begin
+    { 1. Open the executable and get its size. }
+    fh := driver.storage.vfs.OpenFile(path, omRead, nil);
+    if fh = 0 then begin
         io.stdio.bufWriteStrLn(stderr_buf, 'WASM: cannot open file');
         exit;
     end;
 
     fsize := driver.storage.vfs.FileSizeFromHandle(fh);
-    if fsize = 0 then begin
+    if fsize < 8 then begin
         driver.storage.vfs.CloseFile(fh);
-        io.stdio.bufWriteStrLn(stderr_buf, 'WASM: file is empty or cannot determine size');
+        io.stdio.bufWriteStrLn(stderr_buf, 'WASM: incomplete binary header');
         exit;
     end;
 
@@ -184,21 +205,13 @@ begin
     bytesRead := driver.storage.vfs.ReadFile(fh, 0, buf, fsize);
     driver.storage.vfs.CloseFile(fh);
 
-    if bytesRead = 0 then begin
+    if bytesRead <> fsize then begin
         kfree(void(buf));
         io.stdio.bufWriteStrLn(stderr_buf, 'WASM: file read failed');
         exit;
     end;
 
-    { 3. Parse the WASM binary }
-    wctx := wasm_load(buf, TWASMPUInt8(uint32(buf) + bytesRead));
-    if (wctx = nil) or (not wctx^.ValidBinary) then begin
-        kfree(void(buf));
-        io.stdio.bufWriteStrLn(stderr_buf, 'WASM: invalid binary');
-        exit;
-    end;
-
-    { 4. Create the shim }
+    { 3. Create the shim before loading the VM state it owns. }
     shim := PProcessWASMShim(kalloc(SizeOf(TProcessWASMShim)));
     if shim = nil then begin
         kfree(void(buf));
@@ -206,13 +219,25 @@ begin
         exit;
     end;
     memset(uint32(shim), 0, SizeOf(TProcessWASMShim));
-    shim^.WASMCtx := wctx;
     shim^.FileBuffer := buf;
     shim^.FileSize := bytesRead;
     shim^.FaultKind := wfNone;
 
+    { 4. Parse the WASM binary. }
+    wctx := wasm_load(buf, TWASMPUInt8(uint32(buf) + bytesRead));
+    shim^.WASMCtx := wctx;
+    if (wctx = nil) or (not wctx^.ValidBinary) then begin
+        wasm_resource_cleanup(void(shim));
+        io.stdio.bufWriteStrLn(stderr_buf, 'WASM: invalid binary');
+        exit;
+    end;
+
     { 5. Serialize command-line params into the shim }
-    serializeParams(shim, params);
+    if not serializeParams(shim, params) then begin
+        wasm_resource_cleanup(void(shim));
+        io.stdio.bufWriteStrLn(stderr_buf, 'WASM: could not prepare arguments');
+        exit;
+    end;
 
     { 6. Wire up WASI hooks to our IO bridge }
     wasm_set_fd_write(wctx, @app.wasm.io.asuro_fd_write);
@@ -233,28 +258,14 @@ begin
                             @app.wasm.io.asuro_wasi_args_get);
     wasm_register_wasi_preview1(wctx);
 
-    { 7. Create the process }
-    processCtx := proc.mgr.create('WASM', @wasm_entry, void(shim), 5);
-    if processCtx = nil then begin
-        kfree(void(buf));
-        if shim^.ArgBuf <> nil then kfree(void(shim^.ArgBuf));
-        kfree(void(shim));
+    { WASI arguments already live in the shim. }
+    wasm_file_handler := proc.loader.launch(path, 'WASM', @wasm_entry,
+        void(shim), 5, nil, stdin_buf, stdout_buf, stderr_buf, false,
+        @prepare_wasm_process, @wasm_resource_cleanup);
+    if wasm_file_handler = 0 then begin
+        wasm_resource_cleanup(void(shim));
         io.stdio.bufWriteStrLn(stderr_buf, 'WASM: failed to create process');
-        exit;
     end;
-
-    { 8. Attach StdIO }
-    processCtx^.StdIn := stdin_buf;
-    processCtx^.StdOut := stdout_buf;
-    processCtx^.StdErr := stderr_buf;
-
-    { 9. Complete the shim }
-    shim^.ProcessCtx := processCtx;
-
-    { 10. Register cleanup for kill-safety }
-    proc.mgr.bindResource(processCtx, rkCustom, void(shim), @app.wasm.cleanup.wasm_resource_cleanup);
-
-    wasm_file_handler := processCtx^.ProcessID;
 end;
 
 { ---- Initialisation ---- }

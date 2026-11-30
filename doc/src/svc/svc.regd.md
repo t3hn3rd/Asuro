@@ -114,11 +114,7 @@ the service keeps it intact and disables disk saves for that session.
 
 ## Startup readiness
 
-A boot-manager dependency on `svc.regd` orders worker creation only.
-Consumers wait for the retained `svc.regd:discoveryComplete` event through
-`/dev/event` before reading `/cfg`. Discovery completion includes cases
-where the registry could not be loaded. The graphics service waits for
-this event while the splash is visible.
+A boot-manager dependency on `svc.regd` orders dispatch of `/bin/svc/regd`. Consumers wait for the retained `svc.regd:discoveryComplete` event through `/dev/event` before reading `/cfg`. The registry publishes the event after a successful mount. Startup failure or an unexpected registry exit causes a kernel panic. The graphics service waits for the event while the splash is visible.
 The GPU reads the mode from `/cfg/asuro/driver/video/gpu` and tries the
 available drivers in priority order, just as it does for `SETRES`.
 `resolution/width.u32` and `resolution/height.u32` are UINT32 values,

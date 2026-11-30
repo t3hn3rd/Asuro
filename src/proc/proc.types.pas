@@ -85,6 +85,8 @@ type
         StdIn       : POutBuf;
         StdOut      : POutBuf;
         StdErr      : POutBuf;
+        LaunchParams : PParamList;
+        ExecutablePath : PChar;
 
         { Entry point }
         EntryPoint  : TProcessEntryPoint;

@@ -19,13 +19,13 @@ procedure UnitTest;
 implementation
 
 uses
-    driver.video.desktop,
     driver.storage.fs.mgr,
     memory.heap,
     driver.video.lvgl,
     driver.storage.vol.mbr,
     proc.mgr,
     proc.types,
+    proc.virtual,
     driver.storage.mgr,
     driver.storage.types,
     core.strings,
@@ -34,7 +34,9 @@ uses
     driver.video,
     driver.storage.vol.mgr,
     driver.video.windows,
-    core.util, arch.x86.util, test.harness;
+    core.util,
+    arch.x86.util,
+    test.harness;
 
 const
     WIN_W = 740;
@@ -46,6 +48,7 @@ const
     SEL_VOLUME = 2;
 
 var
+    executable         : TVirtualExecutable;
     win_id             : uint32;
     proc_pid           : uint32;
     sidebar            : Plv_obj;
@@ -91,7 +94,6 @@ type
 { ============================================================
   Forward declarations
   ============================================================ }
-procedure launch; forward;
 procedure diskutil_entry(ctx : PProcessContext); forward;
 procedure onClose(wid: uint32); forward;
 procedure refreshSidebar; forward;
@@ -1734,13 +1736,12 @@ end;
 { ============================================================
   Launch — create the window and populate it
   ============================================================ }
-procedure launch;
+procedure OpenDiskUtility(ctx : PProcessContext);
 var
     scr_w, scr_h : sint32;
     wx, wy       : sint32;
     content      : Plv_obj;
     lbl          : Plv_obj;
-    ctx          : PProcessContext;
 begin
     debug.tracer.push_trace('diskutil.launch');
 
@@ -1842,14 +1843,18 @@ begin
 
     refreshSidebar;
 
-    { Create process so app.diskutil appears in PS and is manageable }
-    ctx := proc.mgr.create('Disk Utility', @diskutil_entry, nil, 1);
-    if ctx <> nil then begin
-        proc_pid := ctx^.ProcessID;
-        driver.video.windows.setWindowOwner(win_id, ctx^.ProcessID);
-    end;
+    proc_pid := ctx^.ProcessID;
+    driver.video.windows.setWindowOwner(win_id, ctx^.ProcessID);
 
     debug.tracer.pop_trace;
+end;
+
+procedure Main(ctx : PProcessContext);
+begin
+    lvgl_lock;
+    OpenDiskUtility(ctx);
+    lvgl_unlock;
+    if proc_pid = ctx^.ProcessID then diskutil_entry(ctx);
 end;
 
 { ============================================================
@@ -1904,8 +1909,15 @@ begin
     storage_dirty_flag := 0;
     storage_watch_id := 0;
     ui_session_id := 1;
-    driver.video.desktop.registerProgram('Disk Utility', @launch);
     debug.tracer.pop_trace;
 end;
+
+initialization
+    executable.Path := '/bin/app/diskutil';
+    executable.DisplayName := 'Disk Utility';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 1;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

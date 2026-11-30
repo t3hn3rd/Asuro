@@ -48,9 +48,10 @@ procedure UnitTest;
 implementation
 
 uses
-    boot.mgr,
+    core.panic,
     proc.mgr,
     proc.types,
+    proc.virtual,
     driver.storage.vfs,
     driver.storage.fs.registry,
     core.ds.hashmap,
@@ -107,6 +108,7 @@ var
     sources, writeSource, fallbackSources : PSource;
     root : PNode;
     scanStarted, scanComplete : Boolean;
+    executable : TVirtualExecutable;
     mounted : Boolean;
     changeVersion : uint32 = 1;
     savedGeneration : QWord;
@@ -1452,7 +1454,7 @@ procedure CompleteDiscovery;
 begin
     scanComplete := true;
     if not PublishDiscovery then
-        io.syslog.logln('registry', 'Could not publish discovery completion.');
+        panic('svc.regd', 'Could not publish registry discovery completion.', nil);
 end;
 
 type
@@ -1852,19 +1854,23 @@ var
 begin
     control := OpenFile(REGISTRY_CONTROL, omReadWrite, nil);
     if control = 0 then begin
-        io.syslog.logln('registry', 'Could not open registry service control.');
-        CompleteDiscovery;
+        panic('svc.regd', 'Could not open registry service control.', nil);
         exit;
     end;
     bindResource(ctx, rkCustom, @root, @ReleaseRegistryState);
-    if LoadRegistry then begin
-        ready[0] := REGISTRY_PROTOCOL;
-        ready[1] := REGISTRY_READY;
-        ready[2] := Ord(eNone);
-        mounted := WriteFile(control, 0, PUInt8(@ready[0]), SizeOf(ready)) = SizeOf(ready);
-        if mounted then io.syslog.logln('registry', 'Mounted /cfg.')
-        else io.syslog.logln('registry', 'Could not mount /cfg.');
+    if not LoadRegistry then begin
+        panic('svc.regd', 'Could not load the registry database.', nil);
+        exit;
     end;
+    ready[0] := REGISTRY_PROTOCOL;
+    ready[1] := REGISTRY_READY;
+    ready[2] := Ord(eNone);
+    mounted := WriteFile(control, 0, PUInt8(@ready[0]), SizeOf(ready)) = SizeOf(ready);
+    if not mounted then begin
+        panic('svc.regd', 'Could not mount /cfg.', nil);
+        exit;
+    end;
+    io.syslog.logln('registry', 'Mounted /cfg.');
     CompleteDiscovery;
     savedVersion := 1;
     RegistryPump(ctx, control, savedVersion);
@@ -1876,14 +1882,6 @@ begin
             io.syslog.logln('registry', 'Database flush complete.')
         else
             io.syslog.logln('registry', 'Database flush failed during shutdown.');
-    end;
-end;
-
-procedure Init;
-begin
-    if proc.mgr.create('regd', @RegistryMain, nil, 2) = nil then begin
-        io.syslog.logln('registry', 'Could not start registry loader.');
-        CompleteDiscovery;
     end;
 end;
 
@@ -2042,7 +2040,11 @@ end;
 
 initialization
     cacheBudget := REGISTRY_DEFAULT_CACHE_BYTES;
-    boot.mgr.registerBoot('svc.regd', @Init, 'Load Settings Registry',
-                          'driver.storage.vol.mount');
+    executable.Path := '/bin/svc/regd';
+    executable.DisplayName := 'regd';
+    executable.EntryPoint := @RegistryMain;
+    executable.DefaultPriority := 2;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

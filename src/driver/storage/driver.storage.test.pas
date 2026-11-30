@@ -31,13 +31,10 @@ unit driver.storage.test;
 interface
 
 procedure UnitTest;
-procedure init;
-
 implementation
 
 uses
     test.harness,
-    boot.mgr,
     core.ds.hashmap,
     memory.heap,
     driver.storage.vol.mbr,
@@ -47,9 +44,16 @@ uses
     core.strings,
     io.syslog,
     debug.tracer,
-    core.util, arch.x86.util, arch.x86.bda,
+    core.util,
+    arch.x86.util,
+    arch.x86.bda,
     driver.storage.vfs,
-    driver.storage.vol.mgr;
+    driver.storage.vol.mgr,
+    proc.virtual;
+
+var
+    stortestExecutable, disktestExecutable : TVirtualExecutable;
+
 
 { ============================================================
   run_tests — shared test body called by both UnitTest (boot)
@@ -457,17 +461,10 @@ end;
 { ============================================================
   init — register the storage terminal commands
   ============================================================ }
-procedure init;
-begin
-    debug.tracer.push_trace('driver.storage.test.init');
-    io.stdio.registerCommand('STORTEST', @cmd_stortest,
-        'Run storage subsystem unit tests.');
-    io.stdio.registerCommand('DISKTEST', @cmd_disktest,
-        'DESTRUCTIVE: wipe disk 0, format FAT32 4MB, write+read file.');
-    debug.tracer.pop_trace;
-end;
-
 initialization
-    boot.mgr.registerBoot('driver.storage.test', @init, 'Storage System Test Commands', BOOT_MGR_BARRIER_LATE);
+    RegisterCommandExecutable(stortestExecutable, '/bin/cmd/stortest', 'stortest',
+        'Usage: stortest - run storage I/O regression tests', @cmd_stortest);
+    RegisterCommandExecutable(disktestExecutable, '/bin/cmd/disktest', 'disktest',
+        'Usage: disktest - run disk tests', @cmd_disktest);
 
 end.

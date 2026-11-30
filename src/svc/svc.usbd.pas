@@ -10,33 +10,41 @@ unit svc.usbd;
 
 interface
 
-procedure init;
-
 implementation
 
 uses
-    boot.mgr,
     driver.bus.usb.core,
+    driver.storage.fs.event,
+    driver.storage.types,
+    driver.storage.vfs,
     proc.mgr,
     proc.types,
-    io.syslog;
+    proc.virtual;
+
+const
+    ENDPOINT = '/dev/event/svc.usbd';
+
+var
+    executable : TVirtualExecutable;
 
 { driver.bus.usb daemon process entry point — polls for hotplug events once per second. }
 procedure usbd_loop(ctx : PProcessContext);
 begin
-    while true do begin
+    if CreateDirectory(ENDPOINT, nil) <> eNone then exit;
+    if not DeclareEvent(ENDPOINT, 'ready', true) then exit;
+    if not PublishEvent(ENDPOINT, 'ready') then exit;
+    while not (ctx^.PendingMsg in [smTerminate, smKill]) do begin
         driver.bus.usb.core.usb_check_hotplug;
         proc.mgr.proc_sleep_ms(1000);
     end;
 end;
 
-procedure init;
-begin
-    proc.mgr.create('usbd', @usbd_loop, nil, 2);
-    io.syslog.logln('usbd', 'driver.bus.usb hotplug daemon spawned.');
-end;
-
 Initialization
-    boot.mgr.registerBoot('svc.usbd', @init, 'USB Daemon', BOOT_MGR_BARRIER_LATE);
+    executable.Path := '/bin/svc/usbd';
+    executable.DisplayName := 'usbd';
+    executable.EntryPoint := @usbd_loop;
+    executable.DefaultPriority := 2;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

@@ -2,8 +2,6 @@ unit app.settings;
 
 interface
 
-procedure Launch;
-
 implementation
 
 uses
@@ -23,7 +21,8 @@ uses
     io.syslog,
     memory.heap,
     proc.mgr,
-    proc.types;
+    proc.types,
+    proc.virtual;
 
 const
     SETTINGS_ROOT = '/cfg/settings';
@@ -69,6 +68,7 @@ type
     end;
 
 var
+    executable : TVirtualExecutable;
     sections, selectedSection : PEntry;
     windowID, windowOwner : uint32;
     allButton, searchBox, results, applyButton, statusLabel : Plv_obj;
@@ -1584,15 +1584,12 @@ begin
     proc.mgr.proc_exit(0);
 end;
 
-procedure Launch;
-begin
-    if isWindowOpen(windowID) then begin
-        focusWindow(windowID);
-        if searchBox <> nil then lv_group_focus_obj(searchBox);
-        exit;
-    end;
-    if proc.mgr.findByName('Settings') = nil then
-        proc.mgr.create('Settings', @SettingsMain, nil, 1);
-end;
+initialization
+    executable.Path := '/bin/app/settings';
+    executable.DisplayName := 'Settings';
+    executable.EntryPoint := @SettingsMain;
+    executable.DefaultPriority := 1;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

@@ -107,6 +107,7 @@ nav:
         - Scheduler: src/arch/x86/proc/arch.x86.proc.sched.md
     - Boot:
       - Boot Manager: src/boot/boot.mgr.md
+      - Service Bootstrap: src/boot/boot.services.md
       - Splash Screen: src/boot/boot.splash.md
     - Core:
       - Core Init: src/core/core.md
@@ -150,6 +151,8 @@ nav:
     - Processes:
       - Types: src/proc/proc.types.md
       - Manager: src/proc/proc.mgr.md
+      - Loader: src/proc/proc.loader.md
+      - Virtual Executables: src/proc/proc.virtual.md
       - Test Processes: src/proc/proc.testprocs.md
     - I/O:
       - Standard I/O: src/io/io.stdio.md
@@ -199,6 +202,7 @@ nav:
           - ISO 9660: src/driver/storage/fs/driver.storage.fs.iso9660.md
           - AsFS: src/driver/storage/fs/driver.storage.fs.asfs.md
           - Event Bus: src/driver/storage/fs/driver.storage.fs.event.md
+          - LayerFS: src/driver/storage/fs/driver.storage.fs.layerfs.md
           - Service Mailbox: src/driver/storage/fs/driver.storage.fs.service.md
           - Registry: src/driver/storage/fs/driver.storage.fs.registry.md
         - Volumes:
@@ -245,6 +249,7 @@ nav:
     - Services:
       - Graphics Daemon: src/svc/svc.gfxd.md
       - Settings Registry: src/svc/svc.regd.md
+      - Service Controller: src/svc/svc.svcd.md
       - Settings Service: src/svc/svc.cfgd.md
       - Network Service:
           - Configuration: src/svc/netd/svc.netd.md

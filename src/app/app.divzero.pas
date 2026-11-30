@@ -15,12 +15,15 @@ interface
 uses
     io.stdio, debug.tracer;
 
-procedure init();
-
 implementation
 
 uses
-    svc.gfxd;
+    svc.gfxd,
+    proc.virtual;
+
+var
+    div0Executable, pfExecutable, crashgfxdExecutable : TVirtualExecutable;
+
 
 { ---- Command entry point (runs as a process) ---- }
 
@@ -45,12 +48,12 @@ begin
     svc.gfxd.SHOULD_CRASH := true;  { set flag to trigger crash in graphics service }
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('divzero.init');
-    io.stdio.registerCommand('DIV0', @run_div0, 'Force a divide by zero exception.');
-    io.stdio.registerCommand('PF', @run_pf, 'Force a page fault.');
-    io.stdio.registerCommand('CRASHGFXD', @run_div0_gfxd, 'Force a divide by zero exception in the graphics service.');
-end;
+initialization
+    RegisterCommandExecutable(div0Executable, '/bin/cmd/div0', 'div0',
+        'Usage: div0 - trigger a divide-by-zero test fault', @run_div0);
+    RegisterCommandExecutable(pfExecutable, '/bin/cmd/pf', 'pf',
+        'Usage: pf - trigger a page-fault test', @run_pf);
+    RegisterCommandExecutable(crashgfxdExecutable, '/bin/cmd/crashgfxd', 'crashgfxd',
+        'Usage: crashgfxd - trigger a test fault in the graphics service', @run_div0_gfxd);
 
 end.

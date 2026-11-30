@@ -16,9 +16,13 @@ interface
 uses
     io.stdio, driver.video.gpu, core.util, arch.x86.util, core.strings, debug.tracer, io.syslog;
 
-procedure init();
-
 implementation
+
+uses
+    proc.virtual;
+
+var
+    setresExecutable : TVirtualExecutable;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 var
@@ -73,11 +77,8 @@ begin
     debug.tracer.pop_trace;
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('setres.init');
-    io.stdio.registerCommand('SETRES', @Run, 'Set display resolution. Usage: SETRES <width> <height>');
-    debug.tracer.pop_trace;
-end;
+initialization
+    RegisterCommandExecutable(setresExecutable, '/bin/cmd/setres', 'setres',
+        'Usage: setres <width> <height>', @Run);
 
 end.

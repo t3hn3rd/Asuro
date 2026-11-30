@@ -42,12 +42,10 @@ uses
     //drivers
     driver.mgr,
     //dispatch
-    driver.storage.filedispatch,
     //wasm
     app.wasm.runner,
     app.divzero,
-    app.bsod,
-    app.vterminal;
+    app.bsod;
 
 { Initialize all baked-in programs }
 procedure init();
@@ -58,55 +56,43 @@ uses
     core.version,
     //command provider units
     arch.x86.cpu,
+    proc.virtual,
     app.diskcmd,
     driver.bus.usb.core,
     app.diskutil,
     app.notepad,
     app.partcmd,
-    app.volcmd,
-    app.filebrowser;
+    app.volcmd;
+
+var
+    cpuExecutable, psExecutable : TVirtualExecutable;
+    devExecutable, killExecutable, terminateExecutable, usbExecutable : TVirtualExecutable;
 
 procedure init();
 begin
     debug.tracer.push_trace('app.mgr.init');
 
-    { Register commands from provider units }
-    io.stdio.registerCommand('CPU', @arch.x86.cpu.Terminal_Command_CPU, 'CPU Info.');
-    io.stdio.registerCommand('DEV', @driver.mgr.terminal_command_dev, 'Driver Management Interface.');
-    io.stdio.registerCommand('PS', @proc.mgr.terminal_command_ps, 'List running processes.');
-    io.stdio.registerCommand('KILL', @proc.mgr.terminal_command_kill, 'Force-kill a process by PID.');
-    io.stdio.registerCommand('TERMINATE', @proc.mgr.terminal_command_terminate, 'Gracefully terminate a process by PID.');
-    io.stdio.registerCommand('USB', @driver.bus.usb.core.terminal_command_usb, 'driver.bus.usb subsystem information.');
-
-    { File dispatch — must init before apps that register handlers }
-    driver.storage.filedispatch.init();
-
     { Initialize baked-in programs }
-    app.diskcmd.init();
-    app.partcmd.init();
-    app.volcmd.init();
     app.diskutil.init();
     app.notepad.init();
-    app.md5sum.init();
-    app.base64.init();
-    app.dhclient.init();
-    app.vbeinfo.init();
-    app.testcmd.init();
-    app.ping.init();
-    app.netinfo.Init;
-    app.tcp.Init;
-    app.meminfo.init();
     { WASM & remaining apps }
     app.wasm.runner.init();
-    app.setres.init();
-    app.divzero.init();
-    app.bsod.init();
-    app.vterminal.init;
-    app.filebrowser.init();
-    app.iotest.init();
 end;
 
 Initialization
+    RegisterCommandExecutable(cpuExecutable, '/bin/cmd/cpu', 'cpu',
+        'Usage: cpu - show processor information', @arch.x86.cpu.Terminal_Command_CPU);
+    RegisterCommandExecutable(psExecutable, '/bin/cmd/ps', 'ps',
+        'Usage: ps - list processes', @proc.mgr.terminal_command_ps);
+    RegisterCommandExecutable(devExecutable, '/bin/cmd/dev', 'dev',
+        'Usage: dev <drivers|devices|driverex>', @driver.mgr.terminal_command_dev);
+    RegisterCommandExecutable(killExecutable, '/bin/cmd/kill', 'kill',
+        'Usage: kill <hex PID> - force a process to exit', @proc.mgr.terminal_command_kill);
+    RegisterCommandExecutable(terminateExecutable, '/bin/cmd/terminate', 'terminate',
+        'Usage: terminate <hex PID> - request graceful process exit',
+        @proc.mgr.terminal_command_terminate);
+    RegisterCommandExecutable(usbExecutable, '/bin/cmd/usb', 'usb',
+        'Usage: usb - show USB controllers and devices', @driver.bus.usb.core.terminal_command_usb);
     boot.mgr.registerBoot('app.mgr', @init, 'Program Manager', BOOT_MGR_BARRIER_LATE);
 
 end.

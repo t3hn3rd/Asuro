@@ -6,7 +6,6 @@ implementation
 
 uses
     arch.x86.bda,
-    boot.mgr,
     core.ds.lists,
     core.strings,
     core.util,
@@ -21,6 +20,7 @@ uses
     memory.heap,
     proc.mgr,
     proc.types,
+    proc.virtual,
     svc.dnsd.resolver;
 
 const
@@ -54,6 +54,7 @@ type
     end;
 
 var
+    executable : TVirtualExecutable;
     filesystem : TFilesystem;
     volume : TStorage_Volume;
     sourceToken, nameserverToken, manualToken : uint8;
@@ -700,11 +701,14 @@ begin
     if dhcp <> 0 then CloseFile(dhcp);
 end;
 
+procedure InitFilesystem; forward;
+
 procedure Main(context : PProcessContext);
 var
     registry, root : TFileHandle;
     node : PDNSLabel;
 begin
+    InitFilesystem;
     if CreateDirectory(EVENT_PATH, nil) <> eNone then exit;
     if not (DeclareEvent(EVENT_PATH, 'ready', true) and
             DeclareEvent(EVENT_PATH, 'dns.nameservers.changed', false)) then
@@ -733,7 +737,7 @@ begin
     DeleteDirectory(EVENT_PATH, nil);
 end;
 
-procedure Init;
+procedure InitFilesystem;
 begin
     filesystem.sName := 'dns';
     filesystem.readDirCallback := @ListDNS;
@@ -747,11 +751,14 @@ begin
     filesystem.queryChangeCallback := @QueryDNS;
     volume.filesystem := @filesystem;
     volume.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
-    if proc.mgr.create('dnsd', @Main, nil, 2) = nil then
-        io.syslog.logln('dnsd', 'Could not start DNS service.');
 end;
 
 initialization
-    boot.mgr.registerBoot('svc.dnsd', @Init, 'DNS Service', 'svc.netd');
+    executable.Path := '/bin/svc/dnsd';
+    executable.DisplayName := 'dnsd';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 2;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

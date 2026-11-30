@@ -69,7 +69,18 @@ function send_read_capacity(device : PAHCI_Device; sectorCount : puint32; blockS
 
 implementation
 
-uses arch.x86.bda, arch.x86.isr.tmr0, core.panic, io.stdio, core.strings, test.harness;
+uses
+    arch.x86.bda,
+    arch.x86.isr.tmr0,
+    core.panic,
+    io.stdio,
+    core.strings,
+    test.harness,
+    proc.virtual;
+
+var
+    ahcitestExecutable : TVirtualExecutable;
+
 
 const
     AHCI_ENABLE_NCQ = true;
@@ -106,7 +117,7 @@ begin
     devID.ex:= nil;
     driver.mgr.register_driver('ATA/PI driver.storage.ctl.ahci Driver', @devID, @load);
     arch.x86.isr.tmr0.hook(uint32(@ahci_watchdog));
-    io.stdio.registerCommand('AHCITEST',@cmd_ahcitest,'Run AHCI tests using simulated registers');
+
 end;
 
 { Poll MMIO through a pointer on every iteration. The PIT runs at ~8 kHz;
@@ -1034,6 +1045,8 @@ procedure cmd_ahcitest(params : PParamList; stdin_buf, stdout_buf, stderr_buf : 
 begin run_ahci_tests(nil, stdout_buf); end;
 
 Initialization
+    RegisterCommandExecutable(ahcitestExecutable, '/bin/cmd/ahcitest', 'ahcitest',
+        'Usage: ahcitest - run simulated AHCI tests', @cmd_ahcitest);
     boot.mgr.registerBoot('driver.storage.ctl.ahci', @init, 'AHCI Controller', 'driver.storage.fs.*');
 
 end.

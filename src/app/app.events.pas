@@ -2,8 +2,6 @@ unit app.events;
 
 interface
 
-procedure Launch;
-
 implementation
 
 uses
@@ -19,7 +17,8 @@ uses
     driver.video.windows,
     memory.heap,
     proc.mgr,
-    proc.types;
+    proc.types,
+    proc.virtual;
 
 const
     ENDPOINT = '/dev/event/app.events';
@@ -37,6 +36,7 @@ type
     THistory = array[0..HISTORY_SIZE - 1] of TObservation;
 
 var
+    executable : TVirtualExecutable;
     windowID, owner, head, retained, total, chartSecond : uint32;
     history : PHistory;
     bars : array[0..CHART_SIZE - 1] of Plv_obj;
@@ -419,10 +419,12 @@ begin
     owner := 0;
 end;
 
-procedure Launch;
-begin
-    if (owner = 0) and (proc.mgr.findByName('Events') = nil) then
-        proc.mgr.create('Events', @Main, nil, 1);
-end;
+initialization
+    executable.Path := '/bin/app/eventdbg';
+    executable.DisplayName := 'Events';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 1;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

@@ -21,9 +21,13 @@ uses
     core.util, arch.x86.util,
     driver.storage.vfs;
 
-procedure init();
-
 implementation
+
+uses
+    proc.virtual;
+
+var
+    inioExecutable : TVirtualExecutable;
 
 procedure Run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
 var
@@ -136,10 +140,8 @@ begin
     kfree(void(absPath));
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('inio.init');
-    io.stdio.registerCommand('INIO', @Run, 'Inline IO: app.inio <file> < | app.inio <file> > text');
-end;
+initialization
+    RegisterCommandExecutable(inioExecutable, '/bin/cmd/inio', 'inio',
+        'Usage: inio <file> < | inio <file> > <text>', @Run);
 
 end.

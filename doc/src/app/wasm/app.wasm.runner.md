@@ -6,7 +6,7 @@ WASM binary file handler and process launcher for the Asuro WASM runtime.
 
 `app.wasm.runner` bridges the Asuro file dispatch system and the WASURO WebAssembly interpreter. At initialization it registers the WASM magic bytes (`\0asm`) with `driver.storage.filedispatch` so that any `.wasm` file executed from the terminal is routed to the `wasm_file_handler` function.
 
-When a WASM file is dispatched, the handler reads the file from VFS, parses the binary, wires all WASI preview1 hooks to the Asuro IO bridge, allocates a shim record, serializes command-line arguments, creates a preemptive process, and registers a cleanup callback so that all VM memory is freed when the process exits or is killed.
+When a WASM file is dispatched, the handler reads the executable through VFS, parses it, sets up the WASI hooks and argument buffer, and passes the prepared shim to the shared executable loader. The loader attaches standard I/O, connects the shim to the process context, and binds cleanup while the process is suspended. The process becomes runnable once that setup is complete.
 
 ## Dependencies
 
@@ -46,16 +46,10 @@ function wasm_file_handler(path: pchar; params: PParamList;
 
 File dispatch callback. Performs the following steps:
 
-1. Determines file size via `driver.storage.vfs.FileSize`.
-2. Allocates a read buffer and reads the file.
-3. Parses the WASM binary via `wasm_load`; aborts if the binary is invalid.
-4. Allocates and zeroes a `TProcessWASMShim`.
-5. Serializes command-line parameters into the shim's `ArgBuf` via `serializeParams`.
-6. Wires all WASI hooks (fd_write, fd_read, proc_exit, clock, random, args, environ) to `app.wasm.io` implementations.
-7. Registers `asuro_wasi_args_get` as a direct host function before calling `wasm_register_wasi_preview1`.
-8. Creates the process via `proc.mgr.create` at priority 5.
-9. Attaches stdin, stdout, and stderr buffers to the process context.
-10. Binds the shim as a custom resource with `app.wasm.cleanup.wasm_resource_cleanup` for kill-safe teardown.
+1. Opens the executable, checks its size can contain a WASM header, and reads the complete file into an owned buffer.
+2. Allocates the shim and parses the binary with `wasm_load`.
+3. Serializes arguments into the shim and wires the WASI hooks through `app.wasm.io`. It registers the direct `args_get` override before bulk WASI preview1 registration.
+4. Passes the entry point, shim, I/O buffers, and cleanup callback to the shared loader at priority 5.
 
 Returns the new process ID on success, or 0 on any failure.
 
@@ -73,4 +67,4 @@ Flattens a `PParamList` into a contiguous null-terminated argument buffer stored
 
 ## Notes
 
-The file buffer (`shim^.FileBuffer`) is kept alive for the duration of execution because the WASM parser may hold pointers into it. It is freed by `wasm_resource_cleanup` when the process is reaped. If process creation fails after the shim is allocated, the shim and its ArgBuf are freed inline before returning 0.
+The shim retains the file buffer for the lifetime of the VM because parser state may point into it. `wasm_resource_cleanup` releases the shim and its owned state on launch failure or when the process is reaped.

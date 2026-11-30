@@ -22,11 +22,20 @@ unit app.md5sum;
 interface
 
 uses
-    io.stdio, core.util, arch.x86.util, core.strings, debug.tracer, core.enc.md5;
-
-procedure init();
+    io.stdio,
+    core.util,
+    arch.x86.util,
+    core.strings,
+    debug.tracer,
+    core.enc.md5;
 
 implementation
+
+uses
+    proc.virtual;
+
+var
+    executable : TVirtualExecutable;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 var
@@ -45,10 +54,8 @@ begin
     io.stdio.bufWriteStrLn(stdout_buf, ' ');
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('md5sum.init');
-    io.stdio.registerCommand('MD5SUM', @Run, 'Perform MD5SUM on a word.');
-end;
+initialization
+    RegisterCommandExecutable(executable, '/bin/cmd/md5sum', 'md5sum',
+        'Usage: md5sum <word> - print its MD5 digest', @Run);
 
 end.

@@ -38,13 +38,18 @@ uses
     core.strings,
     io.syslog,
     debug.tracer,
-    core.util, arch.x86.util;
+    core.util,
+    arch.x86.util;
 
 { Core API }
 function  create(name : pchar;
                  entry : TProcessEntryPoint;
                  localData : void;
                  priority : uint8) : PProcessContext;
+function createSuspended(path, name : PChar; entry : TProcessEntryPoint;
+                         localData : void; priority : uint8;
+                         singleInstance : Boolean) : PProcessContext;
+procedure makeRunnable(ctx : PProcessContext);
 
 function  findByID(pid : uint32) : PProcessContext;
 function  findByName(name : pchar) : PProcessContext;
@@ -64,10 +69,6 @@ procedure bindResource(ctx : PProcessContext; kind : TResourceKind; handle : voi
 procedure unbindResource(ctx : PProcessContext; handle : void);
 procedure unbindResourceNoCleanup(ctx : PProcessContext; handle : void);
 procedure unbindAllResources(ctx : PProcessContext);
-
-{ Legacy command wrapper }
-function  runCommand(name : pchar; method : TCommandMethod; params : PParamList;
-                     stdin_buf, stdout_buf, stderr_buf : POutBuf) : PProcessContext;
 
 { Query }
 function  processCount : uint32;
@@ -127,6 +128,8 @@ begin
             kfree(void(ctx^.Cwd));
         if ctx^.FDTable <> nil then
             fd_table_free(PFDTable(ctx^.FDTable));
+        if ctx^.ExecutablePath <> nil then
+            kfree(void(ctx^.ExecutablePath));
         if ctx^.Resources <> nil then
             DL_Free(PDList(ctx^.Resources));
         kfree(void(ctx));
@@ -139,10 +142,27 @@ procedure process_trampoline; forward;
 
 { ---- Process creation ---- }
 
-function createInternal(name : pchar;
+function ExecutableRunning(path : PChar) : Boolean;
+var
+    index : uint32;
+    slot : ^uint32;
+    context : PProcessContext;
+begin
+    ExecutableRunning := false;
+    index := 0;
+    while index < DL_Size(Processes) do begin
+        slot := DL_Get(Processes, index);
+        context := PProcessContext(slot^);
+        if (context^.ExecutablePath <> nil) and
+           stringEquals(context^.ExecutablePath, path) then exit(true);
+        Inc(index);
+    end;
+end;
+
+function createInternal(path, name : pchar;
                 entry : TProcessEntryPoint;
-                localData : void;
-                priority : uint8; runnable : boolean) : PProcessContext;
+                localData : void; priority : uint8;
+                runnable, singleInstance : Boolean) : PProcessContext;
 var
     ctx      : PProcessContext;
     slotPtr  : ^uint32;
@@ -162,6 +182,13 @@ begin
         exit;
     end;
     memset(uint32(ctx), 0, SizeOf(TProcessContext));
+    if path <> nil then begin
+        ctx^.ExecutablePath := stringCopy(path);
+        if ctx^.ExecutablePath = nil then begin
+            failProcessCreation(ctx, 'Failed to allocate executable path.');
+            exit;
+        end;
+    end;
 
     { Identity }
     ctx^.ProcessID := rand32;
@@ -267,6 +294,11 @@ begin
 
     { Add to process table }
     asm pushf; cli end;
+    if singleInstance and ExecutableRunning(ctx^.ExecutablePath) then begin
+        asm popf end;
+        failProcessCreation(ctx, 'Executable already has a process.');
+        exit;
+    end;
     slotPtr := DL_Add(Processes);
     if slotPtr = nil then begin
         asm popf end;
@@ -291,7 +323,20 @@ end;
 function create(name : pchar; entry : TProcessEntryPoint;
                 localData : void; priority : uint8) : PProcessContext;
 begin
-    create := createInternal(name, entry, localData, priority, true);
+    create := createInternal(nil, name, entry, localData, priority, true, false);
+end;
+
+function createSuspended(path, name : PChar; entry : TProcessEntryPoint;
+                         localData : void; priority : uint8;
+                         singleInstance : Boolean) : PProcessContext;
+begin
+    createSuspended := createInternal(path, name, entry, localData, priority, false,
+                                      singleInstance);
+end;
+
+procedure makeRunnable(ctx : PProcessContext);
+begin
+    ctx^.State := psReady;
 end;
 
 { ---- Process trampoline ---- }
@@ -541,40 +586,6 @@ begin
     DL_Free(resList);
 end;
 
-{ ---- Legacy command wrapper ---- }
-
-{ Entry point for legacy TCommandMethod commands wrapped as processes }
-procedure legacy_entry(ctx : PProcessContext);
-var
-    method : TCommandMethod;
-    params : PParamList;
-begin
-    method := TCommandMethod(ctx^.Local);
-    params := PParamList(ctx^.MsgData);
-    method(params, ctx^.StdIn, ctx^.StdOut, ctx^.StdErr);
-    { When method returns, process_trampoline will set psFinished }
-end;
-
-function runCommand(name : pchar; method : TCommandMethod; params : PParamList;
-                    stdin_buf, stdout_buf, stderr_buf : POutBuf) : PProcessContext;
-var
-    ctx : PProcessContext;
-begin
-    ctx := createInternal(name, @legacy_entry, void(method), 1, false);
-    if ctx <> nil then begin
-        ctx^.MsgData := void(params);
-        ctx^.StdIn := stdin_buf;
-        ctx^.StdOut := stdout_buf;
-        ctx^.StdErr := stderr_buf;
-        { Publish only after all fields read by legacy_entry are initialized.
-          psCreated is also runnable, so creation must use psSuspended. }
-        asm pushf; cli end;
-        ctx^.State := psReady;
-        asm popf end;
-    end;
-    runCommand := ctx;
-end;
-
 { ---- Query ---- }
 
 function processCount : uint32;
@@ -636,6 +647,9 @@ begin
             end;
             { Clean up resources }
             unbindAllResources(ctx);
+            freeParams(ctx^.LaunchParams);
+            if ctx^.ExecutablePath <> nil then
+                kfree(void(ctx^.ExecutablePath));
             { Free stack }
             if ctx^.StackBase <> nil then
                 kfree(ctx^.StackBase);

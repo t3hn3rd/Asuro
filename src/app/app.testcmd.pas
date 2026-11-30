@@ -12,9 +12,13 @@ interface
 uses
     io.stdio, proc.mgr, debug.tracer;
 
-procedure init();
-
 implementation
+
+uses
+    proc.virtual;
+
+var
+    testExecutable : TVirtualExecutable;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 var
@@ -33,10 +37,8 @@ begin
     end;
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('testcmd.init');
-    io.stdio.registerCommand('TEST', @run, 'Print 5 lines with 1-second delays.');
-end;
+initialization
+    RegisterCommandExecutable(testExecutable, '/bin/cmd/test', 'test',
+        'Usage: test - print five lines at one-second intervals', @run);
 
 end.

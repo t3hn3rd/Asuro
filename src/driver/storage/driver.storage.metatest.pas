@@ -2,13 +2,28 @@ unit driver.storage.metatest;
 
 interface
 procedure UnitTest;
-procedure init;
-
 implementation
-uses boot.mgr, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
-     driver.storage.types, driver.storage.mgr, driver.storage.vol.mbr,
-     driver.storage.vol.mgr, driver.storage.fs.fat32.types,
-     driver.storage.fs.fat32.vol, driver.storage.fs.fat32.labels, core.strings, test.harness;
+
+uses
+    io.stdio,
+    io.syslog,
+    memory.heap,
+    core.util,
+    core.ds.cfifo,
+    driver.storage.types,
+    driver.storage.mgr,
+    driver.storage.vol.mbr,
+    driver.storage.vol.mgr,
+    driver.storage.fs.fat32.types,
+    driver.storage.fs.fat32.vol,
+    driver.storage.fs.fat32.labels,
+    core.strings,
+    test.harness,
+    proc.virtual;
+
+var
+    stormetaExecutable : TVirtualExecutable;
+
 
 type
     PMock = ^TMock;
@@ -258,9 +273,7 @@ begin
     io.stdio.bufWriteStrLn(stdout_buf,'Storage metadata regression results written to serial log.');
 end;
 
-procedure init;
-begin io.stdio.registerCommand('STORMETA',@command,'Run memory-backed storage metadata regression tests'); end;
-
 initialization
-    boot.mgr.registerBoot('driver.storage.metatest',@init,'Storage Metadata Tests',BOOT_MGR_BARRIER_MID);
+    RegisterCommandExecutable(stormetaExecutable, '/bin/cmd/stormeta', 'stormeta',
+        'Usage: stormeta - run memory-backed storage metadata tests', @command);
 end.

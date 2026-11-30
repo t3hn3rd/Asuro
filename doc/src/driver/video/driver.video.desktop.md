@@ -38,11 +38,11 @@ procedure relayout;
 ```
 Repositions all desktop elements to fit the current framebuffer resolution. Called automatically when the GPU mode changes via `desktopModeChanged`.
 
-### registerProgram
-```pascal
-procedure registerProgram(name: string; launcher: procedure);
-```
-Adds an application to the program list. The `launcher` callback is invoked when the user activates the program from the search results or dock.
+### Application menu
+
+The desktop loads its menu at startup from `/cfg/asuro/driver/video/desktop/applications/`. Each entry supplies `label.txt` and an executable `path.txt` under `/bin/app/`. Search filters these entries. Selecting an entry dispatches its executable, and the console shortcut uses the catalog entry with ID `terminal`. Tasks remains accessible through the window-manager shortcut.
+
+Each app entry exposes `scheduler-priority.u8` and `single-instance.bool` for the process loader. These fields apply to launches of the same executable from the app menu, Files, or the terminal.
 
 ### openSysInfo (internal)
 Creates a windowed system information panel displaying: CPU identification string, total and used memory, display resolution, active GPU driver name, OS version string, and CPU feature badges (SSE, SSE2, AVX, etc.).

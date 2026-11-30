@@ -73,6 +73,7 @@ uses
     core.fmt.json,
     core.fmt.cbor.tests,
     driver.storage.fs.event,
+    driver.storage.fs.layerfs,
     driver.storage.fs.registry,
     svc.cfgd,
     svc.regd;
@@ -122,6 +123,7 @@ begin
     core.enc.djb2.UnitTest;
     core.ds.bloom.UnitTest;
     driver.storage.fs.event.UnitTest;
+    driver.storage.fs.layerfs.UnitTest;
     svc.cfgd.UnitTest;
 end;
 

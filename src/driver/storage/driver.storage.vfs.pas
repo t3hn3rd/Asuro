@@ -136,6 +136,7 @@ function DeleteDirectory(Path : pchar; Error : PError) : TError;
 function CreateDirectory(Path : pchar; Error : PError) : TError;
 function RenameFile(OldPath : pchar; NewName : pchar; Error : PError) : TError;
 function FileSizeFromHandle(Handle : TFileHandle) : uint32;
+function MountedFileContext(handle : TFileHandle; volume : PStorage_Volume) : Pointer;
 
 { Symlinks }
 function CreateSymlink(LinkPath : pchar; TargetPath : pchar) : TError;
@@ -176,7 +177,12 @@ uses
     arch.x86.util,
     arch.x86.bda,
     arch.x86.isr.tmr0,
-    driver.storage.vol.mgr;
+    driver.storage.vol.mgr,
+    proc.virtual;
+
+var
+    mkdirExecutable, rmExecutable, rmdirExecutable, mountExecutable, umountExecutable : TVirtualExecutable;
+
 
 { ===================== Implementation constants ============================
   Gathered from watch, symlink, and cache subsystems.
@@ -273,7 +279,6 @@ type
 var
     Root              : PVFSObject;
     changeWaits       : PChangeWait;
-    PushPopDirectory  : PLinkedListBase;
     WatchTable        : array[0..MAX_VFS_WATCHES-1] of TVFSWatch;
     WatchInited       : boolean;
     DirCache          : array[0..DIR_CACHE_SLOTS-1] of TVFSDirCacheEntry;
@@ -2751,6 +2756,17 @@ begin
             volume, fd^.Directory, fd^.FileName);
 end;
 
+function MountedFileContext(handle : TFileHandle; volume : PStorage_Volume) : Pointer;
+var
+    fd : PFileDescriptor;
+begin
+    MountedFileContext := nil;
+    if volume = nil then exit;
+    fd := fd_get(currentFDTable, handle);
+    if (fd <> nil) and (fd^.Volume = volume) and not fd^.IsDirectory then
+        MountedFileContext := fd^.FSPrivate;
+end;
+
 function FileSizeFromHandle(Handle : TFileHandle) : uint32;
 var
     fd : PFileDescriptor;
@@ -3354,160 +3370,6 @@ end;
 
 { Terminal Commands }
 
-procedure VFS_COMMAND_PUSHD(params : PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
-var
-    Output : pchar;
-    WD     : pchar;
-
-begin
-    WD:= GetWorkingDirectory;
-    if WD = nil then exit;
-    STRLL_Add(PushPopDirectory, WD);
-    Output:= StringConcat(WD, ' saved to stack.');
-    io.stdio.bufWriteStrLn(stdout_buf, Output);
-    kfree(void(Output));
-end;
-
-procedure VFS_COMMAND_POPD(params : PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
-var
-    Output : pchar;
-    WD     : pchar;
-
-begin
-    if STRLL_Size(PushPopDirectory) > 0 then begin
-        WD:= STRLL_Get(PushPopDirectory, STRLL_Size(PushPopDirectory)-1);
-        if ChangeDirectory(WD) = pvDirectory then begin
-            Output:= StringConcat(WD, ' popped from the stack.');
-            io.stdio.bufWriteStrLn(stdout_buf, Output);
-            kfree(void(Output));
-        end else begin
-            Output:= StringConcat(WD, ' popped, but was invalid!');
-            io.stdio.bufWriteStrLn(stdout_buf, Output);
-            kfree(void(Output));
-        end;
-        STRLL_Delete(PushPopDirectory, STRLL_Size(PushPopDirectory)-1);
-    end else begin
-        io.stdio.bufWriteStrLn(stdout_buf, 'No working directory in the stack!');
-    end;
-end;
-
-procedure VFS_COMMAND_LS(params : PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
-var
-    Map      : PHashMap;
-    Item     : PHashItem;
-    obj      : PVFSObject;
-    i        : uint32;
-    wd       : pchar;
-    sizeStr  : pchar;
-    line     : pchar;
-    tmp      : pchar;
-
-begin
-    debug.tracer.push_trace('driver.storage.vfs.VFS_COMMAND_LS.enter');
-    wd := GetWorkingDirectory;
-    Map := GetDirectoryListing(wd);
-    kfree(void(wd));
-    if Map <> nil then begin
-        for i:=0 to Map^.Size-1 do begin
-            Item:= Map^.Table[i];
-            while Item <> nil do begin
-                obj:= PVFSObject(Item^.Data);
-                case obj^.ObjectType of
-                    otVDIRECTORY,
-                    otDIRECTORY,
-                    otMOUNT,
-                    otDRIVE: begin
-                        line := stringConcat(' <DIR>   ', Item^.Key);
-                        io.stdio.bufWriteStrLn(stdout_buf, line);
-                        kfree(void(line));
-                    end;
-                    otDEVICE: begin
-                        line := stringConcat(' <DEV>   ', Item^.Key);
-                        io.stdio.bufWriteStrLn(stdout_buf, line);
-                        kfree(void(line));
-                    end;
-                    otVFILE: begin
-                        line := stringConcat(' <VFL>   ', Item^.Key);
-                        io.stdio.bufWriteStrLn(stdout_buf, line);
-                        kfree(void(line));
-                    end;
-                    otSYMLINK: begin
-                        tmp := stringConcat(' <LNK>   ', Item^.Key);
-                        line := stringConcat(tmp, ' -> ');
-                        kfree(void(tmp));
-                        if obj^.Reference <> nil then begin
-                            tmp := stringConcat(line, pchar(obj^.Reference));
-                            kfree(void(line));
-                            line := tmp;
-                        end;
-                        io.stdio.bufWriteStrLn(stdout_buf, line);
-                        kfree(void(line));
-                    end;
-                else begin
-                        sizeStr := intToString(obj^.FileSize);
-                        tmp := stringConcat(' ', sizeStr);
-                        kfree(void(sizeStr));
-                        line := stringConcat(tmp, '  ');
-                        kfree(void(tmp));
-                        tmp := stringConcat(line, Item^.Key);
-                        kfree(void(line));
-                        io.stdio.bufWriteStrLn(stdout_buf, tmp);
-                        kfree(void(tmp));
-                    end;
-                end;
-                Item:= Item^.Next;
-            end;
-        end;
-        { All maps returned by GetDirectoryListing are now caller-owned snapshots }
-        FreeDirectoryListing(Map);
-    end else begin
-        io.stdio.bufWriteStrLn(stdout_buf, 'An internal error occured!');
-    end;
-    debug.tracer.push_trace('driver.storage.vfs.VFS_COMMAND_LS.exit');
-end;
-
-procedure VFS_COMMAND_CD(params : PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
-var
-    Path : pchar;
-    Temp1, Temp2 : pchar;
-    Result : TIsPathValid;
-    i : uint32;
-
-begin
-    debug.tracer.push_trace('driver.storage.vfs.VFS_COMMAND_CD.enter');
-    if ParamCount(Params) > 0 then begin
-        for i:=0 to ParamCount(Params)-1 do begin
-            if i = 0 then begin
-                Temp1:= StringCopy(GetParam(i, params));
-                Path:= StringCopy(Temp1);
-                kfree(void(Temp1));
-            end else begin
-                Temp1:= StringConcat(' ', GetParam(i, Params));
-                Temp2:= StringConcat(Path, Temp1);
-                kfree(void(Temp1));
-                kfree(void(Path));
-                Path:= Temp2;
-            end;
-        end;
-        Result:= ChangeDirectory(Path);
-        case Result of
-            pvInvalid:begin
-                io.stdio.bufWriteStr(stdout_buf, '"');
-                io.stdio.bufWriteStr(stdout_buf, Path);
-                io.stdio.bufWriteStrLn(stdout_buf, '" is not a valid path.');
-            end;
-            pvFile:begin
-                io.stdio.bufWriteStr(stdout_buf, '"');
-                io.stdio.bufWriteStr(stdout_buf, Path);
-                io.stdio.bufWriteStrLn(stdout_buf, '" is not a directory.');
-            end;
-        end;
-        kfree(void(Path));
-    end;
-    debug.tracer.push_trace('driver.storage.vfs.VFS_COMMAND_CD.exit');
-end;
-
-{ MKDIR command: delegates to CreateDirectory public API }
 procedure VFS_COMMAND_MKDIR(params : PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
 var
     Path    : pchar;
@@ -3947,7 +3809,6 @@ begin
     Root^.ObjectName[0]:= '/';
 
     { Init Push/Pop Stack for PUSHD & POPD }
-    PushPopDirectory:= STRLL_New;
 
     { Per-process Cwd is initialised to '/' by proc.mgr.create }
 
@@ -3967,16 +3828,14 @@ begin
     zeroOps.Size  := @DevZero_Size;
     RegisterDevice('/dev/zero', @zeroOps, nil);
 
-    { Register Terminal Commands }
-    io.stdio.registerCommand('LS',      @VFS_COMMAND_LS,    'List directory contents.');
-    io.stdio.registerCommand('CD',      @VFS_COMMAND_CD,    'Set working directory.');
-    io.stdio.registerCommand('PUSHD',   @VFS_COMMAND_PUSHD, 'Push the working directory.');
-    io.stdio.registerCommand('POPD',    @VFS_COMMAND_POPD,  'Pop the working directory.');
-    io.stdio.registerCommand('MKDIR',   @VFS_COMMAND_MKDIR, 'Create a directory.');
-    io.stdio.registerCommand('RM',      @VFS_COMMAND_RM,    'Delete a file.');
-    io.stdio.registerCommand('RMDIR',   @VFS_COMMAND_RMDIR, 'Delete a directory.');
-    io.stdio.registerCommand('MOUNT',   @VFS_COMMAND_MOUNT, 'Mount a volume at a path.');
-    io.stdio.registerCommand('UMOUNT',  @VFS_COMMAND_UMOUNT,'Unmount a mounted path.');
+
+
+
+
+
+
+
+
 
     debug.tracer.push_trace('driver.storage.vfs.init.exit');
 end;
@@ -4598,6 +4457,16 @@ begin
 end;
 
 initialization
+    RegisterCommandExecutable(mkdirExecutable, '/bin/cmd/mkdir', 'mkdir',
+        'Usage: mkdir <path> - create a directory', @VFS_COMMAND_MKDIR);
+    RegisterCommandExecutable(rmExecutable, '/bin/cmd/rm', 'rm',
+        'Usage: rm <path> - delete a file', @VFS_COMMAND_RM);
+    RegisterCommandExecutable(rmdirExecutable, '/bin/cmd/rmdir', 'rmdir',
+        'Usage: rmdir <path> - delete a directory', @VFS_COMMAND_RMDIR);
+    RegisterCommandExecutable(mountExecutable, '/bin/cmd/mount', 'mount',
+        'Usage: mount <volume index> <path> - mount a volume', @VFS_COMMAND_MOUNT);
+    RegisterCommandExecutable(umountExecutable, '/bin/cmd/umount', 'umount',
+        'Usage: umount <path> - unmount a mounted path', @VFS_COMMAND_UMOUNT);
     boot.mgr.registerBoot('driver.storage.vfs', @init, 'Virtual File System', BOOT_MGR_BARRIER_STORAGE);
     boot.mgr.registerBoot('driver.storage.vol.mount', @auto_mount_volumes, 'Mount Storage Volumes', BOOT_MGR_BARRIER_LATE);
 

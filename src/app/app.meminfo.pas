@@ -22,11 +22,19 @@ unit app.meminfo;
 interface
 
 uses
-    io.stdio, arch.x86.multiboot, arch.x86.memory.physical, memory.heap, debug.tracer;
-
-procedure init();
+    io.stdio,
+    arch.x86.multiboot,
+    arch.x86.memory.physical,
+    memory.heap,
+    debug.tracer;
 
 implementation
+
+uses
+    proc.virtual;
+
+var
+    executable : TVirtualExecutable;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 var
@@ -74,10 +82,8 @@ begin
     io.stdio.bufWriteStrLn(stdout_buf, ' KB');
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('meminfo.init');
-    io.stdio.registerCommand('MEMINFO', @Run, 'Print memory statistics (PMM/LMM).');
-end;
+initialization
+    RegisterCommandExecutable(executable, '/bin/cmd/meminfo', 'meminfo',
+        'Usage: meminfo - show physical memory and heap statistics', @Run);
 
 end.

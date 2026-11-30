@@ -2,8 +2,6 @@ unit app.netinfo;
 
 interface
 
-procedure Init;
-
 implementation
 
 uses
@@ -12,7 +10,8 @@ uses
     driver.storage.vfs,
     driver.net.config,
     io.stdio,
-    memory.heap;
+    memory.heap,
+    proc.virtual;
 
 type
     PARPDisplay = ^TARPDisplay;
@@ -20,6 +19,9 @@ type
         Output : POutBuf;
         Count : uint32;
     end;
+
+var
+    ifconfigExecutable, arpExecutable : TVirtualExecutable;
 
 function ReadTextHandle(handle : TFileHandle; buffer : PChar; capacity : uint32) : Boolean;
 var
@@ -136,10 +138,10 @@ begin
     if display.Count = 0 then bufWriteStrLn(stdout_buf, 'No entries in ARP table.');
 end;
 
-procedure Init;
-begin
-    registerCommand('IFCONFIG', @IFConfig, 'Configure Network Settings.');
-    registerCommand('ARP', @ARP, 'Get ARP Table.');
-end;
+initialization
+    RegisterCommandExecutable(ifconfigExecutable, '/bin/cmd/ifconfig', 'ifconfig',
+        'Usage: ifconfig [set <ip> <gateway> <netmask> | driver.net up/down]', @IFConfig);
+    RegisterCommandExecutable(arpExecutable, '/bin/cmd/arp', 'arp',
+        'Usage: arp [IPv4 address] - show the ARP table or send a request', @ARP);
 
 end.

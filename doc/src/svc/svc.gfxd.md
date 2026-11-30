@@ -4,7 +4,7 @@ Graphics render daemon that continuously drives the LVGL, desktop, and framebuff
 
 ## Overview
 
-`svc.gfxd` spawns a dedicated `gfxd` process and registers a lightweight timer hook to keep the render pipeline active. The render process runs indefinitely, executing the full graphics update sequence on every frame interval.
+`svcd` launches the `/bin/svc/gfxd` render process. The kernel installs a lightweight timer hook during boot. The render process executes the graphics update sequence on each frame interval.
 
 The daemon exists for two reasons. First, it decouples rendering from the scheduler's idle loop, ensuring that LVGL timers, desktop compositing, and the framebuffer flush all run as a normal scheduled process with interrupts enabled. Second, under NEM/Hyper-V virtualization backends, the render loop's workload (which includes a 7.3 MB SSE framebuffer copy in `driver.video.Flush`) keeps the vCPU active and prevents the hypervisor from descheduling it in ways that would starve the PIT of timer interrupts.
 
@@ -17,14 +17,14 @@ A timer hook (`tick`) increments `CURRENT_TICK` on every timer interrupt. The re
 - `driver.video`
 - `driver.video.windows`
 - `app.uidebug`
-- `proc.mgr`
+- `proc.virtual`
 - `proc.types`
 - `io.syslog`
 - `arch.x86.isr.tmr0`
 
 ## Boot Registration
 
-Registered with `boot.mgr` as `svc.gfxd` after the registry worker is created. The render process waits for the retained registry discovery event through the VFS before reading display settings. If the registry is unavailable after the scan, the desktop starts with its defaults.
+The `gfxd.timer` boot step installs the timer hook once. The controller launches the render process after registry discovery. The process publishes retained `svc.gfxd:ready` after initializing the desktop and tearing down the splash.
 
 ## Live settings
 
@@ -37,13 +37,13 @@ Registered with `boot.mgr` as `svc.gfxd` after the registry worker is created. T
 
 ## Functions and Procedures
 
-### init
+### InitTimer
 
 ```pascal
-procedure init;
+procedure InitTimer;
 ```
 
-Registers `tick` as a timer-0 ISR hook via `arch.x86.isr.tmr0.hook`, then creates the `gfxd` process at priority 5 with `render_loop` as its entry point.
+Registers `tick` as a timer-0 ISR hook via `arch.x86.isr.tmr0.hook`. The virtual executable descriptor uses `render_loop` as its entry point at scheduler priority 5.
 
 ### render_loop (internal)
 

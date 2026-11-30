@@ -13,8 +13,6 @@ unit app.diskcmd;
 
 interface
 
-procedure init();
-
 implementation
 
 uses
@@ -25,10 +23,13 @@ uses
     core.strings,
     io.stdio,
     debug.tracer,
-    core.util, arch.x86.util,
-    driver.storage.vol.mgr;
+    core.util,
+    arch.x86.util,
+    driver.storage.vol.mgr,
+    proc.virtual;
 
 var
+    diskExecutable : TVirtualExecutable;
     g_out : POutBuf;
 
 { ---------- helpers ---------- }
@@ -316,11 +317,9 @@ begin
     println(subcmd);
 end;
 
-{ ---------- Init ---------- }
-
-procedure init();
-begin
-    io.stdio.registerCommand('DISK', @command_disk, 'Storage device information.');
-end;
+initialization
+    RegisterCommandExecutable(diskExecutable, '/bin/cmd/disk', 'disk',
+        'Usage: disk <list|info|wipe>', @command_disk);
+    diskExecutable.RequiresSingleInstance := true;
 
 end.

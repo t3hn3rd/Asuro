@@ -18,12 +18,6 @@ uses
     boot.mgr,
     driver.video.lvgl, driver.video, driver.video.gpu, driver.timer.rtc, core.strings, core.util, arch.x86.util, debug.tracer, arch.x86.multiboot, arch.x86.cpu, driver.io.serial, driver.video.windows, core.version;
 
-type
-    TProgLaunchProc = procedure;
-
-{ Register a program so it appears in the search results. }
-procedure registerProgram(name: pchar; launcher: TProgLaunchProc);
-
 procedure PrepareBackground;
 procedure init(scr : Plv_obj);
 procedure update;
@@ -33,19 +27,21 @@ implementation
 
 uses
     io.syslog,
+    core.ds.hashmap,
     core.ds.lists,
     memory.heap,
     driver.hid.keyboard,
     app.tasks,
-    app.settings,
-    app.events,
-    app.registry,
+    driver.storage.filedispatch,
     driver.storage.vfs,
     driver.storage.types,
     core.fmt.targa,
     core.gfx.texture,
     arch.x86.bda,
-    arch.x86.isr.tmr0;
+    arch.x86.isr.tmr0,
+    proc.mgr,
+    proc.types,
+    proc.virtual;
 
 const
     DOCK_HEIGHT   = 48;
@@ -68,6 +64,7 @@ const
     MENU_SHUTDOWN = 1;
     MENU_RESTART  = 2;
     MENU_CONSOLE  = 3;
+    APP_CATALOG = '/cfg/asuro/driver/video/desktop/applications/';
 
     SYSINFO_W     = 480;
     SYSINFO_PAD   = 20;
@@ -78,7 +75,7 @@ const
 type
     TProgEntry = record
         name    : pchar;
-        launch  : TProgLaunchProc;
+        path    : PChar;
         active  : boolean;
     end;
     PProgEntry = ^TProgEntry;
@@ -99,7 +96,8 @@ var
     results_list  : Plv_obj;
     empty_label   : Plv_obj;
     first_result  : PProgEntry;
-    console_launch: TProgLaunchProc;
+    console_path : PChar;
+    sysinfo_executable : TVirtualExecutable;
 
     { System Info window }
     sysinfo_win_id : uint32;
@@ -113,18 +111,73 @@ var
 { ============================================================
   Program Registry
   ============================================================ }
-procedure registerProgram(name: pchar; launcher: TProgLaunchProc);
+function ReadMenuField(root, filename : PChar) : PChar;
+var
+    path, value : PChar;
+    handle : TFileHandle;
+    length : uint32;
+begin
+    ReadMenuField := nil;
+    path := stringConcat(root, filename);
+    if path = nil then exit;
+    handle := OpenFile(path, omRead, nil);
+    kfree(void(path));
+    if handle = 0 then exit;
+    length := FileSizeFromHandle(handle);
+    if (length > 0) and (length <= 512) then begin
+        value := stringNew(length);
+        if value <> nil then begin
+            if (ReadFile(handle, 0, PUInt8(value), length) = length) and
+               (stringSize(value) = length) then ReadMenuField := value
+            else kfree(void(value));
+        end;
+    end;
+    CloseFile(handle);
+end;
+
+procedure ReadMenuEntry(key : PChar; data, unused : void);
 var
     entry : PProgEntry;
+    base, root, labelText, path : PChar;
 begin
-    if programs = nil then
-        programs := LL_New(sizeof(TProgEntry));
+    if (data = nil) or (PVFSObject(data)^.ObjectType <> otDIRECTORY) then exit;
+    if stringEquals(key, '.') or stringEquals(key, '..') then exit;
+    base := stringConcat(APP_CATALOG, key);
+    if base = nil then exit;
+    root := stringConcat(base, '/');
+    kfree(void(base));
+    if root = nil then exit;
+    labelText := ReadMenuField(root, 'label.txt');
+    path := ReadMenuField(root, 'path.txt');
+    kfree(void(root));
+    if (labelText = nil) or not stringStartsWith(path, '/bin/app/') then begin
+        kfree(void(labelText));
+        kfree(void(path));
+        exit;
+    end;
     entry := PProgEntry(LL_Add(programs));
-    entry^.name   := name;
-    entry^.launch := launcher;
+    if entry = nil then begin
+        kfree(void(labelText));
+        kfree(void(path));
+        exit;
+    end;
+    entry^.name := labelText;
+    entry^.path := path;
     entry^.active := true;
-    if stringEqualsCI(name, 'Terminal') then
-        console_launch := launcher;
+    if stringEquals(key, 'terminal') then console_path := path;
+end;
+
+procedure ReadAppMenu;
+var
+    entries : PHashMap;
+begin
+    if programs <> nil then exit;
+    programs := LL_New(SizeOf(TProgEntry));
+    if programs = nil then exit;
+    entries := GetDirectoryListingFrom(APP_CATALOG, '/');
+    if entries = nil then exit;
+    core.ds.hashmap.forEach(entries, @ReadMenuEntry, nil);
+    FreeDirectoryListing(entries);
 end;
 
 { ============================================================
@@ -422,7 +475,7 @@ begin
     if entry = nil then exit;
     if not entry^.active then exit;
     clearAndClose;
-    entry^.launch;
+    driver.storage.filedispatch.dispatch(entry^.path, nil, nil, nil, nil);
 end;
 
 procedure result_btn_cb(e: Plv_event); cdecl;
@@ -436,9 +489,9 @@ begin
         MENU_RESTART:
             resetSystem;
         MENU_CONSOLE:
-            if Assigned(console_launch) then begin
+            if console_path <> nil then begin
                 clearAndClose;
-                console_launch;
+                driver.storage.filedispatch.dispatch(console_path, nil, nil, nil, nil);
             end;
     end;
 end;
@@ -461,7 +514,7 @@ begin
     lv_obj_set_style_text_color(lbl, lv_color_make(190, 201, 230), 0);
     lv_obj_center(lbl);
 
-    if (action = MENU_SHUTDOWN) or ((action = MENU_CONSOLE) and not Assigned(console_launch)) then begin
+    if (action = MENU_SHUTDOWN) or ((action = MENU_CONSOLE) and (console_path = nil)) then begin
         lv_obj_add_state(btn, LV_STATE_DISABLED);
         lv_obj_set_style_opa(btn, 110, 0);
     end else
@@ -1048,12 +1101,7 @@ begin
     last_minute := 255;
     updateClockText;
 
-    { ---- Register built-in programs ---- }
-    registerProgram('System Information', @openSysInfo);
-    registerProgram('Tasks', @openTasks);
-    registerProgram('Settings', @app.settings.Launch);
-    registerProgram('Events', @app.events.Launch);
-    registerProgram('Registry', @app.registry.Launch);
+    ReadAppMenu;
 
     { Register for resolution-change notifications from GPU framework }
     driver.video.gpu.registerModeChangeCallback(@desktopModeChanged);
@@ -1109,5 +1157,28 @@ begin
     end;
     updateClockText;
 end;
+
+procedure SysInfoMain(context : PProcessContext);
+var
+    id : uint32;
+begin
+    lvgl_lock;
+    openSysInfo;
+    id := sysinfo_win_id;
+    if id <> 0 then setWindowOwner(id, context^.ProcessID);
+    lvgl_unlock;
+    if id = 0 then exit;
+    while (sysinfo_win_id = id) and
+          not (context^.PendingMsg in [smTerminate, smKill]) do
+        proc_sleep_ms(100);
+end;
+
+initialization
+    sysinfo_executable.Path := '/bin/app/sysinfo';
+    sysinfo_executable.DisplayName := 'System Information';
+    sysinfo_executable.EntryPoint := @SysInfoMain;
+    sysinfo_executable.DefaultPriority := 1;
+    sysinfo_executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(sysinfo_executable);
 
 end.

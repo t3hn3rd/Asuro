@@ -25,9 +25,13 @@ uses
     core.util, arch.x86.util,
     driver.storage.vfs;
 
-procedure init();
-
 implementation
+
+uses
+    proc.virtual;
+
+var
+    editExecutable : TVirtualExecutable;
 
 const
     ED_WIDTH   = 60;
@@ -637,13 +641,11 @@ end;
 {  Initialisation                                                     }
 { ------------------------------------------------------------------ }
 
-procedure init;
-begin
-    debug.tracer.push_trace('edit.init');
+initialization
     Colors   := $FFFF0000;  { white on black }
     ColorsHL := $0000FFFF;  { black on white - cursor }
     ColorsST := $000007E0;  { black on green - status bar }
-    io.stdio.registerCommand('EDIT', @Run, 'Simple text editor');
-end;
+    RegisterCommandExecutable(editExecutable, '/bin/cmd/edit', 'edit',
+        'Usage: edit [path] - open the terminal text editor', @Run);
 
 end.

@@ -1,12 +1,30 @@
 { Read-only raw storage benchmark. No disk I/O is performed by UnitTest. }
 unit driver.storage.bench;
 interface
-procedure init;
 procedure UnitTest;
 implementation
-uses boot.mgr, io.stdio, io.syslog, core.strings, core.util, arch.x86.util,
-     arch.x86.bda, arch.x86.isr.tmr0, memory.heap, proc.mgr, proc.types,
-     driver.storage.types, driver.storage.mgr, core.ds.cfifo, driver.storage.bench.clock, test.harness;
+
+uses
+    io.stdio,
+    io.syslog,
+    core.strings,
+    core.util,
+    arch.x86.util,
+    arch.x86.bda,
+    arch.x86.isr.tmr0,
+    memory.heap,
+    proc.mgr,
+    proc.types,
+    driver.storage.types,
+    driver.storage.mgr,
+    core.ds.cfifo,
+    driver.storage.bench.clock,
+    test.harness,
+    proc.virtual;
+
+var
+    storbenchExecutable : TVirtualExecutable;
+
 const
     MAX_DEPTH = 32;
     DEFAULT_MIB = 128;
@@ -626,8 +644,7 @@ begin
     kfree(void(device)); kfree(void(run));
     test.harness.Finish(@context);
 end;
-procedure init;
-begin registerCommand('STORBENCH',@command,'Read-only disk benchmark. STORBENCH help for sizes, queue depths and comparison mode.'); end;
 initialization
-    boot.mgr.registerBoot('driver.storage.bench',@init,'Storage Benchmark',BOOT_MGR_BARRIER_LATE);
+    RegisterCommandExecutable(storbenchExecutable, '/bin/cmd/storbench', 'storbench',
+        'Usage: storbench help - show benchmark options', @command);
 end.

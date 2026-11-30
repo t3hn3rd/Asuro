@@ -24,9 +24,13 @@ interface
 uses
     io.stdio, driver.video, core.util, arch.x86.util, core.strings, debug.tracer;
 
-procedure init();
-
 implementation
+
+uses
+    proc.virtual;
+
+var
+    vbeinfoExecutable : TVirtualExecutable;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 begin
@@ -38,10 +42,8 @@ begin
     io.stdio.bufWriteIntLn(stdout_buf, driver.video.frontBufferBpp);
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('vbeinfo.init');
-    io.stdio.registerCommand('VBEINFO', @Run, 'Print out app.vbeinfo (VESA VGA).');
-end;
+initialization
+    RegisterCommandExecutable(vbeinfoExecutable, '/bin/cmd/vbeinfo', 'vbeinfo',
+        'Usage: vbeinfo - show the current display mode', @Run);
 
 end.

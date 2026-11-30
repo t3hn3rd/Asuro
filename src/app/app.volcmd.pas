@@ -12,8 +12,6 @@ unit app.volcmd;
 
 interface
 
-procedure init();
-
 implementation
 
 uses
@@ -24,9 +22,11 @@ uses
     core.strings,
     io.stdio,
     debug.tracer,
-    driver.storage.vol.mgr;
+    driver.storage.vol.mgr,
+    proc.virtual;
 
 var
+    volExecutable : TVirtualExecutable;
     g_out : POutBuf;
 
 { ---------- helpers ---------- }
@@ -231,11 +231,9 @@ begin
     println(subcmd);
 end;
 
-{ ---------- Init ---------- }
-
-procedure init();
-begin
-    io.stdio.registerCommand('VOL', @command_vol, 'Volume information & management.');
-end;
+initialization
+    RegisterCommandExecutable(volExecutable, '/bin/cmd/vol', 'vol',
+        'Usage: vol <list|info>', @command_vol);
+    volExecutable.RequiresSingleInstance := true;
 
 end.

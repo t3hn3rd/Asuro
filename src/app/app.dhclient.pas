@@ -24,12 +24,14 @@ interface
 uses
     io.stdio;
 
-procedure init();
-
 implementation
 
 uses
-    driver.storage.vfs;
+    driver.storage.vfs,
+    proc.virtual;
+
+var
+    dhclientExecutable : TVirtualExecutable;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 var
@@ -48,9 +50,8 @@ begin
     CloseFile(control);
 end;
 
-procedure init();
-begin
-    io.stdio.registerCommand('DHClient', @Run, 'Run the DHCP configuration utility.');
-end;
+initialization
+    RegisterCommandExecutable(dhclientExecutable, '/bin/cmd/dhclient', 'dhclient',
+        'Usage: dhclient - request a fresh DHCP lease', @Run);
 
 end.

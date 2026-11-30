@@ -17,14 +17,12 @@ var
     SHOULD_CRASH : boolean;  { set to true to intentionally trigger a crash for testing purposes }
     
 
-procedure init;
-
 implementation
 
 uses
     boot.mgr,
     boot.splash,
-    driver.storage.fs.registry,
+    driver.storage.fs.event,
     core.strings,
     driver.storage.vfs,
     driver.storage.types,
@@ -35,8 +33,8 @@ uses
     driver.video,
     driver.video.windows,
     memory.heap,
-    proc.mgr,
     proc.types,
+    proc.virtual,
     io.syslog,
     arch.x86.isr.tmr0;
 
@@ -49,19 +47,12 @@ const
     TICKS_PER_FRAME = 32;  { target ticks per frame; adjust as needed to balance refresh rate and CPU usage }
     DISPLAY_MODE_EVENT = 'svc.cfgd:display.display-mode.changed';
     WALLPAPER_EVENT = 'svc.cfgd:desktop.background.changed';
+    ENDPOINT = '/dev/event/svc.gfxd';
 
 var
     LAST_UPDATE : uint32 = 0;
     CURRENT_TICK : uint32 = 0;
-
-procedure WaitForRegistry;
-const
-    ENDPOINT = '/dev/event/svc.gfxd';
-begin
-    if CreateDirectory(ENDPOINT, nil) <> eNone then exit;
-    if WaitRegistryDiscovery(ENDPOINT, 0) then
-        io.syslog.logln('gfxd', 'Received registry discovery event.');
-end;
+    executable : TVirtualExecutable;
 
 function SubscribeSettings : TFileHandle;
 const
@@ -124,8 +115,9 @@ var
     settingsQueue : TFileHandle;
 
 begin
+    if CreateDirectory(ENDPOINT, nil) <> eNone then exit;
+    if not DeclareEvent(ENDPOINT, 'ready', true) then exit;
     boot.splash.update(100, 'Loading settings');
-    WaitForRegistry;
     settingsQueue := SubscribeSettings;
     driver.video.gpu.ApplyRegistryMode;
     boot.splash.update(100, 'Preparing desktop');
@@ -134,8 +126,9 @@ begin
     driver.video.desktop.init(boot.splash.DesktopScreen);
     boot.splash.teardown;
     lvgl_unlock;
+    if not PublishEvent(ENDPOINT, 'ready') then exit;
 
-    while true do begin
+    while not (ctx^.PendingMsg in [smTerminate, smKill]) do begin
         should_update := (CURRENT_TICK - LAST_UPDATE) >= TICKS_PER_FRAME;
         should_update := should_update or (CURRENT_TICK < LAST_UPDATE);  { handle tick counter wraparound }
         if (should_update) then begin
@@ -157,6 +150,7 @@ begin
             end;
         end;
     end;
+    if settingsQueue <> 0 then CloseFile(settingsQueue);
 end;
 
 procedure tick;
@@ -166,14 +160,19 @@ begin
     CURRENT_TICK := CURRENT_TICK + 1;
 end;
 
-procedure init;
+procedure InitTimer;
 begin
     arch.x86.isr.tmr0.hook(uint32(@tick));  { Register the tick handler to run on every timer interrupt }
-    proc.mgr.create('gfxd', @render_loop, nil, 5);
-    io.syslog.logln('gfxd', 'Render process spawned.');
 end;
 
 Initialization
-    boot.mgr.registerBoot('svc.gfxd', @init, 'GFX Daemon', 'svc.regd');
+    executable.Path := '/bin/svc/gfxd';
+    executable.DisplayName := 'gfxd';
+    executable.EntryPoint := @render_loop;
+    executable.DefaultPriority := 5;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
+    boot.mgr.registerBoot('gfxd.timer', @InitTimer,
+                          'Install Graphics Timer Hook', 'svc.regd');
 
 end.

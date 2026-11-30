@@ -16,8 +16,6 @@ unit app.partcmd;
 
 interface
 
-procedure init();
-
 implementation
 
 uses
@@ -30,9 +28,11 @@ uses
     driver.storage.types,
     core.strings,
     debug.tracer,
-    driver.storage.vol.mgr;
+    driver.storage.vol.mgr,
+    proc.virtual;
 
 var
+    partExecutable : TVirtualExecutable;
     g_out : POutBuf;
 
 { ---------- helpers ---------- }
@@ -589,11 +589,9 @@ begin
     println(subcmd);
 end;
 
-{ ---------- Init ---------- }
-
-procedure init();
-begin
-    io.stdio.registerCommand('PART', @command_part, 'Partition management.');
-end;
+initialization
+    RegisterCommandExecutable(partExecutable, '/bin/cmd/part', 'part',
+        'Usage: part <list|add|rm|format>', @command_part);
+    partExecutable.RequiresSingleInstance := true;
 
 end.

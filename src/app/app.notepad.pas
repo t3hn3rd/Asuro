@@ -29,13 +29,13 @@ procedure init();
 implementation
 
 uses
-    driver.video.desktop,
     app.filepicker,
     driver.hid.keyboard,
     memory.heap,
     driver.video.lvgl,
     proc.mgr,
     proc.types,
+    proc.virtual,
     driver.storage.types,
     driver.storage.filedispatch,
     core.strings,
@@ -43,7 +43,8 @@ uses
     io.syslog,
     io.stdio,
     debug.tracer,
-    core.util, arch.x86.util,
+    core.util,
+    arch.x86.util,
     driver.storage.vfs,
     driver.video,
     driver.video.windows;
@@ -93,19 +94,16 @@ type
   Module-level state (multi-instance)
   ============================================================ }
 var
+    executable : TVirtualExecutable;
     g_instances        : array[0..MAX_NOTEPAD_INST-1] of PNotepadState;
     g_inst_count       : uint32;
     { File-dispatch deferred open }
-    g_dispatch_path    : pchar;
-    g_dispatch_pending : uint32;
-    g_dispatch_timer   : Plv_timer;
 
 { ============================================================
   Forward declarations
   ============================================================ }
 procedure notepad_entry(ctx: PProcessContext); forward;
-function  launchInstance: PNotepadState; forward;
-procedure launch; forward;
+function launchInstance(ctx : PProcessContext) : PNotepadState; forward;
 procedure onClose(wid: uint32); forward;
 procedure updateStatusBar(state: PNotepadState); forward;
 procedure saveFile(state: PNotepadState); forward;
@@ -903,7 +901,7 @@ end;
   launchInstance — create a new notepad window; returns the
   state pointer or nil on failure.
   ============================================================ }
-function launchInstance: PNotepadState;
+function launchInstance(ctx : PProcessContext) : PNotepadState;
 var
     scr_w, scr_h : sint32;
     wx, wy       : sint32;
@@ -914,7 +912,6 @@ var
     sl    : Plv_obj;
     dl    : Plv_obj;
     state : PNotepadState;
-    ctx   : PProcessContext;
     wid   : uint32;
 begin
     debug.tracer.push_trace('notepad.launchInstance');
@@ -943,6 +940,11 @@ begin
 
     { Allocate and zero-initialise state }
     state := PNotepadState(kalloc(sizeof(TNotepadState)));
+    if state = nil then begin
+        driver.video.windows.destroyWindow(wid);
+        debug.tracer.pop_trace;
+        exit;
+    end;
     memset(uint32(state), 0, sizeof(TNotepadState));
     state^.win_id     := wid;
     state^.sel_anchor := -1;
@@ -1038,71 +1040,45 @@ begin
     lv_obj_set_style_text_font(dl, @lv_font_montserrat_14, 0);
     state^.dirty_label := dl;
 
-    { Create process so app.notepad appears in PS and is manageable }
-    ctx := proc.mgr.create('Notepad', @notepad_entry, void(state), 1);
-    if ctx <> nil then begin
-        state^.pid := ctx^.ProcessID;
-        driver.video.windows.setWindowOwner(wid, ctx^.ProcessID);
-    end;
+    state^.pid := ctx^.ProcessID;
+    driver.video.windows.setWindowOwner(wid, ctx^.ProcessID);
 
     launchInstance := state;
     debug.tracer.pop_trace;
 end;
 
 { launch — desktop-launcher callback; creates a new empty notepad window }
-procedure launch;
+procedure Main(ctx : PProcessContext);
+var
+    state : PNotepadState;
+    path : PChar;
 begin
-    launchInstance;
+    lvgl_lock;
+    state := launchInstance(ctx);
+    if (state <> nil) and (ctx^.LaunchParams <> nil) then begin
+        path := getParam(0, ctx^.LaunchParams);
+        if path <> nil then loadFile(state, path);
+    end;
+    lvgl_unlock;
+    if state <> nil then notepad_entry(ctx);
 end;
 
 { ============================================================
   File dispatch support
   ============================================================ }
 
-{ Poll timer — runs in LVGL context, checks for deferred file opens }
-procedure notepad_dispatch_poll(tmr: Plv_timer); cdecl;
-var
-    path  : pchar;
-    state : PNotepadState;
-begin
-    if puint32(@g_dispatch_pending)^ <> 1 then exit;
-    puint32(@g_dispatch_pending)^ := 0;
-
-    path := g_dispatch_path;
-    g_dispatch_path := nil;
-    if path = nil then exit;
-
-    { Always open a new window for dispatched files }
-    state := launchInstance;
-    if state <> nil then
-        loadFile(state, path);
-
-    kfree(void(path));
-end;
-
-{ Handler callback — called by driver.storage.filedispatch from
-  any process context (typically the file-browser worker).
-  We cannot call LVGL directly (Lesson #15), so we store the path
-  and let the poll timer pick it up in LVGL context. }
 function notepad_file_handler(path : pchar;
                               params : PParamList;
                               stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+var
+    commandArg, fileArg : TParamList;
 begin
-    debug.tracer.push_trace('notepad.file_handler');
-    notepad_file_handler := 0;
-
-    { If a dispatch is already pending, reject to avoid leaking the path }
-    if puint32(@g_dispatch_pending)^ = 1 then begin
-        debug.tracer.pop_trace;
-        exit;
-    end;
-
-    g_dispatch_path := stringCopy(path);
-    puint32(@g_dispatch_pending)^ := 1;
-
-    { Return 1 to signal "handled — UI will open asynchronously" }
-    notepad_file_handler := 1;
-    debug.tracer.pop_trace;
+    commandArg.Param := '/bin/app/notepad';
+    commandArg.Next := @fileArg;
+    fileArg.Param := path;
+    fileArg.Next := nil;
+    notepad_file_handler := driver.storage.filedispatch.dispatch(
+        commandArg.Param, @commandArg, stdin_buf, stdout_buf, stderr_buf);
 end;
 
 { ============================================================
@@ -1113,10 +1089,6 @@ procedure init();
 begin
     debug.tracer.push_trace('notepad.init');
     g_inst_count := 0;
-    g_dispatch_path    := nil;
-    g_dispatch_pending := 0;
-
-    driver.video.desktop.registerProgram('Notepad', @launch);
 
     { Register as the handler for common text-file extensions }
     driver.storage.filedispatch.registerExtHandler(
@@ -1124,10 +1096,15 @@ begin
         'Text',
         @notepad_file_handler);
 
-    { Create a 100ms poll timer for deferred file-dispatch opens }
-    g_dispatch_timer := lv_timer_create(@notepad_dispatch_poll, 100, nil);
 
     debug.tracer.pop_trace;
 end;
+
+initialization
+    executable.Path := '/bin/app/notepad';
+    executable.DisplayName := 'Notepad';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 1;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

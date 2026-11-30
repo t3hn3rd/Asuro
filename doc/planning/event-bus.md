@@ -103,7 +103,7 @@ The `overflow` file stays observable even after the queue drains. Its contents a
 
 ## Registry readiness and live settings
 
-`svc.regd` declares a retained local topic `discoveryComplete` and publishes it once initial discovery finishes, including when the registry is unavailable. `gfxd` subscribes to `svc.regd:discoveryComplete` through the VFS. After consuming it, `gfxd` checks `/cfg` and applies defaults if needed. Mount the bus before registry discovery and let `gfxd` subscribe independently of whether the registry has published. See [registry startup readiness](../src/svc/svc.regd.md#startup-readiness).
+`svc.regd` publishes the retained `discoveryComplete` topic after mounting `/cfg`. `gfxd` subscribes through the VFS and uses defaults for missing display settings. The event bus mounts before registry discovery, and retained replay lets `gfxd` subscribe before or after publication. Registry startup failure causes a kernel panic. See [registry startup readiness](../src/svc/svc.regd.md#startup-readiness).
 
 `svc.cfgd` declares a transient `<section>.<item>.changed` topic for each configured menu item after registry discovery. A successful Settings Apply queues one event per changed menu item, even when several target keys belong to one control. Direct `/cfg` edits and rejected batches emit no Settings events. The deferred save to disk is independent of these notifications.
 

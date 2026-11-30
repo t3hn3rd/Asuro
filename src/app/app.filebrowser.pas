@@ -11,12 +11,9 @@ unit app.filebrowser;
 
 interface
 
-procedure init();
-
 implementation
 
 uses
-    driver.video.desktop,
     driver.video.windows,
     driver.video.lvgl,
     driver.video,
@@ -27,6 +24,7 @@ uses
     memory.heap,
     proc.mgr,
     proc.types,
+    proc.virtual,
     core.strings,
     core.strings.helpers,
     core.gfx.fileicons,
@@ -187,8 +185,10 @@ var
     g_state  : PFileBrowserState;
 
 { Forward declarations }
+var
+    executable : TVirtualExecutable;
+
 procedure fb_entry(ctx: PProcessContext); forward;
-procedure launch; forward;
 procedure onClose(wid: uint32); forward;
 procedure onResize(wid: uint32; new_w, new_h: sint32); forward;
 procedure freeState(state: PFileBrowserState); forward;
@@ -3040,7 +3040,7 @@ end;
 { ============================================================
   launch — create the window and populate the initial UI
   ============================================================ }
-procedure launch;
+procedure OpenBrowser(ctx : PProcessContext);
 var
     scr_w, scr_h : sint32;
     wx, wy       : sint32;
@@ -3052,7 +3052,6 @@ var
     sidebar      : Plv_obj;
     sl           : Plv_obj;
     state        : PFileBrowserState;
-    ctx          : PProcessContext;
 begin
     debug.tracer.push_trace('filebrowser.launch');
 
@@ -3299,12 +3298,9 @@ begin
     { Register resize callback }
     driver.video.windows.setWindowResizeCallback(g_win_id, @onResize);
 
-    { Create process so filebrowser appears in PS }
-    ctx := proc.mgr.create('Files', @fb_entry, void(state), 1);
-    if ctx <> nil then begin
-        state^.pid := ctx^.ProcessID;
-        driver.video.windows.setWindowOwner(g_win_id, ctx^.ProcessID);
-    end;
+    ctx^.Local := void(state);
+    state^.pid := ctx^.ProcessID;
+    driver.video.windows.setWindowOwner(g_win_id, ctx^.ProcessID);
 
     { Create 50ms poll timer so LVGL can pick up async refresh data }
     state^.refresh_poll := lv_timer_create(@fb_refresh_poll_cb, 50, state);
@@ -3326,16 +3322,20 @@ begin
     debug.tracer.pop_trace;
 end;
 
-{ ============================================================
-  init — register with the desktop program launcher
-  ============================================================ }
-procedure init();
+procedure Main(ctx : PProcessContext);
 begin
-    debug.tracer.push_trace('filebrowser.init');
-    g_win_id := 0;
-    g_state  := nil;
-    driver.video.desktop.registerProgram('Files', @launch);
-    debug.tracer.pop_trace;
+    lvgl_lock;
+    OpenBrowser(ctx);
+    lvgl_unlock;
+    if ctx^.Local <> nil then fb_entry(ctx);
 end;
+
+initialization
+    executable.Path := '/bin/app/files';
+    executable.DisplayName := 'Files';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 1;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

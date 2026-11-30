@@ -40,16 +40,6 @@ type
     { Command method — receives params plus stdin (read), stdout (write), stderr (write) }
     TCommandMethod = procedure(params: PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
 
-    { Command record }
-    PCommand = ^TCommand;
-    TCommand = record
-        registered  : boolean;
-        hidden      : boolean;
-        command     : pchar;
-        method      : TCommandMethod;
-        description : pchar;
-    end;
-
     { Halt callback }
     THaltCallback = procedure();
 
@@ -79,13 +69,6 @@ procedure bufWriteNewLine(buf: POutBuf);
 procedure bufSetColor(buf: POutBuf; fg: uint8);
 procedure bufResetColor(buf: POutBuf);
 
-{ Command registry }
-procedure registerCommand(command: pchar; method: TCommandMethod; description: pchar);
-procedure registerCommandEx(command: pchar; method: TCommandMethod; description: pchar; hide: boolean);
-function  getCommandCount: uint32;
-function  getCommand(index: uint32): PCommand;
-function  findCommand(name: pchar): PCommand;
-
 { Parameter parsing }
 function  getParams(var buf: TCommandBuffer): PParamList;
 procedure freeParams(params: PParamList);
@@ -111,15 +94,15 @@ procedure init;
 implementation
 
 uses
-    core.version, driver.timer.rtc, driver.io.serial, driver.storage.vfs, io.syslog;
-
-const
-    INITIAL_CMD_CAP = 64;
+    core.version,
+    driver.timer.rtc,
+    driver.io.serial,
+    driver.storage.vfs,
+    io.syslog,
+    proc.virtual;
 
 var
-    Commands   : PCommand;
-    CmdCount   : uint32 = 0;
-    CmdCap     : uint32 = 0;
+    echoExecutable, versionExecutable, timeExecutable, rebootExecutable : TVirtualExecutable;
 
 { ---- Output buffer ---- }
 
@@ -331,90 +314,6 @@ begin
     bufWriteChar(buf, 'm');
 end;
 
-{ ---- Dynamic command registry ---- }
-
-procedure growCommands;
-var
-    newCap: uint32;
-    newArr: PCommand;
-    i: uint32;
-begin
-    newCap := CmdCap * 2;
-    newArr := PCommand(kalloc(newCap * SizeOf(TCommand)));
-    memset(uint32(newArr), 0, newCap * SizeOf(TCommand));
-    { Copy existing }
-    for i := 0 to CmdCap - 1 do begin
-        PCommand(uint32(newArr) + i * SizeOf(TCommand))^ :=
-            PCommand(uint32(Commands) + i * SizeOf(TCommand))^;
-    end;
-    kfree(void(Commands));
-    Commands := newArr;
-    CmdCap := newCap;
-end;
-
-function getCmdPtr(index: uint32): PCommand; inline;
-begin
-    getCmdPtr := PCommand(uint32(Commands) + index * SizeOf(TCommand));
-end;
-
-procedure registerCommand(command: pchar; method: TCommandMethod; description: pchar);
-begin
-    registerCommandEx(command, method, description, false);
-end;
-
-procedure registerCommandEx(command: pchar; method: TCommandMethod; description: pchar; hide: boolean);
-var
-    cmd: PCommand;
-begin
-    if CmdCount >= CmdCap then growCommands;
-    cmd := getCmdPtr(CmdCount);
-    cmd^.registered := true;
-    cmd^.hidden := hide;
-    cmd^.command := command;
-    cmd^.method := method;
-    cmd^.description := description;
-    Inc(CmdCount);
-end;
-
-function getCommandCount: uint32;
-begin
-    getCommandCount := CmdCount;
-end;
-
-function getCommand(index: uint32): PCommand;
-begin
-    if index < CmdCount then
-        getCommand := getCmdPtr(index)
-    else
-        getCommand := nil;
-end;
-
-function findCommand(name: pchar): PCommand;
-var
-    i: uint32;
-    cmd: PCommand;
-    ua, ub: pchar;
-begin
-    findCommand := nil;
-    ua := stringToUpper(name);
-    for i := 0 to CmdCount - 1 do begin
-        cmd := getCmdPtr(i);
-        if cmd^.registered then begin
-            ub := stringToUpper(cmd^.command);
-            if stringEquals(ua, ub) then begin
-                kfree(void(ub));
-                kfree(void(ua));
-                findCommand := cmd;
-                exit;
-            end;
-            kfree(void(ub));
-        end;
-    end;
-    kfree(void(ua));
-end;
-
-{ ---- Parameter parsing ---- }
-
 function getParams(var buf: TCommandBuffer): PParamList;
 var
     start, finish: uint32;
@@ -571,6 +470,10 @@ procedure cmd_echo(params: PParamList; stdin_buf, stdout_buf, stderr_buf: POutBu
 var
     current: PParamList;
 begin
+    if params = nil then begin
+        bufWriteNewLine(stdout_buf);
+        exit;
+    end;
     current := params^.next;
     while (current <> nil) and (current^.param <> nil) do begin
         bufWriteStr(stdout_buf, current^.param);
@@ -578,45 +481,6 @@ begin
         current := current^.next;
     end;
     bufWriteNewLine(stdout_buf);
-end;
-
-procedure cmd_clear(params: PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
-begin
-    { ANSI clear screen: ESC[2J ESC[H }
-    bufWriteChar(stdout_buf, #27);
-    bufWriteStr(stdout_buf, '[2J');
-    bufWriteChar(stdout_buf, #27);
-    bufWriteStr(stdout_buf, '[H');
-end;
-
-procedure cmd_help(params: PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
-var
-    i, j: uint32;
-    longestCommand: uint32;
-    len: uint32;
-    cmd: PCommand;
-begin
-    longestCommand := 0;
-    for i := 0 to CmdCount - 1 do begin
-        cmd := getCmdPtr(i);
-        if cmd^.registered and not cmd^.hidden then begin
-            len := stringSize(cmd^.command);
-            if len > longestCommand then longestCommand := len;
-        end;
-    end;
-    bufWriteStrLn(stdout_buf, 'Registered Commands: ');
-    for i := 0 to CmdCount - 1 do begin
-        cmd := getCmdPtr(i);
-        if cmd^.registered and not cmd^.hidden then begin
-            bufWriteStr(stdout_buf, '  ');
-            bufWriteStr(stdout_buf, cmd^.command);
-            len := longestCommand - stringSize(cmd^.command);
-            for j := 0 to len do
-                bufWriteChar(stdout_buf, ' ');
-            bufWriteStr(stdout_buf, '- ');
-            bufWriteStrLn(stdout_buf, cmd^.description);
-        end;
-    end;
 end;
 
 procedure cmd_time(params: PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
@@ -654,28 +518,23 @@ end;
 
 procedure init;
 begin
-    { Allocate initial command array }
-    CmdCap := INITIAL_CMD_CAP;
-    CmdCount := 0;
-    Commands := PCommand(kalloc(CmdCap * SizeOf(TCommand)));
-    memset(uint32(Commands), 0, CmdCap * SizeOf(TCommand));
-
     Halted := false;
     HaltID := 0;
     HaltCB := nil;
-
-    { Register built-in commands }
-    registerCommand('VERSION', @cmd_version, 'Display the running version of Asuro.');
-    registerCommand('CLEAR', @cmd_clear, 'Clear the Screen.');
-    registerCommand('HELP', @cmd_help, 'Lists all registered commands and their description.');
-    registerCommand('ECHO', @cmd_echo, 'Echo''s text to the terminal.');
-    registerCommand('TIME', @cmd_time, 'Print the current time.');
-    registerCommand('REBOOT', @cmd_reboot, 'Reboot the system.');
 
     io.syslog.logln('STDIO', 'Initialized.');
 end;
 
 initialization
+    RegisterCommandExecutable(echoExecutable, '/bin/cmd/echo', 'echo',
+        'Usage: echo [text] - print text', @cmd_echo);
+    RegisterCommandExecutable(versionExecutable, '/bin/cmd/version', 'version',
+        'Usage: version - show the Asuro version and build information', @cmd_version);
+    RegisterCommandExecutable(timeExecutable, '/bin/cmd/time', 'time',
+        'Usage: time - show the current date and time', @cmd_time);
+    RegisterCommandExecutable(rebootExecutable, '/bin/cmd/reboot', 'reboot',
+        'Usage: reboot - restart Asuro', @cmd_reboot);
+
     boot.mgr.registerBoot('io.stdio', @init, 'Standard I/O Abstraction', BOOT_MGR_BARRIER_EARLY);
 
 end.

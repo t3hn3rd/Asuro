@@ -1,6 +1,6 @@
 # io.stdio
 
-Standard I/O abstraction providing output buffers, a dynamic command registry, and parameter parsing for shell commands.
+Standard I/O abstraction providing output buffers, and parameter parsing for shell commands.
 
 ## Overview
 
@@ -14,7 +14,7 @@ Standard I/O abstraction providing output buffers, a dynamic command registry, a
 
 A halt/resume mechanism (`halt`/`done`) allows async commands such as PING to signal completion back to the terminal.
 
-`init` registers six built-in commands: `VERSION`, `CLEAR`, `HELP`, `ECHO`, `TIME`, and `REBOOT`.
+Unit initialization registers `echo`, `version`, `time`, and `reboot` as virtual executables under `/bin/cmd/`.
 
 ## Dependencies
 
@@ -26,11 +26,6 @@ A halt/resume mechanism (`halt`/`done`) allows async commands such as PING to si
 ## Boot Registration
 
 Registered with `boot.mgr` as `io.stdio` at the `early` barrier.
-
-## Constants
-
-### INITIAL_CMD_CAP
-`64` — Initial capacity of the command registry array. Doubles on overflow.
 
 ## Types
 
@@ -72,20 +67,6 @@ TCommandMethod = procedure(params: PParamList; stdin_buf, stdout_buf, stderr_buf
 ```
 
 Signature for all registered command callbacks. `params` is the parsed argument list. The three `POutBuf` pointers give the command access to its I/O streams.
-
-### TCommand / PCommand
-
-```pascal
-TCommand = record
-    registered  : boolean;
-    hidden      : boolean;
-    command     : pchar;
-    method      : TCommandMethod;
-    description : pchar;
-end;
-```
-
-Entry in the command registry. `hidden` commands are omitted from `HELP` output.
 
 ### THaltCallback
 
@@ -150,25 +131,6 @@ procedure bufResetColor(buf: POutBuf);
 
 Append ANSI escape sequences. `bufSetColor` writes `ESC[38;5;<n>m` (256-color foreground); `bufResetColor` writes `ESC[0m`.
 
-### registerCommand / registerCommandEx
-
-```pascal
-procedure registerCommand(command: pchar; method: TCommandMethod; description: pchar);
-procedure registerCommandEx(command: pchar; method: TCommandMethod; description: pchar; hide: boolean);
-```
-
-Add a command to the registry. `registerCommandEx` additionally accepts a `hide` flag; hidden commands are excluded from `HELP` listing.
-
-### getCommandCount / getCommand / findCommand
-
-```pascal
-function getCommandCount: uint32;
-function getCommand(index: uint32): PCommand;
-function findCommand(name: pchar): PCommand;
-```
-
-Query the registry. `findCommand` performs a case-insensitive linear search; temporary uppercase copies of the name and each command are allocated from the heap and freed immediately.
-
 ### getParams / freeParams / paramCount / getParam
 
 ```pascal
@@ -204,21 +166,19 @@ Claim the global halt state for async commands. `halt` sets `Halted := true` and
 procedure init;
 ```
 
-Allocates the initial command array, initializes the halt state, and registers the six built-in commands.
+Initializes the halt state.
 
-## Built-in Commands
+## Commands
 
 | Command | Description |
 |---|---|
 | `VERSION` | Displays version string, compile date/time, line count, file count, driver count, and checksum. |
-| `CLEAR` | Sends ANSI clear-screen escape sequences (`ESC[2J ESC[H`). |
-| `HELP` | Lists all non-hidden registered commands and their descriptions, aligned to the longest command name. |
 | `ECHO` | Echoes all arguments (from index 1 onwards) separated by spaces. |
 | `TIME` | Prints the current RTC date and time in `DD/MM/YYYY HH:MM:SS` format plus the weekday name. |
 | `REBOOT` | Calls `resetSystem` to reboot the machine. |
 
 ## Notes
 
-`getParam(0, params)` returns the command name (the first token). Arguments begin at index 1, so `paramCount` returns `total_tokens - 1` to reflect the number of arguments available to the command.
+`getParam(0, params)` returns the first argument after the command name. `paramCount` excludes the command name.
 
 All nil-pointer guards are present on buffer write helpers; passing a nil buffer is a silent no-op, making it safe to discard stdout or stderr by passing nil.

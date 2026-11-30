@@ -10,9 +10,10 @@ Preemptive process manager providing process creation, scheduling, messaging, re
 - **Round-robin scheduler** — `scheduler_pick_next` is called from the context-switch ISR. It reaps finished processes, checks the current process's remaining quantum, and scans the process list for the next `psReady` process. Falls back to the idle process if none is found.
 - **System messaging** — `sendMessage` writes a `TProcessSysMsg` into the target process's `PendingMsg` field and wakes awaiting or suspended processes as appropriate.
 - **Resource binding** — `bindResource`/`unbindResource`/`unbindAllResources` manage a per-process list of `TResourceBinding` records, each carrying a handle and a `TResourceCleanup` callback invoked on unbind or reap.
-- **Legacy command wrapper** — `runCommand` wraps a `TCommandMethod` as a process by routing through `legacy_entry`, enabling terminal commands to run as proper preemptive processes.
 
 A dedicated idle process (PID 0, name `'Idle'`) is created at `init` time. It runs on the kernel's original stack, is never reaped, and is selected by the scheduler whenever no other process is runnable.
+
+`createSuspended` and `makeRunnable` let [proc.loader](proc.loader.md) prepare a process before it is eligible to run. The process manager frees the loader's argument copy when it reaps the process.
 
 Three shell commands are exposed: `PS` (process list), `KILL` (immediate state transition to `psFinished`), and `TERMINATE` (graceful `smTerminate` message).
 
@@ -151,15 +152,6 @@ procedure unbindAllResources(ctx: PProcessContext);
 ```
 
 Manage per-process resource bindings. `bindResource` appends a `TResourceBinding` to the process's resource DList. `unbindResource` calls the cleanup callback before removing the binding. `unbindResourceNoCleanup` removes without calling cleanup. `unbindAllResources` detaches the DList, iterates in reverse calling all cleanup callbacks, then frees the list.
-
-### runCommand
-
-```pascal
-function runCommand(name: pchar; method: TCommandMethod; params: PParamList;
-                    stdin_buf, stdout_buf, stderr_buf: POutBuf): PProcessContext;
-```
-
-Creates a priority-1 process with `legacy_entry` as the entry point, storing `method` in `Local` and `params` in `MsgData`. Attaches the provided I/O buffers. Returns the new context, or `nil` if creation fails.
 
 ### processCount / getProcessByIndex
 

@@ -6,11 +6,13 @@ LVGL-based multi-instance visual terminal emulator.
 
 `app.vterminal` implements a full graphical terminal window that runs inside the Asuro desktop environment. Each instance is fully independent: it maintains its own scrollback buffer, input line, command history, working directory, directory stack, foreground process, and background job list. All per-instance state is stored in a heap-allocated `TVTermState` record referenced through LVGL widget `user_data`.
 
-Commands are parsed and dispatched as preemptive processes via `proc.mgr.runCommand`. A per-instance LVGL timer polls the foreground process's stdout and stderr buffers at 100 ms intervals and appends new output to the scrollback. Background jobs (launched with a trailing `&`) are tracked separately and reaped when they finish.
+The terminal handles session built-ins locally. For a bare executable name it checks `/bin/cmd/` case-insensitively, then tries that name from the current working directory. Explicit paths use file dispatch, as do command files under `/bin/cmd/`. The terminal polls foreground output and tracks background jobs started with a trailing `&`.
+
+`help` lists only terminal built-ins. Each command executable provides its own `--help` text. The native command files now cover system information, process management, network tools, display configuration, and storage utilities.
 
 ## Dependencies
 
-- `driver.video.lvgl`, `driver.video`, `driver.video.windows`, `driver.video.desktop`
+- `driver.video.lvgl`, `driver.video`, `driver.video.windows`
 - `driver.hid.keyboard`
 - `debug.tracer`
 - `core.strings`, `core.util`, `arch.x86.util`

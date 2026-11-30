@@ -1,11 +1,25 @@
 unit driver.storage.perftest;
 interface
 procedure UnitTest;
-procedure init;
 implementation
-uses boot.mgr, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
-     driver.storage.types, driver.storage.mgr, driver.storage.fs.fat32.types,
-     driver.storage.fs.fat32.core, driver.storage.fs.fat32.transfer, test.harness;
+
+uses
+    io.stdio,
+    io.syslog,
+    memory.heap,
+    core.util,
+    core.ds.cfifo,
+    driver.storage.types,
+    driver.storage.mgr,
+    driver.storage.fs.fat32.types,
+    driver.storage.fs.fat32.core,
+    driver.storage.fs.fat32.transfer,
+    test.harness,
+    proc.virtual;
+
+var
+    storperfExecutable : TVirtualExecutable;
+
 type
     PMock = ^TMock;
     TMock = record
@@ -182,8 +196,7 @@ begin
 end;
 procedure command(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 begin UnitTest; io.stdio.bufWriteStrLn(stdout_buf,'Storage performance regression results written to serial log.'); end;
-procedure init;
-begin io.stdio.registerCommand('STORPERF',@command,'Run memory-backed storage performance regression tests'); end;
 initialization
-    boot.mgr.registerBoot('driver.storage.perftest',@init,'Storage Performance Tests',BOOT_MGR_BARRIER_MID);
+    RegisterCommandExecutable(storperfExecutable, '/bin/cmd/storperf', 'storperf',
+        'Usage: storperf - run memory-backed storage performance tests', @command);
 end.

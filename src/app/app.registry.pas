@@ -2,8 +2,6 @@ unit app.registry;
 
 interface
 
-procedure Launch;
-
 implementation
 
 uses
@@ -18,7 +16,8 @@ uses
     driver.video.windows,
     memory.heap,
     proc.mgr,
-    proc.types;
+    proc.types,
+    proc.virtual;
 
 const
     MAX_VALUE = 8192;
@@ -38,6 +37,7 @@ type
     end;
 
 var
+    executable : TVirtualExecutable;
     windowID, owner : uint32;
     root, selected : PNode;
     content, tree, editor, heading, hint, valueBox, saveButton, nameBox, typeBox, notice : Plv_obj;
@@ -819,10 +819,12 @@ begin
     owner := 0;
 end;
 
-procedure Launch;
-begin
-    if (owner = 0) and (proc.mgr.findByName('Registry') = nil) then
-        proc.mgr.create('Registry', @Main, nil, 1);
-end;
+initialization
+    executable.Path := '/bin/app/registrydbg';
+    executable.DisplayName := 'Registry';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 1;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

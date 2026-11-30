@@ -22,11 +22,21 @@ unit app.base64;
 interface
 
 uses
-    io.stdio, core.util, arch.x86.util, core.strings, debug.tracer, core.enc.base64, memory.heap;
-
-procedure init();
+    io.stdio,
+    core.util,
+    arch.x86.util,
+    core.strings,
+    debug.tracer,
+    core.enc.base64,
+    memory.heap;
 
 implementation
+
+uses
+    proc.virtual;
+
+var
+    executable : TVirtualExecutable;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
 var
@@ -65,16 +75,14 @@ begin
             result := b64_decode_str(input);
             io.stdio.bufWriteStrLn(stdout_buf, result);
             kfree(void(result));
-        end else io.stdio.bufWriteStrLn(stderr_buf, 'Usage: core.enc.base64 <encode/decode> <text>');
+        end else io.stdio.bufWriteStrLn(stderr_buf, 'Usage: base64 <encode/decode> <text>');
     end else begin
-        io.stdio.bufWriteStrLn(stderr_buf, 'Usage: core.enc.base64 <encode/decode> <text>');
+        io.stdio.bufWriteStrLn(stderr_buf, 'Usage: base64 <encode/decode> <text>');
     end;
 end;
 
-procedure init();
-begin
-    debug.tracer.push_trace('base64_prog.init');
-    io.stdio.registerCommand('BASE64', @Run, 'Perform Base64 Encode/Decode.');
-end;
+initialization
+    RegisterCommandExecutable(executable, '/bin/cmd/base64', 'base64',
+        'Usage: base64 <encode/decode> <text>', @Run);
 
 end.

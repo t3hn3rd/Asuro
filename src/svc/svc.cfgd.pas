@@ -7,17 +7,16 @@ procedure UnitTest;
 implementation
 
 uses
-    boot.mgr,
     core.ds.hashmap,
     core.strings,
     driver.storage.fs.service,
+    driver.storage.fs.event,
     driver.storage.vfs,
     driver.storage.types,
     io.syslog,
     memory.heap,
-    proc.mgr,
     proc.types,
-
+    proc.virtual,
     test.harness;
 
 const
@@ -25,6 +24,9 @@ const
     EVENT_ROOT = '/dev/event/svc.cfgd';
     TOPIC_LIMIT = 63;
     HEX_DIGITS = '0123456789ABCDEF';
+
+var
+    executable : TVirtualExecutable;
 
 function AppendID(id : PChar; var buffer : array of Char; var length : uint32) : Boolean;
 var
@@ -199,7 +201,8 @@ begin
         if entries <> nil then core.ds.hashmap.forEach(entries, @RegisterSection, nil);
         FreeDirectoryListing(entries);
         inbox := OpenFile(SETTINGS_INBOX, omRead, nil);
-        if inbox <> 0 then begin
+        if (inbox <> 0) and DeclareEvent(EVENT_ROOT, 'ready', true) and
+           PublishEvent(EVENT_ROOT, 'ready') then begin
             revision := 0;
             while context^.PendingMsg <> smTerminate do begin
                 if GetChangeRevision(registry, csSubtree, registryRevision) <> eNone then begin
@@ -213,19 +216,13 @@ begin
                 count := ReadFile(inbox, 0, PUInt8(@payload[0]), SizeOf(payload));
                 if count > 0 then PublishApplied(queue, payload, count);
             end;
-            CloseFile(inbox);
         end else
-            io.syslog.logln('settings', 'Could not open the Settings inbox.');
+            io.syslog.logln('settings', 'Could not initialize the Settings publisher.');
+        if inbox <> 0 then CloseFile(inbox);
         CloseFile(queue);
     end;
     CloseFile(registry);
     DeleteDirectory(EVENT_ROOT, nil);
-end;
-
-procedure Init;
-begin
-    if proc.mgr.create('cfgd', @SettingsMain, nil, 2) = nil then
-        io.syslog.logln('settings', 'Could not start settings publisher.');
 end;
 
 procedure UnitTest;
@@ -241,6 +238,11 @@ begin
 end;
 
 initialization
-    boot.mgr.registerBoot('svc.cfgd', @Init, 'Start Settings Publisher', 'svc.regd');
+    executable.Path := '/bin/svc/cfgd';
+    executable.DisplayName := 'cfgd';
+    executable.EntryPoint := @SettingsMain;
+    executable.DefaultPriority := 2;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.

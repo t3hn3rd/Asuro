@@ -5,8 +5,6 @@ interface
 uses
     proc.types;
 
-procedure Main(context : PProcessContext);
-
 implementation
 
 uses
@@ -18,7 +16,11 @@ uses
     driver.storage.types,
     driver.storage.vfs,
     io.syslog,
+    proc.virtual,
     svc.dhcpd.proto;
+
+var
+    executable : TVirtualExecutable;
 
 function ReadMAC(var address : TMACAddress) : Boolean;
 var
@@ -105,5 +107,13 @@ begin
         DeleteDirectory(DHCP_EVENT_ENDPOINT, nil);
     end;
 end;
+
+initialization
+    executable.Path := '/bin/svc/dhcpd';
+    executable.DisplayName := 'dhcpd';
+    executable.EntryPoint := @Main;
+    executable.DefaultPriority := 2;
+    executable.RequiresSingleInstance := true;
+    proc.virtual.RegisterExecutable(executable);
 
 end.
