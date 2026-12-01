@@ -22,11 +22,7 @@ unit driver.io.serial;
 interface
 
 uses
-    boot.mgr,
-    core.util,
-    arch.x86.util,
-    arch.x86.isr.mgr,
-    core.strings;
+    boot.mgr, core.util, arch.x86.util, arch.x86.isr.mgr, core.strings;
 
 const
     COM1 = $3F8;
@@ -45,7 +41,6 @@ function sinb(port : uint16): uint8;
 implementation
 
 { no implementation uses }
-{ test comment for formatting check: feature/code-format }
 
 procedure soutb(port : uint16; val : uint8);
 begin
