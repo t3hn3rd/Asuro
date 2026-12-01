@@ -277,6 +277,7 @@ nav:
       - Partition Commands: src/app/app.partcmd.md
       - Ping: src/app/app.ping.md
       - Registry: src/app/app.registry.md
+      - Settings: src/app/app.settings.md
       - TCP Commands: src/app/app.tcp.md
       - Network Information: src/app/app.netinfo.md
       - Set Resolution: src/app/app.setres.md
@@ -315,7 +316,6 @@ nav:
     - Tracer: planning/tracer.md
     - VFS: planning/vfs.md
     - VFS Event Bus: planning/event-bus.md
-    - Executable Namespace and Service Boot: planning/executable-services.md
     - WASM: planning/wasm.md
     - JSON: planning/json.md
     - WebGPU: planning/webgpu.md
