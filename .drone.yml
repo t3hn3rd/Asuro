@@ -18,6 +18,8 @@ steps:
 
   - name: build-image
     image: plugins/docker
+    depends_on:
+      - check-formatting
     settings:
       repo: t3hn3rd/asuro-build
       tags: ${DRONE_COMMIT}

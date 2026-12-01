@@ -22,7 +22,11 @@ unit driver.io.serial;
 interface
 
 uses
-    boot.mgr, core.util, arch.x86.util, arch.x86.isr.mgr, core.strings;
+    boot.mgr,
+    core.util,
+    arch.x86.util,
+    arch.x86.isr.mgr,
+    core.strings;
 
 const
     COM1 = $3F8;
