@@ -2,6 +2,7 @@
 set -eu
 
 root=$(git rev-parse --show-toplevel)
+cd "$root"
 index=$(git rev-parse --path-format=absolute --git-path index)
 
 case "$index" in
@@ -9,7 +10,28 @@ case "$index" in
     *) printf '%s\n' 'The Git index must be inside the mounted checkout.' >&2; exit 1 ;;
 esac
 
-MSYS_NO_PATHCONV=1 exec docker run --rm --pull=missing \
+before=$(git write-tree)
+MSYS_NO_PATHCONV=1 docker run --rm --pull=missing \
     -v "$root:/code" \
     -e "GIT_INDEX_FILE=$index" \
     t3hn3rd/moderne-asuro-recipes:0.1.2@sha256:3e8e2b57459668696d6ae6a4754d785b06ea5214389372e5c64c07fab07cc94e format --staged
+
+after=$(git write-tree)
+if [ "$before" = "$after" ]; then
+    exit 0
+fi
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+git diff --no-renames --name-only -z "$before" "$after" -- src/ > "$scratch/paths"
+xargs -0 sh -c '
+    set -eu
+    before=$1 after=$2 patch=$3
+    shift 3
+    for path do
+        git --literal-pathspecs diff --no-ext-diff --no-textconv --binary "$before" "$after" -- "$path" > "$patch"
+        if ! git apply "$patch" 2>/dev/null; then
+            printf "Formatter updated the index only for %s (working-tree patch did not apply).\n" "$path" >&2
+        fi
+    done
+' sh "$before" "$after" "$scratch/format.patch" < "$scratch/paths"

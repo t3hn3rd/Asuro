@@ -21,7 +21,7 @@ Enable the shared pre-commit hook once per clone from the Asuro repository root.
 git config --local core.hooksPath .githooks
 ```
 
-With Docker running, the hook formats staged Pascal files under `src/` before each commit. It pulls the pinned formatter image from Docker Hub if needed and updates the Git index. The working tree, including any unstaged edits, stays as it was.
+With Docker running, the hook formats staged Pascal files under `src/` before each commit. It pulls the pinned formatter image from Docker Hub if needed, updates the Git index, and applies the same formatting patch to your working files. If the patch cannot be applied over unstaged edits in a file, the hook reports it and formats only the staged version of that file.
 
 Drone checks the final versions of Pascal files changed by a push or pull request. It prints a patch when formatting is needed. For a new branch push, it compares against the branch's common ancestor with the default branch.
 
