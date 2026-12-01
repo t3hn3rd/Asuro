@@ -13,6 +13,18 @@ docker compose run --rm builder iso
 
 Attach the generated root-level `Asuro.iso` as optical media in a BIOS-based VM. See the [build command reference](doc/index.md#getting-started) for test profiles, kernel-only builds and documentation. The [build pipeline](doc/toolchain/compile.md) explains the PowerShell and Ninja setup.
 
+### Pascal formatting
+
+Enable the shared pre-commit hook once per clone from the Asuro repository root.
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+With Docker running, the hook formats staged Pascal files under `src/` before each commit. It pulls the pinned formatter image from Docker Hub if needed and updates the Git index. The working tree, including any unstaged edits, stays as it was.
+
+Drone checks the final versions of Pascal files changed by a push or pull request. It prints a patch when formatting is needed. For a new branch push, it compares against the branch's common ancestor with the default branch.
+
 ### Optional VirtualBox integration
 
 Install VirtualBox and, if using VS Code, the PowerShell extension.

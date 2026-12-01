@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+index=$(git rev-parse --path-format=absolute --git-path index)
+
+case "$index" in
+    "$root"/*) index="/code/${index#"$root"/}" ;;
+    *) printf '%s\n' 'The Git index must be inside the mounted checkout.' >&2; exit 1 ;;
+esac
+
+MSYS_NO_PATHCONV=1 exec docker run --rm --pull=missing \
+    -v "$root:/code" \
+    -e "GIT_INDEX_FILE=$index" \
+    t3hn3rd/moderne-asuro-recipes:0.1.2@sha256:3e8e2b57459668696d6ae6a4754d785b06ea5214389372e5c64c07fab07cc94e format --staged
