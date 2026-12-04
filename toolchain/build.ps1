@@ -86,7 +86,8 @@ function Get-TargetRecipe([string]$Name) {
 
 # Keep the effective FPC options in one place for compilation and cache validation.
 function Get-PascalOptions {
-    @('-Cn', '-Aelf', '-n', '-v0e', '-Si', '-Sc', '-Sg', '-Xd', '-CX', '-XXs') +
+    @('-Cn', '-Aelf', '-n', '-v0e', '-Si', '-Sc', '-Sg', '-Xd', '-CX', '-XXs',
+        '-dWASURO_EXTERNAL_HEAP', '-dWASURO_EXTERNAL_TYPES') +
         $target.PascalFlags + $profiles[$buildProfile]
 }
 
@@ -151,7 +152,7 @@ function Initialize-Dependencies {
         $scratch = Join-Path 'build/vendor' ("wasuro." + [Guid]::NewGuid().ToString('N'))
         try {
             Invoke-Tool git @(
-                'clone', '--depth', '1', '--branch', 'develop', '--filter=blob:none',
+                'clone', '--depth', '1', '--branch', 'feature/bare-metal-embedding', '--filter=blob:none',
                 '--sparse', 'https://gitea.spexeah.com/Spexeah/Wasuro.git', $scratch
             )
             Invoke-Tool git @('-C', $scratch, 'sparse-checkout', 'set', 'src/wasm')

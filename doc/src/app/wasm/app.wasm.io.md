@@ -6,7 +6,7 @@ WASI hook implementations bridging the WASURO VM to Asuro process I/O buffers.
 
 `app.wasm.io` provides concrete implementations of the WASI preview1 system call hooks that the WASURO VM calls when a WASM module performs I/O. File descriptors 0, 1, and 2 are routed to the owning Asuro process's `StdIn`, `StdOut`, and `StdErr` `POutBuf` buffers respectively.
 
-A module-level `ActiveShimPtr` variable is set to the current shim before each tick batch and cleared afterwards. Because all hook calls occur synchronously within `wasm_tick` under the preemptive scheduler, this is safe with no additional locking.
+Legacy WASI hooks obtain their shim from the current Asuro process. Direct host callbacks can retrieve it from Wasuro instance data with `wasm_get_host_data`. This keeps the shim associated with the calling process across a storage wait.
 
 ## Dependencies
 
@@ -18,15 +18,6 @@ A module-level `ActiveShimPtr` variable is set to the current shim before each t
 - `core.util`, `arch.x86.util`
 
 ## Functions and Procedures
-
-### setActiveShim / clearActiveShim
-
-```pascal
-procedure setActiveShim(shim: PProcessWASMShim);
-procedure clearActiveShim;
-```
-
-Must be called immediately before and after each `wasm_tick` batch to establish and remove the active shim context for hook callbacks.
 
 ### asuro_fd_write
 

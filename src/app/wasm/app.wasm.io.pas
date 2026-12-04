@@ -4,9 +4,7 @@
     Provides concrete WASI callback functions that route fd 0/1/2
     to the owning Asuro process's StdIn/StdOut/StdErr buffers.
 
-    An ActiveShim module-level variable is set before each tick batch
-    and cleared after.  Hooks only fire synchronously within wasm_tick
-    so this is safe under preemptive scheduling.
+    WASI callbacks use the calling process's shim.
 
     @author(Kieron Morris <kjm@kieronmorris.me>)
 }
@@ -19,10 +17,6 @@ uses
     wasm.types.builtin,
     wasm.types.context,
     wasm.types.values;
-
-{ Set/clear the active shim — call before/after each tick batch }
-procedure setActiveShim(shim : PProcessWASMShim);
-procedure clearActiveShim;
 
 { WASI hook implementations — register via wasm_set_fd_write etc. }
 function asuro_fd_write(fd : TWASMUInt32; buf : TWASMPUInt8; len : TWASMUInt32) : TWASMUInt32;
@@ -44,21 +38,15 @@ procedure asuro_wasi_args_get(Context : PWASMProcessContext);
 implementation
 
 uses
-    io.stdio, proc.types,
+    io.stdio, proc.types, proc.mgr,
+    wasm,
     wasm.types.wasi, wasm.types.stack, wasm.types.heap,
     arch.x86.bda, core.rand, core.util, arch.x86.util;
 
-var
-    ActiveShimPtr : PProcessWASMShim;
-
-procedure setActiveShim(shim : PProcessWASMShim);
+function currentShim : PProcessWASMShim;
 begin
-    ActiveShimPtr := shim;
-end;
-
-procedure clearActiveShim;
-begin
-    ActiveShimPtr := nil;
+    if CurrentProcess = nil then exit(nil);
+    currentShim := PProcessWASMShim(CurrentProcess^.Local);
 end;
 
 { ---- fd_write: fd 1 = stdout, fd 2 = stderr ---- }
@@ -67,14 +55,16 @@ function asuro_fd_write(fd : TWASMUInt32; buf : TWASMPUInt8; len : TWASMUInt32) 
 var
     outbuf : POutBuf;
     i      : TWASMUInt32;
+    shim : PProcessWASMShim;
 begin
+    shim := currentShim;
     asuro_fd_write := 0;
-    if ActiveShimPtr = nil then exit;
-    if ActiveShimPtr^.ProcessCtx = nil then exit;
+    if shim = nil then exit;
+    if shim^.ProcessCtx = nil then exit;
 
     case fd of
-        WASI_FD_STDOUT: outbuf := ActiveShimPtr^.ProcessCtx^.StdOut;
-        WASI_FD_STDERR: outbuf := ActiveShimPtr^.ProcessCtx^.StdErr;
+        WASI_FD_STDOUT: outbuf := shim^.ProcessCtx^.StdOut;
+        WASI_FD_STDERR: outbuf := shim^.ProcessCtx^.StdErr;
     else begin
         asuro_fd_write := 0;
         exit;
@@ -97,14 +87,16 @@ var
     inbuf    : POutBuf;
     avail    : uint32;
     copyLen  : uint32;
+    shim : PProcessWASMShim;
 begin
+    shim := currentShim;
     asuro_fd_read := 0;
-    if ActiveShimPtr = nil then exit;
-    if ActiveShimPtr^.ProcessCtx = nil then exit;
+    if shim = nil then exit;
+    if shim^.ProcessCtx = nil then exit;
 
     if fd <> WASI_FD_STDIN then exit;
 
-    inbuf := ActiveShimPtr^.ProcessCtx^.StdIn;
+    inbuf := shim^.ProcessCtx^.StdIn;
     if inbuf = nil then exit;
 
     { Non-blocking: return whatever is available, 0 if nothing }
@@ -118,12 +110,15 @@ end;
 { ---- proc_exit: propagate exit code to process ---- }
 
 procedure asuro_proc_exit(code : TWASMUInt32);
+var
+    shim : PProcessWASMShim;
 begin
+    shim := currentShim;
     { The WASURO VM has already set Running := false and ExitCode.
       We just propagate to the Asuro process context. }
-    if ActiveShimPtr = nil then exit;
-    if ActiveShimPtr^.ProcessCtx = nil then exit;
-    ActiveShimPtr^.ProcessCtx^.ExitCode := code;
+    if shim = nil then exit;
+    if shim^.ProcessCtx = nil then exit;
+    shim^.ProcessCtx^.ExitCode := code;
 end;
 
 { ---- clock_time_get: use BIOS tick counter ---- }
@@ -167,13 +162,16 @@ end;
 { ---- args: pass through params from io.stdio ---- }
 
 function asuro_args_sizes_get(var count : TWASMUInt32; var buf_size : TWASMUInt32) : TWASMUInt32;
+var
+    shim : PProcessWASMShim;
 begin
-    if ActiveShimPtr = nil then begin
+    shim := currentShim;
+    if shim = nil then begin
         count := 0;
         buf_size := 0;
     end else begin
-        count := ActiveShimPtr^.ArgCount;
-        buf_size := ActiveShimPtr^.ArgBufSize;
+        count := shim^.ArgCount;
+        buf_size := shim^.ArgBufSize;
     end;
     asuro_args_sizes_get := WASI_ESUCCESS;
 end;
@@ -195,14 +193,16 @@ var
     mem  : PWasmHeap;
     i, j : TWASMUInt32;
     off  : TWASMUInt32;
+    shim : PProcessWASMShim;
 begin
+    shim := PProcessWASMShim(wasm_get_host_data(Context));
     os  := Context^.ExecutionState.Operand_Stack;
     mem := Context^.ExecutionState.Memory;
 
     argv_buf_ptr := TWASMUInt32(wasm.types.stack.popi32(os));
     argv_ptr     := TWASMUInt32(wasm.types.stack.popi32(os));
 
-    if (ActiveShimPtr = nil) or (ActiveShimPtr^.ArgCount = 0) then begin
+    if (shim = nil) or (shim^.ArgCount = 0) then begin
         wasm.types.stack.pushi32(os, TWASMInt32(WASI_ESUCCESS));
         exit;
     end;
@@ -212,17 +212,17 @@ begin
       pointer in the argv array. }
     off := 0;
     j := 0;
-    for i := 0 to ActiveShimPtr^.ArgCount - 1 do begin
+    for i := 0 to shim^.ArgCount - 1 do begin
         { argv[i] = WASM offset of this string }
         wasm.types.heap.write_uint32(argv_ptr + (i * 4), mem, argv_buf_ptr + off);
 
         { Copy bytes including the null terminator }
-        while (j < ActiveShimPtr^.ArgBufSize) do begin
+        while (j < shim^.ArgBufSize) do begin
             wasm.types.heap.write_uint8(argv_buf_ptr + off, mem,
-                TWASMUInt8(byte(ActiveShimPtr^.ArgBuf[j])));
+                TWASMUInt8(byte(shim^.ArgBuf[j])));
             inc(off);
             inc(j);
-            if ActiveShimPtr^.ArgBuf[j - 1] = #0 then break;
+            if shim^.ArgBuf[j - 1] = #0 then break;
         end;
     end;
 

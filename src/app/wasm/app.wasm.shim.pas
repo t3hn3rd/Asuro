@@ -11,10 +11,23 @@ unit app.wasm.shim;
 interface
 
 uses
+    core.ds.hashmap,
+    driver.storage.vfs,
     proc.types,
     wasm.types.context;
 
 type
+    TWASIGuestFD = record
+        Handle     : TFileHandle;
+        Position   : uint64;
+        Rights     : uint64;
+        FileType   : uint8;
+        IsPreopen  : boolean;
+    end;
+    PWASIGuestFD = ^TWASIGuestFD;
+    TWASIGuestFDs = array[0..66] of TWASIGuestFD;
+    PWASIGuestFDs = ^TWASIGuestFDs;
+
     { Fault classification — detected Asuro-side after wasm_tick returns false }
     TWASMFaultKind = (
         wfNone,                  { No fault — normal completion }
@@ -37,6 +50,11 @@ type
         ArgCount    : uint32;                  { Number of command-line arguments }
         ArgBuf      : pchar;                   { Flat buffer of null-terminated arg core.strings }
         ArgBufSize  : uint32;                  { Total byte size of ArgBuf }
+        GuestFDs    : PWASIGuestFDs;
+        IOBuffer    : PUInt8;
+        HomePath    : PChar;
+        PendingPath : PChar;
+        HomeListing : PHashMap;
     end;
 
 implementation

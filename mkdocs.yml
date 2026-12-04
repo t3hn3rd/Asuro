@@ -296,10 +296,8 @@ nav:
         - I/O: src/app/wasm/app.wasm.io.md
         - Shim: src/app/wasm/app.wasm.shim.md
         - Cleanup: src/app/wasm/app.wasm.cleanup.md
-
-    - Compatibility:
-      - Memory Manager: src/compat/lmemorymanager.md
-      - Types: src/compat/types.md
+        - Filesystem: src/app/wasm/app.wasm.fs.md
+        - Application Home: src/app/wasm/app.wasm.home.md
 
   - Toolchain:
     - Build Pipeline: toolchain/compile.md

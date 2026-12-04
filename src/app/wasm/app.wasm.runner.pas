@@ -36,6 +36,7 @@ uses
     app.wasm.shim,
     app.wasm.io,
     app.wasm.cleanup,
+    app.wasm.fs,
     wasm,
     wasm.types.builtin,
     wasm.types.context,
@@ -108,9 +109,17 @@ var
     wctx  : PWASMProcessContext;
     i     : uint32;
     alive : boolean;
+    status : TError;
 begin
     shim := PProcessWASMShim(ctx^.Local);
     wctx := shim^.WASMCtx;
+
+    status := app.wasm.fs.OpenHome(shim, ctx^.ExecutablePath);
+    if status <> eNone then begin
+        io.stdio.bufWriteStrLn(ctx^.StdErr, 'WASM: cannot open application home. Check /cfg/wasuro/defaults/root.txt.');
+        ctx^.ExitCode := 1;
+        exit;
+    end;
 
     { Prepare the _start call frame }
     if not wasm_prepare_start(wctx) then begin
@@ -133,12 +142,10 @@ begin
             exit;
 
         { Execute a batch of opcodes }
-        app.wasm.io.setActiveShim(shim);
         for i := 1 to WASM_TICK_BUDGET do begin
             alive := wasm_tick(wctx);
             if not alive then break;
         end;
-        app.wasm.io.clearActiveShim;
 
         { Yield to scheduler after each batch }
         proc.mgr.proc_yield;
@@ -256,6 +263,7 @@ begin
       the first-match registry lookup. }
     wasm_register_host_func(wctx, WASI_MODULE, 'args_get',
                             @app.wasm.io.asuro_wasi_args_get);
+    app.wasm.fs.RegisterImports(shim);
     wasm_register_wasi_preview1(wctx);
 
     { WASI arguments already live in the shim. }
@@ -276,9 +284,6 @@ var
 begin
     debug.tracer.push_trace('wasmrunner.init');
     io.syslog.logln('WASMRUNNER', 'INIT BEGIN.');
-
-    { One-time WASURO VM initialisation }
-    wasm_init;
 
     { Register WASM magic ($00 $61 $73 $6D = "\0asm") with file dispatcher }
     magic[0] := $00;

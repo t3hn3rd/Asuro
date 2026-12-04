@@ -35,7 +35,7 @@ When a WASM file is dispatched, the handler reads the executable through VFS, pa
 procedure init;
 ```
 
-Calls `wasm_init` to initialize the WASURO VM, then registers `wasm_file_handler` with `driver.storage.filedispatch` for the 4-byte WASM magic signature (`$00 $61 $73 $6D`).
+Registers `wasm_file_handler` with `driver.storage.filedispatch` for the 4-byte WASM magic signature (`$00 $61 $73 $6D`). The boot manager initialises Wasuro separately through `app.wasm`.
 
 ### wasm_file_handler (internal)
 
