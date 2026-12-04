@@ -10,8 +10,7 @@ Central initialization manager for all baked-in terminal programs and kernel-lev
 
 - `debug.tracer`, `io.stdio`, `proc.mgr`
 - `app.base64`, `app.md5sum`, `app.dhclient`, `app.vbeinfo`, `app.testcmd`, `app.ping`, `app.meminfo`, `app.setres`
-- `driver.storage.ctl.ram`, `driver.mgr`
-- `driver.net.proto.ipv4`, `driver.net.proto.arp`, `driver.net.proto.tcp`
+- `driver.mgr`
 - `driver.storage.filedispatch`
 - `app.wasm.runner`
 - `core.version`, `arch.x86.cpu`
@@ -38,17 +37,12 @@ Registers all kernel-level terminal commands and calls `init()` on every bundled
 | `PS` | List running processes |
 | `KILL` | Force-kill a process by PID |
 | `TERMINATE` | Gracefully terminate a process by PID |
-| `ARP` | Get ARP table |
-| `IFCONFIG` | Configure network settings |
-| `TCPCONNECT` | Connect to a TCP host and send a test message |
-| `TCPLISTEN` | Listen on a TCP port and log received data |
-| `TCPHTTP` | Send HTTP GET to a host IP |
 | `USB` | USB subsystem information |
 
 Application modules initialized (each registers its own command internally): `app.diskcmd`, `app.partcmd`, `app.volcmd`, `app.diskutil`, `app.notepad`, `app.md5sum`, `app.base64`, `app.dhclient`, `app.vbeinfo`, `app.testcmd`, `app.ping`, `app.meminfo`.
 
-Finally initializes the RAM storage controller, file dispatch subsystem, WASM runner, and display resolution command.
+Finally initializes the file dispatch subsystem, WASM runner, and display resolution command.
 
 ## Notes
 
-Initialization order is significant: `driver.storage.ctl.ram.init()` and `driver.storage.filedispatch.init()` must precede `app.wasm.runner.init()` because the WASM runner registers a file-type handler with the dispatch subsystem.
+Initialization order is significant: `driver.storage.filedispatch.init()` must precede `app.wasm.runner.init()` because the WASM runner registers a file-type handler with the dispatch subsystem.

@@ -109,6 +109,7 @@ type
 
         { Per-process file descriptor table (PFDTable from driver.storage.fdtable.pas) }
         FDTable     : void;
+        PendingStorageTransfers : uint32;
 
         { Per-process working directory — heap-allocated, defaults to '/' }
         Cwd         : pchar;

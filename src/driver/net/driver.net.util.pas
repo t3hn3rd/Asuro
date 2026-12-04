@@ -28,6 +28,8 @@ procedure copyMAC(src : puint8; dst : puint8);
 procedure copyIPv4(src : puint8; dst : puint8);
 function  stringToMAC(str : pchar) : puint8;
 function  stringToIPv4(str : pchar) : puint8;
+function ParseIPv4Address(text : PChar; var address : TIPv4Address) : Boolean;
+function FormatIPv4Address(const address : TIPv4Address; text : PChar) : uint32;
 procedure writeMACAddress(mac : puint8; outbuf : POutBuf);
 procedure writeIPv4Address(ip : puint8; outbuf : POutBuf);
 procedure writeMACAddressEx(mac : puint8; outbuf : POutBuf);
@@ -43,6 +45,56 @@ procedure contextMACSwitch(p_context : PPacketContext);
 procedure contextIPv4Switch(p_context : PPacketContext);
 
 implementation
+
+function ParseIPv4Address(text : PChar; var address : TIPv4Address) : Boolean;
+var
+    field, value, digits : uint32;
+begin
+    if text = nil then exit(false);
+    for field := 0 to 3 do begin
+        digits := 0;
+        value := 0;
+        while text^ in ['0'..'9'] do begin
+            inc(digits);
+            value := value * 10 + Ord(text^) - Ord('0');
+            if (digits > 3) or (value > 255) then exit(false);
+            inc(text);
+        end;
+        if digits = 0 then exit(false);
+        address[field] := value;
+        if field < 3 then begin
+            if text^ <> '.' then exit(false);
+            inc(text);
+        end;
+    end;
+    ParseIPv4Address := text^ = #0;
+end;
+
+function FormatIPv4Address(const address : TIPv4Address; text : PChar) : uint32;
+var
+    field, value, count : uint32;
+begin
+    count := 0;
+    for field := 0 to 3 do begin
+        value := address[field];
+        if value >= 100 then begin
+            text[count] := Char(Ord('0') + value div 100);
+            inc(count);
+        end;
+        if value >= 10 then begin
+            text[count] := Char(Ord('0') + (value div 10) mod 10);
+            inc(count);
+        end;
+        text[count] := Char(Ord('0') + value mod 10);
+        inc(count);
+        if field < 3 then begin
+            text[count] := '.';
+            inc(count);
+        end;
+    end;
+    text[count] := #0;
+    FormatIPv4Address := count;
+end;
 
 function sameSubnetIPv4(ip1, ip2, netmask : puint8) : boolean;
 var
@@ -232,7 +284,8 @@ function newPacketContext : PPacketContext;
 begin
     push_trace('driver.net.util.newPacketContext');
     newPacketContext:= PPacketContext(kalloc(sizeof(TPacketContext)));
-    memset(uint32(newPacketContext), 0, sizeof(TPacketContext));
+    if newPacketContext <> nil then
+        memset(uint32(newPacketContext), 0, sizeof(TPacketContext));
     pop_trace;    
 end;
 

@@ -20,8 +20,7 @@ procedure init();
 implementation
 
 uses
-    arch.x86.bda, driver.net.types, driver.net.proto.icmp, driver.net.util, core.strings,
-    proc.mgr, core.util, arch.x86.util, memory.heap, svc.gfxd;
+    svc.gfxd;
 
 { ---- Command entry point (runs as a process) ---- }
 

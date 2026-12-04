@@ -28,12 +28,14 @@ interface
 uses
     memory.heap,
     driver.storage.types,
-    core.util, arch.x86.util;
+    core.util,
+    arch.x86.util;
 
 const
     MAX_FDS = 64;
 
 type
+    TChangeWaitClose = procedure(context : Pointer);
     PFileDescriptor = ^TFileDescriptor;
     TFileDescriptor = record
         InUse       : boolean;
@@ -48,6 +50,10 @@ type
         DeviceData  : pointer;     { opaque data passed to device callbacks }
         FSPrivate   : pointer;     { opaque FS-level per-file metadata (from openFileCallback) }
         FSCloseHook : pointer;     { procedure(pointer) — frees FSPrivate on close }
+        IsDirectory : Boolean;
+        Closing     : Boolean;
+        ChangeWait  : Pointer;
+        CloseWait   : TChangeWaitClose;
     end;
 
     PFDTable = ^TFDTable;
@@ -104,9 +110,28 @@ type
     TFSPrivateClose = procedure(data : pointer);
 
 procedure fd_free_entry(entry : PFileDescriptor);
+var
+    flags : uint32;
+    canClose : Boolean;
 begin
     if entry = nil then exit;
-    if not entry^.InUse then exit;
+    asm
+        pushfd
+        cli
+        pop flags
+    end;
+    canClose := entry^.InUse and not entry^.Closing;
+    if canClose then entry^.Closing := true;
+    asm
+        push flags
+        popfd
+    end;
+    if not canClose then exit;
+
+    if (entry^.ChangeWait <> nil) and (entry^.CloseWait <> nil) then
+        entry^.CloseWait(entry^.ChangeWait);
+    entry^.ChangeWait := nil;
+    entry^.CloseWait := nil;
 
     { Free FS-level per-file metadata first }
     if (entry^.FSPrivate <> nil) and (entry^.FSCloseHook <> nil) then
@@ -127,11 +152,22 @@ begin
         entry^.VFSDir := nil;
     end;
 
-    entry^.InUse := false;
     entry^.AsyncRefs := 0;
     entry^.DataSize := 0;
     entry^.DeviceOps := nil;
     entry^.DeviceData := nil;
+    entry^.IsDirectory := false;
+    asm
+        pushfd
+        cli
+        pop flags
+    end;
+    entry^.InUse := false;
+    entry^.Closing := false;
+    asm
+        push flags
+        popfd
+    end;
 end;
 
 procedure fd_table_free(table : PFDTable);
@@ -160,7 +196,7 @@ begin
     fd_get := nil;
     if table = nil then exit;
     if (handle = 0) or (handle > MAX_FDS) then exit;
-    if not table^.Entries[handle - 1].InUse then exit;
+    if not table^.Entries[handle - 1].InUse or table^.Entries[handle - 1].Closing then exit;
     fd_get := @table^.Entries[handle - 1];
 end;
 
@@ -169,7 +205,7 @@ begin
     fd_begin_async := false;
     if entry = nil then exit;
     asm pushf; cli end;
-    if entry^.InUse then begin
+    if entry^.InUse and not entry^.Closing then begin
         entry^.AsyncRefs := entry^.AsyncRefs + 1;
         fd_begin_async := true;
     end;
@@ -197,7 +233,7 @@ begin
     fd_close := false;
     if table = nil then exit;
     if (handle = 0) or (handle > MAX_FDS) then exit;
-    if not table^.Entries[handle - 1].InUse then exit;
+    if not table^.Entries[handle - 1].InUse or table^.Entries[handle - 1].Closing then exit;
     fd_free_entry(@table^.Entries[handle - 1]);
     fd_close := true;
 end;

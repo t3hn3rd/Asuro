@@ -74,6 +74,7 @@ type
     { Collect context for hashmap forEach callback }
     PFBCollectCtx = ^TFBCollectCtx;
     TFBCollectCtx = record
+        directory  : pchar;
         dir_names  : PNameBuf;
         file_names : PNameBuf;
         file_sizes : PSizeBuf;
@@ -168,7 +169,7 @@ type
         rd_failed       : boolean; { true = VFS returned nil }
         refresh_poll    : Plv_timer; { 50ms poll timer }
         { Worker VFS operations (mkdir, rename) }
-        wop_pending     : uint32;  { 0=none, 1=mkdir, 2=rename }
+        wop_pending     : uint32;  { 0=none, 1=mkdir, 2=rename, 3=create file }
         wop_path1       : pchar;   { path arg 1 }
         wop_path2       : pchar;   { path arg 2 (rename new-name) }
         wop_done        : uint32;  { 1 = op finished }
@@ -229,6 +230,7 @@ procedure fb_rename_ok_cb(e: Plv_event); cdecl; forward;
 procedure fb_newfile_cb(e: Plv_event); cdecl; forward;
 procedure fb_newfile_ok_cb(e: Plv_event); cdecl; forward;
 procedure fb_newfile_opened(error: TError; userdata: pointer); forward;
+procedure fb_start_newfile(state: PFileBrowserState); forward;
 procedure fb_newfile_written(error: TError; userdata: pointer); forward;
 procedure fb_newfile_done_timer(tmr: Plv_timer); cdecl; forward;
 { Phase 7 — context menu }
@@ -411,7 +413,7 @@ begin
             do_refresh_load(state);
             puint32(@state^.rd_ready)^ := 1;
         end;
-        { Check for worker VFS operations (mkdir, rename) }
+        { Check for worker VFS operations }
         opKind := puint32(@state^.wop_pending)^;
         if opKind <> 0 then begin
             puint32(@state^.wop_pending)^ := 0;
@@ -422,9 +424,12 @@ begin
                               state^.wop_path1, @err);
                 2: err := driver.storage.vfs.RenameFile(
                               state^.wop_path1, state^.wop_path2, @err);
+                3: fb_start_newfile(state);
             end;
-            state^.wop_result := err;
-            puint32(@state^.wop_done)^ := 1;
+            if opKind <> 3 then begin
+                state^.wop_result := err;
+                puint32(@state^.wop_done)^ := 1;
+            end;
         end;
         { Check for file dispatch request }
         if puint32(@state^.dispatch_pending)^ = 1 then begin
@@ -682,6 +687,7 @@ procedure fb_collect_cb(key: pchar; data: void; ud: void);
 var
     ctx : PFBCollectCtx;
     obj : PVFSObject;
+    path : pchar;
 begin
     ctx := PFBCollectCtx(ud);
     obj := PVFSObject(data);
@@ -694,10 +700,17 @@ begin
                 ctx^.dir_names^[ctx^.dir_count] := key;
                 ctx^.dir_count := ctx^.dir_count + 1;
             end;
-        otFILE, otVFILE:
+        otFILE, otVFILE, otDEVICE:
             if ctx^.file_count < ENTRY_MAX then begin
                 ctx^.file_names^[ctx^.file_count] := key;
                 ctx^.file_sizes^[ctx^.file_count] := obj^.FileSize;
+                if obj^.ObjectType = otDEVICE then begin
+                    path := MakeAbsolutePathFrom(key, ctx^.directory);
+                    if path <> nil then begin
+                        ctx^.file_sizes^[ctx^.file_count] := FileSize(path, nil);
+                        kfree(void(path));
+                    end;
+                end;
                 ctx^.file_count := ctx^.file_count + 1;
             end;
     end;
@@ -809,6 +822,7 @@ begin
     end;
 
     { Collect entries }
+    ctx.directory  := state^.cur_path;
     ctx.dir_names  := dir_names;
     ctx.file_names := file_names;
     ctx.file_sizes := file_sizes;
@@ -1866,7 +1880,6 @@ var
     name  : pchar;
     fp    : pchar;
     sep   : pchar;
-    nfctx : PNewFileCtx;
 begin
     if lv_event_get_code(e) <> LV_EVENT_CLICKED then exit;
     state := PFileBrowserState(lv_event_get_user_data(e));
@@ -1889,14 +1902,29 @@ begin
 
     lv_msgbox_close_async(mbox);
 
-    { Use async open to create the file }
+    { Use the worker that owns folders created by Files. }
+    if state^.wop_path1 <> nil then kfree(void(state^.wop_path1));
+    if state^.wop_path2 <> nil then kfree(void(state^.wop_path2));
+    state^.wop_path1 := fp;
+    state^.wop_path2 := nil;
+    puint32(@state^.wop_pending)^ := 3;
+end;
+
+procedure fb_start_newfile(state: PFileBrowserState);
+var
+    nfctx : PNewFileCtx;
+begin
     nfctx := PNewFileCtx(kalloc(sizeof(TNewFileCtx)));
+    if nfctx = nil then begin
+        state^.wop_result := eOutOfMemory;
+        puint32(@state^.wop_done)^ := 1;
+        exit;
+    end;
     nfctx^.state  := state;
     nfctx^.err    := eNone;
     nfctx^.handle := 0;
-    driver.storage.vfs.OpenFileAsync(fp, omCreate, nfctx^.handle,
+    driver.storage.vfs.OpenFileAsync(state^.wop_path1, omCreate, nfctx^.handle,
                                      @nfctx^.err, @fb_newfile_opened, nfctx);
-    kfree(void(fp));
 end;
 
 { Async step 1: file descriptor opened — now write 0 bytes to create dir entry }

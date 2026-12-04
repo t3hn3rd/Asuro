@@ -69,8 +69,13 @@ uses
     core.enc.djb2,
     core.ds.bloom,
     core.fmt.png,
+    core.fmt.targa,
     core.fmt.json,
-    core.fmt.cbor.tests;
+    core.fmt.cbor.tests,
+    driver.storage.fs.event,
+    driver.storage.fs.registry,
+    svc.cfgd,
+    svc.regd;
 
 procedure init();
 begin
@@ -112,9 +117,12 @@ begin
     core.comp.lz4.UnitTest;
     core.comp.deflate.UnitTest;
     core.fmt.png.UnitTest;
+    core.fmt.targa.UnitTest;
     core.enc.fnv1a.UnitTest;
     core.enc.djb2.UnitTest;
     core.ds.bloom.UnitTest;
+    driver.storage.fs.event.UnitTest;
+    svc.cfgd.UnitTest;
 end;
 
 procedure runComplexTests();
@@ -124,6 +132,8 @@ begin
     { Run complex unit tests }
     core.fmt.json.UnitTest;
     core.fmt.cbor.tests.UnitTest;
+    svc.regd.UnitTest;
+    driver.storage.fs.registry.UnitTest;
     driver.storage.bench.clock.UnitTest;
     driver.storage.bench.UnitTest;
     driver.storage.metatest.UnitTest;

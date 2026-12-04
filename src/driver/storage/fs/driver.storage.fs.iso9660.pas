@@ -658,10 +658,20 @@ begin
     kfree(dirBuf);
 end;
 
+{ Length is nonzero, and the offset is within the first sector. }
+function sectorsForRange(length, sectorOffset, sectorSize : uint32) : uint32;
+begin
+    dec(length);
+    sectorsForRange := length div sectorSize + 1;
+    if (length mod sectorSize) + sectorOffset >= sectorSize then inc(sectorsForRange);
+end;
+
 function readFileAtOffset(volume : PStorage_Volume; directory : pchar;
                           fileName : pchar; offset : uint32;
                           buffer : puint32; byteCount : uint32;
                           ctx : pointer) : uint32;
+const
+    MAX_AHCI_BATCH_SECTORS = 64;
 var
     buf        : puint32;
     pvd        : PPVD;
@@ -677,6 +687,7 @@ var
     curLBA     : uint32;
     destPos    : uint32;
     bytesToCopy: uint32;
+    maxSectors, sectorCount : uint32;
     secBuf     : puint32;
 begin
     readFileAtOffset := 0;
@@ -717,29 +728,38 @@ begin
     if offset >= fileLen then exit;
     remaining := fileLen - offset;
     if byteCount < remaining then remaining := byteCount;
+    if remaining = 0 then exit;
 
     { ISO9660 files are contiguous — straight LBA arithmetic }
     secSize := volume^.device^.sectorSize;
     if secSize = 0 then secSize := 2048;
 
-    secBuf := puint32(kalloc(secSize));
-    if secBuf = nil then exit;
-
     destPos := 0;
     curLBA  := fileLBA + (offset div secSize);
     secOff  := offset mod secSize;
+    maxSectors := 1;
+    { The AHCI optical driver supports contiguous multi-sector READ(12). }
+    if volume^.device^.controller = ControllerAHCI_ATAPI then begin
+        maxSectors := MAX_AHCI_BATCH_SECTORS;
+        sectorCount := sectorsForRange(remaining, secOff, secSize);
+        if sectorCount < maxSectors then maxSectors := sectorCount;
+    end;
+    secBuf := puint32(kalloc(maxSectors * secSize));
+    if secBuf = nil then exit;
 
     while remaining > 0 do begin
-        driver.storage.mgr.storage_read(volume^.device, curLBA, 1, secBuf);
+        sectorCount := sectorsForRange(remaining, secOff, secSize);
+        if sectorCount > maxSectors then sectorCount := maxSectors;
+        if driver.storage.mgr.storage_read(volume^.device, curLBA, sectorCount, secBuf) <> eNone then break;
 
-        bytesToCopy := secSize - secOff;
+        bytesToCopy := sectorCount * secSize - secOff;
         if bytesToCopy > remaining then bytesToCopy := remaining;
         core.util.memcpy(uint32(secBuf) + secOff, uint32(buffer) + destPos, bytesToCopy);
 
         destPos   := destPos + bytesToCopy;
         remaining := remaining - bytesToCopy;
         secOff    := 0;
-        curLBA    := curLBA + 1;
+        curLBA    := curLBA + sectorCount;
     end;
 
     kfree(secBuf);

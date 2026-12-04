@@ -12,6 +12,8 @@ This unit defines all shared types for the Asuro network stack: fundamental addr
 
 ## Constants
 
+`/cfg/asuro/net/protocol/ipv4/default-ttl.u8` sets the initial IPv4 TTL to 137 for TCP, UDP, and ICMP echo traffic.
+
 ### Address Constants
 - `BROADCAST_MAC`: `FF:FF:FF:FF:FF:FF`
 - `NULL_MAC`: `00:00:00:00:00:00`

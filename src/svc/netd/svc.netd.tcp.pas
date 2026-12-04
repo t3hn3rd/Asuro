@@ -17,33 +17,43 @@
 	
 	@author(Kieron Morris <kjm@kieronmorris.me>)
 }
-unit driver.net.proto.tcp;
+unit svc.netd.tcp;
 
 interface
 
 uses
-    debug.tracer, io.stdio,
-    driver.net.types, driver.net.util,
-    driver.net.proto.ipv4;
+    driver.net.types,
+    svc.netd.eth,
+    svc.netd.arp,
+    svc.netd.ipv4;
 
-procedure register();
-function  connect(context : PTCPConnectContext) : PTCPSocket;
-function  listen(context : PTCPListenContext) : PTCPSocket;
-function  accept(listener : PTCPSocket) : PTCPSocket;
-function  send(socket : PTCPSocket; p_data : void; p_len : uint16) : TTCPError;
-function  close(socket : PTCPSocket) : TTCPError;
-function  abort_connection(socket : PTCPSocket) : TTCPError;
-procedure terminal_command_tcpconnect(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
-procedure terminal_command_tcplisten(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
-procedure terminal_command_tcphttp(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
+type
+    TTCPAdvanceTimers = procedure(elapsed : uint32);
+
+procedure Init(const link : TEthernetHooks; settings : PIPv4Configuration;
+               const arp : TARPHooks; const hooks : TIPv4Hooks; var runTimers : TTCPAdvanceTimers);
+
+function Shutdown : Boolean;
+
+procedure ConfigurePorts(lowPort, highPort : uint16; backlog : uint8);
 
 implementation
 
 uses
-    memory.heap, core.util, arch.x86.util, io.syslog, core.rand, core.ds.lists,
-    driver.net, arch.x86.isr.tmr0, arch.x86.bda,
-    core.strings, driver.net.proto.arp,
-    proc.mgr, proc.types;
+    debug.tracer,
+    driver.net.util,
+    memory.heap,
+    core.util,
+    arch.x86.util,
+    io.syslog,
+    core.rand,
+    core.ds.lists,
+    driver.storage.types,
+    driver.storage.vfs,
+    arch.x86.bda,
+    core.strings,
+    proc.mgr,
+    proc.types;
 
 const
     TCP_PROTOCOL_ID     = $06;
@@ -75,10 +85,70 @@ const
     TCP_OOO_MAX           = 4;       { max out-of-order segment slots }
     TCP_MSS_OPT_KIND      = 2;       { TCP option kind for MSS }
     TCP_MSS_OPT_LEN       = 4;       { TCP option length for MSS }
+    TCP_PATH_LIMIT = 53;
+    TCP_ERROR_DEPTH       = 16;
+
+type
+    PTCPBinding = ^TTCPBinding;
+    TTCPBinding = record
+        Next, Parent : PTCPBinding;
+        Owner : PProcessContext;
+        Socket : PTCPSocket;
+        Port : uint16;
+        ID, NextID, References, OwningHandles, Children : uint32;
+        Listener, Closed, Connected, PeerFIN, WriteClosed, Failed, Graceful : Boolean;
+        Revision : uint64;
+        Errors : array[0..TCP_ERROR_DEPTH - 1] of TTCPEvent;
+        ErrorHead, ErrorCount : uint32;
+    end;
+    TTCPFileKind = (tfBind, tfConnect, tfAccept, tfRX, tfTX, tfStatus, tfError, tfShutdown);
+    PTCPFile = ^TTCPFile;
+    TTCPFile = record
+        Kind : TTCPFileKind;
+        Binding, Accepted : PTCPBinding;
+        Port : uint16;
+        WriteFirst : Boolean;
+        WriteStatus : TError;
+    end;
 
 var
+    ipv4Config : PIPv4Configuration;
+    arpHooks : TARPHooks;
+    ethernet : TEthernetHooks;
+    sendIPv4 : TIPv4Send;
     Connections : PDList;
     Registered  : Boolean = false;
+    bindings : PTCPBinding;
+    ephemeralLow, ephemeralHigh : uint16;
+    defaultBacklog : uint8;
+    tcpFilesystem : TFilesystem;
+    tcpVolume : TStorage_Volume;
+
+function abort_connection(socket : PTCPSocket) : TTCPError; forward;
+procedure SocketEvent(socket : PTCPSocket; event : TTCPEvent); forward;
+procedure SocketDestroyed(socket : PTCPSocket); forward;
+procedure SocketChanged(socket : PTCPSocket); forward;
+function LocalPortInUse(port : uint16; reservation : PTCPBinding) : Boolean; forward;
+
+function LockTCP : uint32;
+var
+    flags : uint32;
+begin
+    asm
+        pushfd
+        cli
+        pop flags
+    end;
+    LockTCP := flags;
+end;
+
+procedure UnlockTCP(flags : uint32);
+begin
+    asm
+        push flags
+        popfd
+    end;
+end;
 
 { ============================================================================ }
 {  Utility: TCP Flag Helpers                                                   }
@@ -113,7 +183,7 @@ var
     data16       : puint16;
     remaining    : uint16;
 begin
-    push_trace('driver.net.proto.tcp.CalculateChecksum');
+    push_trace('svc.netd.tcp.CalculateChecksum');
     pseudoSize := sizeof(TTCPPseudoHeader) + tcpLen;
     { Pad to even length for checksum }
     if (pseudoSize mod 2) = 1 then
@@ -158,7 +228,7 @@ var
     tcb : PTCB;
     i   : uint32;
 begin
-    push_trace('driver.net.proto.tcp.CreateTCB');
+    push_trace('svc.netd.tcp.CreateTCB');
     tcb := PTCB(kalloc(sizeof(TTCB)));
     memset(uint32(tcb), 0, sizeof(TTCB));
     tcb^.State := tssClosed;
@@ -223,8 +293,9 @@ function CreateSocket(tcb : PTCB; onRecv : TTCPReceiveCallback; onEvt : TTCPEven
 var
     sock : PTCPSocket;
 begin
-    push_trace('driver.net.proto.tcp.CreateSocket');
+    push_trace('svc.netd.tcp.CreateSocket');
     sock := PTCPSocket(kalloc(sizeof(TTCPSocket)));
+    if sock = nil then exit(nil);
     sock^.TCB := tcb;
     sock^.OnReceive := onRecv;
     sock^.OnEvent := onEvt;
@@ -238,7 +309,7 @@ procedure DestroyTCB(tcb : PTCB);
 var
     i : uint32;
 begin
-    push_trace('driver.net.proto.tcp.DestroyTCB');
+    push_trace('svc.netd.tcp.DestroyTCB');
     if tcb <> nil then begin
         if tcb^.SendBuf <> nil then kfree(tcb^.SendBuf);
         if tcb^.RecvBuf <> nil then kfree(tcb^.RecvBuf);
@@ -270,8 +341,9 @@ procedure DestroySocket(sock : PTCPSocket);
 var
     owner : PProcessContext;
 begin
-    push_trace('driver.net.proto.tcp.DestroySocket');
+    push_trace('svc.netd.tcp.DestroySocket');
     if sock <> nil then begin
+        SocketDestroyed(sock);
         { Remove resource binding from owning process }
         if sock^.OwnerPID <> 0 then begin
             owner := proc.mgr.findByID(sock^.OwnerPID);
@@ -289,14 +361,14 @@ end;
 
 function FindTCB(localPort, remotePort : uint16; remoteIP : puint8) : PTCB;
 var
-    i    : uint32;
+    i    : sint32;
     tcb  : PTCB;
     p    : void;
 begin
-    push_trace('driver.net.proto.tcp.FindTCB');
+    push_trace('svc.netd.tcp.FindTCB');
     FindTCB := nil;
     if Connections = nil then exit;
-    for i := 0 to DL_Size(Connections) - 1 do begin
+    for i := 0 to sint32(DL_Size(Connections)) - 1 do begin
         p := DL_Get(Connections, i);
         if p <> nil then begin
             tcb := PTCB(puint32(p)^);
@@ -316,14 +388,14 @@ end;
 
 function FindListenTCB(localPort : uint16) : PTCB;
 var
-    i    : uint32;
+    i    : sint32;
     tcb  : PTCB;
     p    : void;
 begin
-    push_trace('driver.net.proto.tcp.FindListenTCB');
+    push_trace('svc.netd.tcp.FindListenTCB');
     FindListenTCB := nil;
     if Connections = nil then exit;
-    for i := 0 to DL_Size(Connections) - 1 do begin
+    for i := 0 to sint32(DL_Size(Connections)) - 1 do begin
         p := DL_Get(Connections, i);
         if p <> nil then begin
             tcb := PTCB(puint32(p)^);
@@ -341,7 +413,7 @@ procedure AddTCB(tcb : PTCB);
 var
     p : puint32;
 begin
-    push_trace('driver.net.proto.tcp.AddTCB');
+    push_trace('svc.netd.tcp.AddTCB');
     if Connections = nil then
         Connections := DL_New(sizeof(uint32));
     p := puint32(DL_Add(Connections));
@@ -350,13 +422,13 @@ end;
 
 procedure RemoveTCB(tcb : PTCB);
 var
-    i   : uint32;
+    i   : sint32;
     p   : void;
     cur : PTCB;
 begin
-    push_trace('driver.net.proto.tcp.RemoveTCB');
+    push_trace('svc.netd.tcp.RemoveTCB');
     if Connections = nil then exit;
-    for i := 0 to DL_Size(Connections) - 1 do begin
+    for i := 0 to sint32(DL_Size(Connections)) - 1 do begin
         p := DL_Get(Connections, i);
         if p <> nil then begin
             cur := PTCB(puint32(p)^);
@@ -378,11 +450,11 @@ var
     port : uint16;
     i    : uint32;
 begin
-    push_trace('driver.net.proto.tcp.AllocEphemeralPort');
+    push_trace('svc.netd.tcp.AllocEphemeralPort');
     { Try random ports in ephemeral range 49152-65535 }
     for i := 0 to 1000 do begin
-        port := 49152 + (rand16 mod 16384);
-        if FindTCB(port, 0, @NULL_IP[0]) = nil then begin
+        port := ephemeralLow + (rand16 mod (uint32(ephemeralHigh) - ephemeralLow + 1));
+        if not LocalPortInUse(port, nil) then begin
             AllocEphemeralPort := port;
             exit;
         end;
@@ -396,45 +468,47 @@ end;
 
 function CountPendingForPort(localPort : uint16) : uint32;
 var
-    i   : uint32;
+    i   : sint32;
     tcb : PTCB;
     p   : void;
 begin
-    push_trace('driver.net.proto.tcp.CountPendingForPort');
+    push_trace('svc.netd.tcp.CountPendingForPort');
     CountPendingForPort := 0;
     if Connections = nil then exit;
-    for i := 0 to DL_Size(Connections) - 1 do begin
+    for i := 0 to sint32(DL_Size(Connections)) - 1 do begin
         p := DL_Get(Connections, i);
         if p <> nil then begin
             tcb := PTCB(puint32(p)^);
             if (tcb <> nil) and tcb^.Active and
                (tcb^.LocalPort = localPort) and
-               (tcb^.State = tssSynReceived) then
+               ((tcb^.State = tssSynReceived) or
+                ((tcb^.State in [tssEstablished, tssCloseWait]) and (tcb^.Socket <> nil) and
+                 (Pointer(tcb^.Socket^.OnEvent) = Pointer(@SocketEvent)) and
+                 (tcb^.Socket^.UserData <> nil) and
+                 (PTCPBinding(tcb^.Socket^.UserData)^.Listener))) then
                 CountPendingForPort := CountPendingForPort + 1;
         end;
     end;
 end;
 
-function FindAcceptable(localPort : uint16) : PTCB;
-{ Find the first ESTABLISHED connection spawned from a listen on localPort
-  that has not yet been accepted (Socket^.UserData used as accept flag) }
+function FindAcceptable(listener : PTCPBinding) : PTCPSocket;
 var
-    i   : uint32;
+    i   : sint32;
     tcb : PTCB;
     p   : void;
 begin
-    push_trace('driver.net.proto.tcp.FindAcceptable');
+    push_trace('svc.netd.tcp.FindAcceptable');
     FindAcceptable := nil;
     if Connections = nil then exit;
-    for i := 0 to DL_Size(Connections) - 1 do begin
+    for i := 0 to sint32(DL_Size(Connections)) - 1 do begin
         p := DL_Get(Connections, i);
         if p <> nil then begin
             tcb := PTCB(puint32(p)^);
             if (tcb <> nil) and tcb^.Active and
-               (tcb^.LocalPort = localPort) and
-               (tcb^.State = tssEstablished) and
-               (tcb^.RemotePort <> 0) then begin
-                FindAcceptable := tcb;
+               (tcb^.LocalPort = listener^.Port) and
+               (tcb^.State in [tssEstablished, tssCloseWait]) and
+               (tcb^.Socket <> nil) and (tcb^.Socket^.UserData = void(listener)) then begin
+                FindAcceptable := tcb^.Socket;
                 exit;
             end;
         end;
@@ -452,7 +526,7 @@ var
     kind   : uint8;
     optLen : uint8;
 begin
-    push_trace('driver.net.proto.tcp.ParseMSSOption');
+    push_trace('svc.netd.tcp.ParseMSSOption');
     ParseMSSOption := 0;
     idx := 0;
     while idx < optsLen do begin
@@ -482,7 +556,7 @@ var
     delta : sint32;
     rto   : uint32;
 begin
-    push_trace('driver.net.proto.tcp.UpdateRTT');
+    push_trace('svc.netd.tcp.UpdateRTT');
     if tcb^.SRTT = 0 then begin
         { First measurement }
         tcb^.SRTT := measured SHL 3;     { SRTT = R * 8 }
@@ -511,7 +585,7 @@ var
     oldest: uint32;
     oldIdx: uint32;
 begin
-    push_trace('driver.net.proto.tcp.InsertOOOSegment');
+    push_trace('svc.netd.tcp.InsertOOOSegment');
     { Check for duplicate }
     for i := 0 to TCP_OOO_MAX - 1 do begin
         if tcb^.OOOSegments[i].Valid and (tcb^.OOOSegments[i].SeqNum = seqNum) then
@@ -555,7 +629,7 @@ var
     found   : boolean;
     copyLen : uint16;
 begin
-    push_trace('driver.net.proto.tcp.FlushOOOSegments');
+    push_trace('svc.netd.tcp.FlushOOOSegments');
     flushed := false;
     repeat
         found := false;
@@ -600,7 +674,7 @@ var
     opts     : puint8;
     isSYN    : boolean;
 begin
-    push_trace('driver.net.proto.tcp.SendSegment');
+    push_trace('svc.netd.tcp.SendSegment');
     isSYN := (flags AND TCP_FLAG_SYN) <> 0;
 
     { Header size: 24 bytes if SYN (with MSS option), 20 otherwise }
@@ -648,10 +722,9 @@ begin
     copyIPv4(@tcb^.LocalIP[0], @context^.IP.Source[0]);
     copyIPv4(@tcb^.RemoteIP[0], @context^.IP.Destination[0]);
     context^.Protocol.L4 := TCP_PROTOCOL_ID;
-    context^.TTL := 64;
 
     { Resolve MAC via ARP - use source MAC from NIC }
-    copyMAC(driver.net.getMAC, @context^.MAC.Source[0]);
+    copyMAC(ethernet.AdapterMAC(), @context^.MAC.Source[0]);
     copyMAC(@tcb^.RemoteMAC[0], @context^.MAC.Destination[0]);
 
     { Clear delayed ACK if we're sending (piggyback) }
@@ -675,7 +748,7 @@ begin
         tcb^.KeepAliveCount := 0;
     end;
 
-    driver.net.proto.ipv4.send(buffer, totalLen, context);
+    sendIPv4(buffer, totalLen, context);
 
     { Save retransmission buffer if this is a data or SYN/FIN segment }
     if ((flags AND (TCP_FLAG_SYN OR TCP_FLAG_FIN)) <> 0) or (payloadLen > 0) then begin
@@ -699,7 +772,7 @@ var
     context : PPacketContext;
     chk     : uint16;
 begin
-    push_trace('driver.net.proto.tcp.SendRST');
+    push_trace('svc.netd.tcp.SendRST');
     buffer := kalloc(sizeof(TTCPHeader));
     memset(uint32(buffer), 0, sizeof(TTCPHeader));
 
@@ -721,15 +794,14 @@ begin
     copyIPv4(localIP, @context^.IP.Source[0]);
     copyIPv4(remoteIP, @context^.IP.Destination[0]);
     context^.Protocol.L4 := TCP_PROTOCOL_ID;
-    context^.TTL := 64;
-    copyMAC(driver.net.getMAC, @context^.MAC.Source[0]);
+    copyMAC(ethernet.AdapterMAC(), @context^.MAC.Source[0]);
     { RST has no TCB; resolve destination MAC via ARP }
-    if sameSubnetIPv4(remoteIP, @getIPv4Config^.Address[0], @getIPv4Config^.Netmask[0]) then
-        copyMAC(driver.net.proto.arp.resolveIP(remoteIP), @context^.MAC.Destination[0])
+    if sameSubnetIPv4(remoteIP, @ipv4Config^.Address[0], @ipv4Config^.Netmask[0]) then
+        copyMAC(arpHooks.Resolve(remoteIP), @context^.MAC.Destination[0])
     else
-        copyMAC(driver.net.proto.arp.resolveIP(@getIPv4Config^.Gateway[0]), @context^.MAC.Destination[0]);
+        copyMAC(arpHooks.Resolve(@ipv4Config^.Gateway[0]), @context^.MAC.Destination[0]);
 
-    driver.net.proto.ipv4.send(buffer, sizeof(TTCPHeader), context);
+    sendIPv4(buffer, sizeof(TTCPHeader), context);
     freePacketContext(context);
     kfree(buffer);
 end;
@@ -752,11 +824,32 @@ var
     acked    : uint32;
     effMSS   : uint16;
 begin
-    push_trace('driver.net.proto.tcp.ProcessSegment');
+    push_trace('svc.netd.tcp.ProcessSegment');
     flags  := GetFlags(hdr^.DataOff_Flags);
     seqNum := switchendian32(hdr^.SeqNum);
     ackNum := switchendian32(hdr^.AckNum);
     dataOff := GetDataOffset(hdr^.DataOff_Flags);
+
+    if (tcb^.State in [tssFinWait1, tssFinWait2]) and (payloadLen <> 0) then begin
+        if seqNum = tcb^.RCV_NXT then begin
+            copyLen := payloadLen;
+            if copyLen > tcb^.RecvBufSize - tcb^.RecvBufLen then copyLen := tcb^.RecvBufSize - tcb^.RecvBufLen;
+            if copyLen <> 0 then begin
+                memcpy(uint32(payload), uint32(tcb^.RecvBuf) + tcb^.RecvBufLen, copyLen);
+                inc(tcb^.RecvBufLen, copyLen);
+                inc(tcb^.RCV_NXT, copyLen);
+                tcb^.RCV_WND := tcb^.RecvBufSize - tcb^.RecvBufLen;
+                SocketChanged(tcb^.Socket);
+            end;
+        end;
+        SendSegment(tcb, TCP_FLAG_ACK, nil, 0);
+    end;
+    if (tcb^.State in [tssEstablished, tssFinWait1, tssFinWait2]) and ((flags and TCP_FLAG_FIN) <> 0) and
+       (tcb^.State <> tssEstablished) then begin
+        if seqNum + payloadLen <> tcb^.RCV_NXT then flags := flags and not TCP_FLAG_FIN
+        else if (tcb^.Socket <> nil) and Assigned(tcb^.Socket^.OnEvent) then
+            tcb^.Socket^.OnEvent(tcb^.Socket, tteDisconnected);
+    end;
 
     { Parse options pointer }
     if dataOff > 5 then begin
@@ -989,6 +1082,7 @@ begin
                         tcb^.RecvBufLen := 0;
                         tcb^.RCV_WND := tcb^.RecvBufSize;
                     end;
+                    SocketChanged(tcb^.Socket);
 
                     { Reset keep-alive on data received }
                     if tcb^.KeepAliveEnabled then begin
@@ -1005,7 +1099,7 @@ begin
             end;
 
             { Process FIN }
-            if (flags AND TCP_FLAG_FIN) <> 0 then begin
+            if ((flags and TCP_FLAG_FIN) <> 0) and (seqNum + payloadLen = tcb^.RCV_NXT) then begin
                 tcb^.RCV_NXT := tcb^.RCV_NXT + 1;
                 tcb^.State := tssCloseWait;
                 tcb^.DelayedAckPending := false;
@@ -1029,7 +1123,7 @@ begin
 
                     if (flags AND TCP_FLAG_FIN) <> 0 then begin
                         { Simultaneous close }
-                        tcb^.RCV_NXT := switchendian32(hdr^.SeqNum) + 1;
+                        inc(tcb^.RCV_NXT);
                         tcb^.State := tssTimeWait;
                         tcb^.TimeWaitTimer := TCP_TIMEWAIT_TICKS;
                         SendSegment(tcb, TCP_FLAG_ACK, nil, 0);
@@ -1040,7 +1134,7 @@ begin
             end;
             if ((flags AND TCP_FLAG_FIN) <> 0) and (tcb^.State = tssFinWait1) then begin
                 { FIN received but our FIN not yet ACKed }
-                tcb^.RCV_NXT := switchendian32(hdr^.SeqNum) + 1;
+                inc(tcb^.RCV_NXT);
                 tcb^.State := tssClosing;
                 SendSegment(tcb, TCP_FLAG_ACK, nil, 0);
             end;
@@ -1048,7 +1142,7 @@ begin
 
         tssFinWait2: begin
             if (flags AND TCP_FLAG_FIN) <> 0 then begin
-                tcb^.RCV_NXT := switchendian32(hdr^.SeqNum) + 1;
+                inc(tcb^.RCV_NXT);
                 tcb^.State := tssTimeWait;
                 tcb^.TimeWaitTimer := TCP_TIMEWAIT_TICKS;
                 SendSegment(tcb, TCP_FLAG_ACK, nil, 0);
@@ -1096,7 +1190,7 @@ end;
 {  Incoming Packet Processing (called by IPv4)                                 }
 { ============================================================================ }
 
-procedure ProcessPacket(p_data : void; p_len : uint16; p_context : PPacketContext);
+procedure DispatchTCPPacket(p_data : void; p_len : uint16; p_context : PPacketContext);
 var
     hdr        : PTCPHeader;
     dataOff    : uint8;
@@ -1113,7 +1207,7 @@ var
     optsLen    : uint16;
     mss        : uint16;
 begin
-    push_trace('driver.net.proto.tcp.ProcessPacket');
+    push_trace('svc.netd.tcp.ProcessPacket');
     if p_len < sizeof(TTCPHeader) then exit;
 
     hdr := PTCPHeader(p_data);
@@ -1147,7 +1241,7 @@ begin
 
             { Create new TCB for incoming connection }
             newTcb := CreateTCB;
-            copyIPv4(@getIPv4Config^.Address[0], @newTcb^.LocalIP[0]);
+            copyIPv4(@ipv4Config^.Address[0], @newTcb^.LocalIP[0]);
             copyIPv4(@p_context^.IP.Source[0], @newTcb^.RemoteIP[0]);
             newTcb^.LocalPort := localPort;
             newTcb^.RemotePort := remotePort;
@@ -1177,9 +1271,10 @@ begin
             newTcb^.CongWnd := TCP_INITIAL_CWND_SEGS * mss;
 
             { Inherit callbacks from listen socket }
-            CreateSocket(newTcb, listenTcb^.Socket^.OnReceive,
-                        listenTcb^.Socket^.OnEvent,
-                        listenTcb^.Socket^.UserData);
+            if CreateSocket(newTcb, listenTcb^.Socket^.OnReceive, listenTcb^.Socket^.OnEvent, listenTcb^.Socket^.UserData) = nil then begin
+                DestroyTCB(newTcb);
+                exit;
+            end;
 
             AddTCB(newTcb);
 
@@ -1205,10 +1300,16 @@ begin
 end;
 
 { ============================================================================ }
-{  Timer Tick (called at 1024 Hz from arch.x86.isr.tmr0)                              }
+{  Timer advancement in the scheduled network receive loop                              }
 { ============================================================================ }
 
-procedure TimerTick(data : void);
+procedure DecrementTimer(var timer : uint32; elapsed : uint32);
+begin
+    if elapsed >= timer then timer := 0
+    else dec(timer, elapsed);
+end;
+
+procedure TickTCP(elapsed : uint32);
 var
     i        : uint32;
     tcb      : PTCB;
@@ -1231,7 +1332,7 @@ begin
                 { Delayed ACK timer }
                 if tcb^.DelayedAckPending and (tcb^.State = tssEstablished) then begin
                     if tcb^.DelayedAckTimer > 0 then
-                        tcb^.DelayedAckTimer := tcb^.DelayedAckTimer - 1;
+                        DecrementTimer(tcb^.DelayedAckTimer, elapsed);
                     if tcb^.DelayedAckTimer = 0 then begin
                         tcb^.DelayedAckPending := false;
                         SendSegment(tcb, TCP_FLAG_ACK, nil, 0);
@@ -1240,7 +1341,7 @@ begin
 
                 { Retransmission timer }
                 if (tcb^.RetransTimer > 0) and (tcb^.RetransBuf <> nil) then begin
-                    tcb^.RetransTimer := tcb^.RetransTimer - 1;
+                    DecrementTimer(tcb^.RetransTimer, elapsed);
                     if tcb^.RetransTimer = 0 then begin
                         if tcb^.RetransCount < TCP_MAX_RETRANS then begin
                             { Congestion: on timeout, reduce window }
@@ -1257,10 +1358,9 @@ begin
                             copyIPv4(@tcb^.LocalIP[0], @context^.IP.Source[0]);
                             copyIPv4(@tcb^.RemoteIP[0], @context^.IP.Destination[0]);
                             context^.Protocol.L4 := TCP_PROTOCOL_ID;
-                            context^.TTL := 64;
-                            copyMAC(driver.net.getMAC, @context^.MAC.Source[0]);
+                            copyMAC(ethernet.AdapterMAC(), @context^.MAC.Source[0]);
                             copyMAC(@tcb^.RemoteMAC[0], @context^.MAC.Destination[0]);
-                            driver.net.proto.ipv4.send(tcb^.RetransBuf, tcb^.RetransBufLen, context);
+                            sendIPv4(tcb^.RetransBuf, tcb^.RetransBufLen, context);
                             freePacketContext(context);
 
                             { Invalidate RTT measurement (Karn's algorithm) }
@@ -1286,7 +1386,7 @@ begin
 
                 { TIME_WAIT timer }
                 if (tcb^.State = tssTimeWait) and (tcb^.TimeWaitTimer > 0) then begin
-                    tcb^.TimeWaitTimer := tcb^.TimeWaitTimer - 1;
+                    DecrementTimer(tcb^.TimeWaitTimer, elapsed);
                     if tcb^.TimeWaitTimer = 0 then begin
                         tcb^.State := tssClosed;
                         RemoveTCB(tcb);
@@ -1302,7 +1402,7 @@ begin
                    (tcb^.SendBufLen > 0) then begin
                     if tcb^.ZWPTimer = 0 then
                         tcb^.ZWPTimer := TCP_ZWP_INITIAL;
-                    tcb^.ZWPTimer := tcb^.ZWPTimer - 1;
+                    DecrementTimer(tcb^.ZWPTimer, elapsed);
                     if tcb^.ZWPTimer = 0 then begin
                         { Send 1-byte probe }
                         SendSegment(tcb, TCP_FLAG_ACK, tcb^.SendBuf, 1);
@@ -1317,7 +1417,7 @@ begin
                 { Keep-alive timer }
                 if tcb^.KeepAliveEnabled and (tcb^.State = tssEstablished) then begin
                     if tcb^.KeepAliveTimer > 0 then begin
-                        tcb^.KeepAliveTimer := tcb^.KeepAliveTimer - 1;
+                        DecrementTimer(tcb^.KeepAliveTimer, elapsed);
                         if tcb^.KeepAliveTimer = 0 then begin
                             if tcb^.KeepAliveCount < TCP_KEEPALIVE_PROBES then begin
                                 { Send keep-alive probe: ACK with SeqNum = SND_UNA - 1 }
@@ -1352,20 +1452,21 @@ end;
 {  Public API                                                                  }
 { ============================================================================ }
 
-function connect(context : PTCPConnectContext) : PTCPSocket;
+function connect(context : PTCPConnectContext; reservation : PTCPBinding) : PTCPSocket;
 var
     tcb    : PTCB;
     sock   : PTCPSocket;
 begin
-    push_trace('driver.net.proto.tcp.connect');
+    push_trace('svc.netd.tcp.connect');
     connect := nil;
     if context = nil then exit;
+    if (context^.LocalPort <> 0) and LocalPortInUse(context^.LocalPort, reservation) then exit;
 
     tcb := CreateTCB;
     if tcb = nil then exit;
 
     { Assign local address }
-    copyIPv4(@getIPv4Config^.Address[0], @tcb^.LocalIP[0]);
+    copyIPv4(@ipv4Config^.Address[0], @tcb^.LocalIP[0]);
     copyIPv4(@context^.RemoteIP[0], @tcb^.RemoteIP[0]);
 
     if context^.LocalPort <> 0 then
@@ -1381,10 +1482,10 @@ begin
     tcb^.RemotePort := context^.RemotePort;
 
     { Resolve destination MAC }
-    if sameSubnetIPv4(@context^.RemoteIP[0], @getIPv4Config^.Address[0], @getIPv4Config^.Netmask[0]) then
-        copyMAC(driver.net.proto.arp.resolveIP(@context^.RemoteIP[0]), @tcb^.RemoteMAC[0])
+    if sameSubnetIPv4(@context^.RemoteIP[0], @ipv4Config^.Address[0], @ipv4Config^.Netmask[0]) then
+        copyMAC(arpHooks.Resolve(@context^.RemoteIP[0]), @tcb^.RemoteMAC[0])
     else
-        copyMAC(driver.net.proto.arp.resolveIP(@getIPv4Config^.Gateway[0]), @tcb^.RemoteMAC[0]);
+        copyMAC(arpHooks.Resolve(@ipv4Config^.Gateway[0]), @tcb^.RemoteMAC[0]);
 
     { Generate ISN }
     tcb^.ISS := GenerateISN;
@@ -1392,9 +1493,14 @@ begin
     tcb^.SND_UNA := tcb^.ISS;
 
     sock := CreateSocket(tcb, context^.OnReceive, context^.OnEvent, context^.UserData);
+    if sock = nil then begin
+        DestroyTCB(tcb);
+        exit;
+    end;
+    if reservation <> nil then reservation^.Socket := sock;
 
     { Auto-bind socket to calling process for cleanup on process death }
-    if proc.mgr.CurrentProcess <> nil then begin
+    if (reservation = nil) and (proc.mgr.CurrentProcess <> nil) then begin
         sock^.OwnerPID := proc.mgr.CurrentProcess^.ProcessID;
         proc.mgr.bindResource(proc.mgr.CurrentProcess, rkSocket, void(sock), @socket_cleanup);
     end;
@@ -1409,19 +1515,20 @@ begin
     connect := sock;
 end;
 
-function listen(context : PTCPListenContext) : PTCPSocket;
+function listen(context : PTCPListenContext; reservation : PTCPBinding) : PTCPSocket;
 var
     tcb  : PTCB;
     sock : PTCPSocket;
 begin
-    push_trace('driver.net.proto.tcp.listen');
+    push_trace('svc.netd.tcp.listen');
     listen := nil;
     if context = nil then exit;
+    if LocalPortInUse(context^.LocalPort, reservation) then exit;
 
     tcb := CreateTCB;
     if tcb = nil then exit;
 
-    copyIPv4(@getIPv4Config^.Address[0], @tcb^.LocalIP[0]);
+    copyIPv4(@ipv4Config^.Address[0], @tcb^.LocalIP[0]);
     memset(uint32(@tcb^.RemoteIP[0]), 0, 4);
     tcb^.LocalPort := context^.LocalPort;
     tcb^.RemotePort := 0;
@@ -1429,12 +1536,16 @@ begin
 
     { Phase 2: Listen backlog }
     tcb^.BacklogMax := context^.Backlog;
-    if tcb^.BacklogMax = 0 then tcb^.BacklogMax := 5; { default backlog }
 
     sock := CreateSocket(tcb, context^.OnReceive, context^.OnEvent, context^.UserData);
+    if sock = nil then begin
+        DestroyTCB(tcb);
+        exit;
+    end;
+    if reservation <> nil then reservation^.Socket := sock;
 
     { Auto-bind socket to calling process for cleanup on process death }
-    if proc.mgr.CurrentProcess <> nil then begin
+    if (reservation = nil) and (proc.mgr.CurrentProcess <> nil) then begin
         sock^.OwnerPID := proc.mgr.CurrentProcess^.ProcessID;
         proc.mgr.bindResource(proc.mgr.CurrentProcess, rkSocket, void(sock), @socket_cleanup);
     end;
@@ -1444,26 +1555,7 @@ begin
     listen := sock;
 end;
 
-function accept(listener : PTCPSocket) : PTCPSocket;
-var
-    tcb      : PTCB;
-    childTcb : PTCB;
-begin
-    push_trace('driver.net.proto.tcp.accept');
-    accept := nil;
-    if listener = nil then exit;
-    if listener^.TCB = nil then exit;
-
-    tcb := listener^.TCB;
-    if tcb^.State <> tssListen then exit;
-
-    { Find the first ESTABLISHED child connection on this port }
-    childTcb := FindAcceptable(tcb^.LocalPort);
-    if childTcb <> nil then
-        accept := childTcb^.Socket;
-end;
-
-function send(socket : PTCPSocket; p_data : void; p_len : uint16) : TTCPError;
+function SendPartial(socket : PTCPSocket; p_data : void; p_len : uint16; var accepted : uint32) : TTCPError;
 var
     tcb     : PTCB;
     sendLen : uint16;
@@ -1472,19 +1564,20 @@ var
     canSend : boolean;
     copyLen : uint16;
 begin
-    push_trace('driver.net.proto.tcp.send');
-    send := tteGenericError;
+    push_trace('svc.netd.tcp.send');
+    accepted := 0;
+    SendPartial := tteGenericError;
     if socket = nil then exit;
     if socket^.TCB = nil then exit;
 
     tcb := socket^.TCB;
-    if tcb^.State <> tssEstablished then begin
-        send := tteInvalidState;
+    if not (tcb^.State in [tssEstablished, tssCloseWait]) then begin
+        SendPartial := tteInvalidState;
         exit;
     end;
 
     if (p_data = nil) or (p_len = 0) then begin
-        send := tteOK;
+        SendPartial := tteOK;
         exit;
     end;
 
@@ -1506,7 +1599,8 @@ begin
             memcpy(uint32(p_data), uint32(tcb^.SendBuf) + tcb^.SendBufLen, copyLen);
             tcb^.SendBufLen := tcb^.SendBufLen + copyLen;
         end;
-        send := tteOK;
+        accepted := copyLen;
+        SendPartial := tteOK;
         exit;
     end;
 
@@ -1526,21 +1620,23 @@ begin
             memcpy(uint32(p_data), uint32(tcb^.SendBuf) + tcb^.SendBufLen, copyLen);
             tcb^.SendBufLen := tcb^.SendBufLen + copyLen;
         end;
-        send := tteOK;
+        accepted := copyLen;
+        SendPartial := tteOK;
         exit;
     end;
 
     SendSegment(tcb, TCP_FLAG_ACK OR TCP_FLAG_PSH, p_data, sendLen);
     tcb^.SND_NXT := tcb^.SND_NXT + sendLen;
 
-    send := tteOK;
+    accepted := sendLen;
+    SendPartial := tteOK;
 end;
 
 function close(socket : PTCPSocket) : TTCPError;
 var
     tcb : PTCB;
 begin
-    push_trace('driver.net.proto.tcp.close');
+    push_trace('svc.netd.tcp.close');
     close := tteGenericError;
     if socket = nil then exit;
     if socket^.TCB = nil then exit;
@@ -1592,13 +1688,13 @@ function abort_connection(socket : PTCPSocket) : TTCPError;
 var
     tcb : PTCB;
 begin
-    push_trace('driver.net.proto.tcp.abort_connection');
+    push_trace('svc.netd.tcp.abort_connection');
     abort_connection := tteGenericError;
     if socket = nil then exit;
     if socket^.TCB = nil then exit;
 
     tcb := socket^.TCB;
-    if tcb^.State <> tssClosed then begin
+    if not (tcb^.State in [tssClosed, tssListen]) then begin
         SendRST(tcb^.LocalPort, tcb^.RemotePort,
                 @tcb^.LocalIP[0], @tcb^.RemoteIP[0],
                 tcb^.SND_NXT, tcb^.RCV_NXT);
@@ -1610,302 +1706,837 @@ begin
     abort_connection := tteOK;
 end;
 
-{ ============================================================================ }
-{  Terminal Commands                                                           }
-{ ============================================================================ }
-
+function FindBinding(port : uint16; id : uint32) : PTCPBinding;
 var
-    TCPTEST_Socket   : PTCPSocket;
-    TCPLISTEN_Socket : PTCPSocket;
-    TCPHTTP_Socket   : PTCPSocket;
-
-const
-    TCPTEST_HELLO : Array[0..12] of char = 'Hello, World!';
-
-{ --- tcpconnect callbacks --- }
-
-procedure tcpconnect_on_recv(socket : PTCPSocket; p_data : void; p_len : uint16);
-var
-    buf : puint8;
-    i   : uint16;
+    node : PTCPBinding;
 begin
-    buf := puint8(p_data);
-    io.syslog.writestring('[TCP Recv] ');
-    for i := 0 to p_len - 1 do
-        io.syslog.logChar(char(buf[i]));
-    io.syslog.writestringln('');
+    node := bindings;
+    while node <> nil do begin
+        if (node^.Port = port) and (node^.ID = id) then exit(node);
+        node := node^.Next;
+    end;
+    FindBinding := nil;
 end;
 
-procedure tcpconnect_on_event(socket : PTCPSocket; event : TTCPEvent);
+function LocalPortInUse(port : uint16; reservation : PTCPBinding) : Boolean;
+var
+    node : PTCPBinding;
+    index : sint32;
+    tcb : PTCB;
 begin
-    push_trace('driver.net.proto.tcp.tcpconnect_on_event');
-    case event of
-        tteConnected: begin
-            io.syslog.logln('TCP', 'Connected! Sending Hello, World!...');
-            send(socket, void(@TCPTEST_HELLO[0]), 13);
+    node := FindBinding(port, 0);
+    if (node <> nil) and (node <> reservation) then exit(true);
+    if Connections <> nil then
+        for index := 0 to sint32(DL_Size(Connections)) - 1 do begin
+            tcb := PTCB(PUInt32(DL_Get(Connections, index))^);
+            if tcb^.Active and (tcb^.LocalPort = port) then exit(true);
         end;
-        tteDisconnected:
-            io.syslog.logln('TCP', 'Disconnected by remote host.');
-        tteReset:
-            io.syslog.logln('TCP', 'Connection reset by remote host.');
-        tteTimeout:
-            io.syslog.logln('TCP', 'Connection timed out.');
-    end;
+    LocalPortInUse := false;
 end;
 
-procedure terminal_command_tcpconnect(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
-var
-    ip_str   : pchar;
-    port_str : pchar;
-    ip       : puint8;
-    port     : uint16;
-    dest_mac : puint8;
-    ctx      : TTCPConnectContext;
+procedure SignalBinding(node : PTCPBinding);
 begin
-    push_trace('driver.net.proto.tcp.terminal_command_tcpconnect');
-    if paramCount(params) < 2 then begin
-        io.syslog.logln('TCP', 'Usage: tcpconnect <ip> <port>');
-        exit;
-    end;
-
-    ip_str   := getParam(0, params);
-    port_str := getParam(1, params);
-    ip       := stringToIPv4(ip_str);
-    port     := uint16(stringToInt(port_str));
-
-    if ip = nil then begin
-        io.syslog.logln('TCP', 'Invalid IP address.');
-        exit;
-    end;
-
-    if port = 0 then begin
-        io.syslog.logln('TCP', 'Invalid port number.');
-        kfree(void(ip));
-        exit;
-    end;
-
-    { Resolve MAC before connecting }
-    if sameSubnetIPv4(ip, @getIPv4Config^.Address[0], @getIPv4Config^.Netmask[0]) then
-        dest_mac := driver.net.proto.arp.resolveIP(ip)
-    else
-        dest_mac := driver.net.proto.arp.resolveIP(@getIPv4Config^.Gateway[0]);
-
-    if dest_mac = nil then begin
-        io.syslog.logln('TCP', 'Failed to resolve MAC address for target.');
-        kfree(void(ip));
-        exit;
-    end;
-
-    copyIPv4(ip, @ctx.RemoteIP[0]);
-    ctx.RemotePort := port;
-    ctx.LocalPort  := 0;
-    ctx.OnReceive  := @tcpconnect_on_recv;
-    ctx.OnEvent    := @tcpconnect_on_event;
-    ctx.UserData   := nil;
-
-    io.syslog.logln('TCP', 'Connecting...');
-
-    TCPTEST_Socket := connect(@ctx);
-
-    if TCPTEST_Socket = nil then
-        io.syslog.logln('TCP', 'Failed to initiate connection.');
-
-    kfree(void(ip));
+    inc(node^.Revision);
+    NotifyChange(node);
 end;
 
-{ --- tcplisten callbacks --- }
-
-procedure tcplisten_on_recv(socket : PTCPSocket; p_data : void; p_len : uint16);
-var
-    buf : puint8;
-    i   : uint16;
+function SocketBinding(socket : PTCPSocket) : PTCPBinding;
 begin
-    push_trace('driver.net.proto.tcp.tcplisten_on_recv');
-    buf := puint8(p_data);
-    io.syslog.writestring('[TCP Listen Recv] ');
-    for i := 0 to p_len - 1 do
-        io.syslog.logChar(char(buf[i]));
-    io.syslog.writestringln('');
+    if (socket = nil) or (Pointer(socket^.OnEvent) <> Pointer(@SocketEvent)) then exit(nil);
+    SocketBinding := PTCPBinding(socket^.UserData);
 end;
 
-procedure tcplisten_on_event(socket : PTCPSocket; event : TTCPEvent);
+procedure SocketChanged(socket : PTCPSocket);
+var
+    node : PTCPBinding;
 begin
-    push_trace('driver.net.proto.tcp.tcplisten_on_event');
-    case event of
-        tteConnected:
-            io.syslog.logln('TCP', 'Listen: client connected.');
-        tteDisconnected:
-            io.syslog.logln('TCP', 'Listen: client disconnected.');
-        tteReset:
-            io.syslog.logln('TCP', 'Listen: connection reset.');
-        tteTimeout:
-            io.syslog.logln('TCP', 'Listen: connection timed out.');
-    end;
+    node := SocketBinding(socket);
+    if node <> nil then SignalBinding(node);
 end;
 
-procedure terminal_command_tcplisten(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
+procedure SocketEvent(socket : PTCPSocket; event : TTCPEvent);
 var
-    port_str : pchar;
-    port     : uint16;
-    ctx      : TTCPListenContext;
+    node : PTCPBinding;
 begin
-    push_trace('driver.net.proto.tcp.terminal_command_tcplisten');
-    if paramCount(params) < 1 then begin
-        io.syslog.logln('TCP', 'Usage: tcplisten <port>');
-        exit;
-    end;
-
-    port_str := getParam(0, params);
-    port     := uint16(stringToInt(port_str));
-
-    if port = 0 then begin
-        io.syslog.logln('TCP', 'Invalid port number.');
-        exit;
-    end;
-
-    ctx.LocalPort := port;
-    ctx.OnReceive := @tcplisten_on_recv;
-    ctx.OnEvent   := @tcplisten_on_event;
-    ctx.UserData  := nil;
-    ctx.Backlog   := 1;
-
-    io.syslog.logln('TCP', 'Listening on port...');
-
-    TCPLISTEN_Socket := listen(@ctx);
-
-    if TCPLISTEN_Socket = nil then
-        io.syslog.logln('TCP', 'Failed to start listener.');
-end;
-
-{ --- tcphttp callbacks --- }
-
-var
-    TCPHTTP_Host : array[0..63] of char;
-
-procedure tcphttp_on_recv(socket : PTCPSocket; p_data : void; p_len : uint16);
-var
-    buf : puint8;
-    i   : uint16;
-begin
-    push_trace('driver.net.proto.tcp.tcphttp_on_recv');
-    buf := puint8(p_data);
-    io.syslog.writestring('[HTTP Response] ');
-    for i := 0 to p_len - 1 do
-        io.syslog.logChar(char(buf[i]));
-    io.syslog.writestringln('');
-end;
-
-procedure tcphttp_on_event(socket : PTCPSocket; event : TTCPEvent);
-var
-    req     : array[0..255] of char;
-    reqLen  : uint16;
-    i       : uint16;
-    src     : pchar;
-begin
-    push_trace('driver.net.proto.tcp.tcphttp_on_event');
-    case event of
-        tteConnected: begin
-            io.syslog.logln('TCP', 'HTTP: Connected, sending GET request...');
-            { Build: GET / HTTP/1.0\r\nHost: <host>\r\nConnection: close\r\n\r\n }
-            reqLen := 0;
-            src := 'GET / HTTP/1.0'#13#10'Host: ';
-            i := 0;
-            while src[i] <> #0 do begin
-                req[reqLen] := src[i];
-                inc(reqLen);
-                inc(i);
-            end;
-            { Append host }
-            i := 0;
-            while (TCPHTTP_Host[i] <> #0) and (i < 64) do begin
-                req[reqLen] := TCPHTTP_Host[i];
-                inc(reqLen);
-                inc(i);
-            end;
-            src := #13#10'Connection: close'#13#10#13#10;
-            i := 0;
-            while src[i] <> #0 do begin
-                req[reqLen] := src[i];
-                inc(reqLen);
-                inc(i);
-            end;
-            send(socket, @req[0], reqLen);
+    node := SocketBinding(socket);
+    if node = nil then exit;
+    if node^.Listener then begin
+        if (event in [tteReset, tteTimeout]) and (node^.ErrorCount < TCP_ERROR_DEPTH) then begin
+            node^.Errors[(node^.ErrorHead + node^.ErrorCount) mod TCP_ERROR_DEPTH] := event;
+            inc(node^.ErrorCount);
         end;
-        tteDisconnected:
-            io.syslog.logln('TCP', 'HTTP: Connection closed by server.');
-        tteReset:
-            io.syslog.logln('TCP', 'HTTP: Connection reset.');
-        tteTimeout:
-            io.syslog.logln('TCP', 'HTTP: Connection timed out.');
+    end else case event of
+        tteConnected: node^.Connected := true;
+        tteDisconnected: node^.PeerFIN := true;
+        tteReset, tteTimeout: node^.Failed := true;
     end;
+    SignalBinding(node);
 end;
 
-procedure terminal_command_tcphttp(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);
+procedure SocketDestroyed(socket : PTCPSocket);
 var
-    ip_str   : pchar;
-    port     : uint16;
-    ip       : puint8;
-    ctx      : TTCPConnectContext;
-    i        : uint16;
+    node : PTCPBinding;
 begin
-    push_trace('driver.net.proto.tcp.terminal_command_tcphttp');
-    if paramCount(params) < 1 then begin
-        io.syslog.logln('TCP', 'Usage: tcphttp <ip> [port]');
-        exit;
+    node := SocketBinding(socket);
+    if (node <> nil) and (node^.Socket = socket) then begin
+        node^.Socket := nil;
+        node^.PeerFIN := true;
+        SignalBinding(node);
     end;
-
-    ip_str := getParam(0, params);
-    ip := stringToIPv4(ip_str);
-
-    if ip = nil then begin
-        io.syslog.logln('TCP', 'Invalid IP address.');
-        exit;
-    end;
-
-    port := 80;
-    if paramCount(params) >= 2 then
-        port := uint16(stringToInt(getParam(1, params)));
-
-    { Store host string for HTTP Host header }
-    memset(uint32(@TCPHTTP_Host[0]), 0, 64);
-    i := 0;
-    while (ip_str[i] <> #0) and (i < 63) do begin
-        TCPHTTP_Host[i] := ip_str[i];
-        inc(i);
-    end;
-
-    copyIPv4(ip, @ctx.RemoteIP[0]);
-    ctx.RemotePort := port;
-    ctx.LocalPort  := 0;
-    ctx.OnReceive  := @tcphttp_on_recv;
-    ctx.OnEvent    := @tcphttp_on_event;
-    ctx.UserData   := nil;
-
-    io.syslog.logln('TCP', 'HTTP: Connecting...');
-
-    TCPHTTP_Socket := connect(@ctx);
-
-    if TCPHTTP_Socket = nil then
-        io.syslog.logln('TCP', 'HTTP: Failed to initiate connection.');
-
-    kfree(void(ip));
 end;
 
-{ ============================================================================ }
-{  Registration                                                                }
-{ ============================================================================ }
-
-procedure register();
+procedure RemoveBinding(node : PTCPBinding);
+var
+    link : ^PTCPBinding;
 begin
-    push_trace('driver.net.proto.tcp.register');
-    writeToLogLn('        L4/TCP: register');
+    link := @bindings;
+    while link^ <> node do link := @link^^.Next;
+    link^ := node^.Next;
+    if node^.References = 0 then kfree(void(node));
+end;
+
+procedure ReleaseTCP(handle : void);
+var
+    flags : uint32;
+    node, parent : PTCPBinding;
+    tcb : PTCB;
+    index : sint32;
+    socket : PTCPSocket;
+begin
+    flags := LockTCP;
+    node := PTCPBinding(handle);
+    node^.Closed := true;
+    SignalBinding(node);
+    if node^.Listener then
+        for index := sint32(DL_Size(Connections)) - 1 downto 0 do begin
+            tcb := PTCB(PUInt32(DL_Get(Connections, index))^);
+            if (tcb^.Socket <> node^.Socket) and (SocketBinding(tcb^.Socket) = node) then
+                abort_connection(tcb^.Socket);
+        end;
+    socket := node^.Socket;
+    if socket <> nil then begin
+        node^.Socket := nil;
+        socket^.UserData := nil;
+        if node^.Graceful and not node^.Listener then close(socket)
+        else abort_connection(socket);
+    end;
+    parent := node^.Parent;
+    if node^.Children = 0 then RemoveBinding(node);
+    if parent <> nil then begin
+        dec(parent^.Children);
+        if parent^.Closed and (parent^.Children = 0) then RemoveBinding(parent);
+    end;
+    UnlockTCP(flags);
+end;
+
+function NewBinding(port : uint16; parent : PTCPBinding) : PTCPBinding;
+var
+    node : PTCPBinding;
+begin
+    NewBinding := nil;
+    if (CurrentProcess = nil) or (CurrentProcess^.Resources = nil) then exit;
+    node := PTCPBinding(kalloc(SizeOf(TTCPBinding)));
+    if node = nil then exit;
+    memset(uint32(node), 0, SizeOf(TTCPBinding));
+    node^.Port := port;
+    node^.Owner := CurrentProcess;
+    node^.Parent := parent;
+    if parent <> nil then begin
+        inc(parent^.NextID);
+        node^.ID := parent^.NextID;
+        inc(parent^.Children);
+    end;
+    bindResource(node^.Owner, rkCustom, void(node), @ReleaseTCP);
+    node^.Next := bindings;
+    bindings := node;
+    NewBinding := node;
+end;
+
+function ReadNumber(var cursor : PChar; limit : uint32; var value : uint32) : Boolean;
+var
+    digit : uint32;
+begin
+    if not (cursor^ in ['0'..'9']) then exit(false);
+    value := 0;
+    while cursor^ in ['0'..'9'] do begin
+        digit := Ord(cursor^) - Ord('0');
+        if (value > limit div 10) or ((value = limit div 10) and (digit > limit mod 10)) then exit(false);
+        value := value * 10 + digit;
+        inc(cursor);
+    end;
+    ReadNumber := true;
+end;
+
+function RelativePath(path : PChar) : PChar;
+begin
+    if path = nil then exit('');
+    while path^ = '/' do inc(path);
+    RelativePath := path;
+end;
+
+function DecodePath(path : PChar; var node : PTCPBinding; var children : Boolean) : Boolean;
+var
+    port, id : uint32;
+    prefix : PChar;
+begin
+    node := nil;
+    children := false;
+    path := RelativePath(path);
+    if path^ = #0 then exit(true);
+    if not ReadNumber(path, High(uint16), port) or (port = 0) then exit(false);
+    node := FindBinding(port, 0);
+    if node = nil then exit(false);
+    if path^ = '/' then inc(path);
+    if path^ = #0 then exit(true);
+    prefix := 'connections';
+    while (prefix^ <> #0) and (path^ = prefix^) do begin
+        inc(path);
+        inc(prefix);
+    end;
+    if (prefix^ <> #0) or not node^.Listener then exit(false);
+    if path^ = '/' then inc(path)
+    else if path^ <> #0 then exit(false);
+    if path^ = #0 then begin
+        children := true;
+        exit(true);
+    end;
+    if not ReadNumber(path, High(uint32), id) or (id = 0) then exit(false);
+    if path^ = '/' then inc(path);
+    node := FindBinding(port, id);
+    DecodePath := (path^ = #0) and (node <> nil) and not node^.Closed;
+end;
+
+procedure AddEntry(list : PLinkedListBase; name : PChar; kind : TDirectory_Entry_Type);
+var
+    entry : PDirectory_Entry;
+begin
+    entry := PDirectory_Entry(LL_Add(list));
+    if entry = nil then exit;
+    memset(uint32(entry), 0, SizeOf(TDirectory_Entry));
+    entry^.entryType := kind;
+    entry^.fileName := stringCopy(name);
+end;
+
+procedure AddNumberEntry(list : PLinkedListBase; value : uint32);
+var
+    name : PChar;
+begin
+    name := intToString(value);
+    AddEntry(list, name, directoryEntry);
+    kfree(void(name));
+end;
+
+function ListTCPUnlocked(volume : PStorage_Volume; path : PChar; status : PUInt32) : PLinkedListBase;
+var
+    directory, node : PTCPBinding;
+    children : Boolean;
+    list : PLinkedListBase;
+begin
+    if status <> nil then status^ := Ord(eDirectoryDoesNotExist);
+    if not DecodePath(path, directory, children) then exit(nil);
+    list := LL_New(SizeOf(TDirectory_Entry));
+    if list = nil then begin
+        if status <> nil then status^ := Ord(eOutOfMemory);
+        exit(nil);
+    end;
+    if (directory = nil) or children then begin
+        if directory = nil then AddEntry(list, 'bind', fileEntry);
+        node := bindings;
+        while node <> nil do begin
+            if node^.Parent = directory then begin
+                if node^.ID = 0 then AddNumberEntry(list, node^.Port)
+                else AddNumberEntry(list, node^.ID);
+            end;
+            node := node^.Next;
+        end;
+    end else if directory^.Listener then begin
+        AddEntry(list, 'connections', directoryEntry);
+        if not directory^.Closed then begin
+            AddEntry(list, 'accept', fileEntry);
+            AddEntry(list, 'error', fileEntry);
+            AddEntry(list, 'status', fileEntry);
+        end;
+    end else begin
+        AddEntry(list, 'status', fileEntry);
+        if (directory^.ID = 0) and (directory^.Socket = nil) and not directory^.Connected and not directory^.Failed then
+            AddEntry(list, 'connect', fileEntry);
+        if directory^.Connected then begin
+            AddEntry(list, 'rx', fileEntry);
+            AddEntry(list, 'tx', fileEntry);
+            AddEntry(list, 'shutdown', fileEntry);
+        end;
+    end;
+    if status <> nil then status^ := Ord(eNone);
+    ListTCPUnlocked := list;
+end;
+
+function OpenTCPUnlocked(volume : PStorage_Volume; directory, name : PChar;
+                 allowCreate : Boolean; var size : uint32) : Pointer;
+var
+    node : PTCPBinding;
+    children : Boolean;
+    fileContext : PTCPFile;
+    kind : TTCPFileKind;
+begin
+    if not DecodePath(directory, node, children) or children then exit(nil);
+    size := 0;
+    if node = nil then begin
+        if not stringEquals(name, 'bind') then exit(nil);
+        kind := tfBind;
+        size := 29;
+    end else begin
+        if node^.Closed then exit(nil);
+        if stringEquals(name, 'status') then begin
+            kind := tfStatus;
+            size := 16;
+        end else begin
+            if node^.Owner <> CurrentProcess then exit(nil);
+            if node^.Listener then begin
+                if stringEquals(name, 'accept') then begin
+                    kind := tfAccept;
+                    size := TCP_PATH_LIMIT;
+                end else if stringEquals(name, 'error') then begin
+                    kind := tfError;
+                    size := 8;
+                end else exit(nil);
+            end else if stringEquals(name, 'connect') and (node^.ID = 0) and not node^.Connected and not node^.Failed then
+                kind := tfConnect
+            else if node^.Connected then begin
+                if stringEquals(name, 'rx') then begin
+                    kind := tfRX;
+                    size := TCP_DEFAULT_WINDOW;
+                end else if stringEquals(name, 'tx') then kind := tfTX
+                else if stringEquals(name, 'shutdown') then kind := tfShutdown
+                else exit(nil);
+            end else exit(nil);
+        end;
+    end;
+    fileContext := PTCPFile(kalloc(SizeOf(TTCPFile)));
+    if fileContext = nil then exit(nil);
+    memset(uint32(fileContext), 0, SizeOf(TTCPFile));
+    fileContext^.Kind := kind;
+    fileContext^.Binding := node;
+    if node <> nil then begin
+        inc(node^.References);
+        if kind <> tfStatus then inc(node^.OwningHandles);
+    end;
+    OpenTCPUnlocked := fileContext;
+end;
+
+function ListTCP(volume : PStorage_Volume; path : PChar; status : PUInt32) : PLinkedListBase;
+var
+    flags : uint32;
+begin
+    flags := LockTCP;
+    ListTCP := ListTCPUnlocked(volume, path, status);
+    UnlockTCP(flags);
+end;
+
+function OpenTCP(volume : PStorage_Volume; directory, name : PChar;
+                 allowCreate : Boolean; var size : uint32) : Pointer;
+var
+    flags : uint32;
+begin
+    flags := LockTCP;
+    OpenTCP := OpenTCPUnlocked(volume, directory, name, allowCreate, size);
+    UnlockTCP(flags);
+end;
+
+procedure DropTCPReference(node : PTCPBinding; owning : Boolean);
+begin
+    if node = nil then exit;
+    dec(node^.References);
+    if owning then dec(node^.OwningHandles);
+    if node^.Closed then begin
+        if (node^.References = 0) and (node^.Children = 0) then kfree(void(node));
+    end else if node^.OwningHandles = 0 then begin
+        node^.Graceful := (CurrentProcess = node^.Owner) and (node^.Owner^.PendingMsg <> smKill);
+        unbindResource(node^.Owner, void(node));
+    end;
+end;
+
+procedure CloseTCP(context : Pointer);
+var
+    fileContext : PTCPFile;
+    flags : uint32;
+begin
+    fileContext := PTCPFile(context);
+    flags := LockTCP;
+    DropTCPReference(fileContext^.Accepted, true);
+    DropTCPReference(fileContext^.Binding, fileContext^.Kind <> tfStatus);
+    UnlockTCP(flags);
+    kfree(void(context));
+end;
+
+procedure DeleteTCP(volume : PStorage_Volume; path : PChar; status : PUInt32);
+var
+    flags : uint32;
+    node : PTCPBinding;
+    children : Boolean;
+    error : TError;
+begin
+    error := eDirectoryDoesNotExist;
+    flags := LockTCP;
+    if DecodePath(path, node, children) and (node <> nil) and not node^.Closed and not children then begin
+        if node^.Owner <> CurrentProcess then error := ePermissionDenied
+        else begin
+            node^.Graceful := true;
+            unbindResource(node^.Owner, void(node));
+            error := eNone;
+        end;
+    end;
+    UnlockTCP(flags);
+    if status <> nil then status^ := Ord(error);
+end;
+
+function ReserveTCP(requested, backlog : uint32; fileContext : PTCPFile) : TError;
+var
+    candidate : uint32;
+    node : PTCPBinding;
+    configuration : TTCPListenContext;
+begin
+    if (CurrentProcess = nil) or (CurrentProcess^.Resources = nil) then exit(ePermissionDenied);
+    candidate := requested;
+    if candidate = 0 then begin
+        if ephemeralLow = 0 then exit(eDeviceNotReady);
+        candidate := ephemeralLow;
+        while (candidate <= ephemeralHigh) and LocalPortInUse(candidate, nil) do inc(candidate);
+        if candidate > ephemeralHigh then exit(eDirectoryFull);
+    end;
+    if candidate > High(uint16) then exit(eDirectoryFull);
+    if LocalPortInUse(candidate, nil) then exit(eAlreadyExists);
+    node := NewBinding(candidate, nil);
+    if node = nil then exit(eOutOfMemory);
+    if requested <> 0 then begin
+        node^.Listener := true;
+        memset(uint32(@configuration), 0, SizeOf(configuration));
+        configuration.LocalPort := candidate;
+        configuration.Backlog := backlog;
+        configuration.OnEvent := @SocketEvent;
+        configuration.UserData := void(node);
+        if listen(@configuration, node) = nil then begin
+            unbindResource(node^.Owner, void(node));
+            exit(eDeviceNotReady);
+        end;
+    end;
+    fileContext^.Port := candidate;
+    fileContext^.Binding := node;
+    node^.References := 1;
+    node^.OwningHandles := 1;
+    ReserveTCP := eNone;
+end;
+
+function CopyAction(buffer : PUInt8; length : uint32; text : PChar; capacity : uint32) : Boolean;
+var
+    index : uint32;
+begin
+    if (length = 0) or (length >= capacity) then exit(false);
+    for index := 0 to length - 1 do begin
+        if PChar(buffer)[index] = #0 then exit(false);
+        text[index] := PChar(buffer)[index];
+    end;
+    while (length > 0) and (text[length - 1] in [' ', #9, #10, #13]) do dec(length);
+    text[length] := #0;
+    CopyAction := length <> 0;
+end;
+
+function WriteBinding(fileContext : PTCPFile; buffer : PUInt8; length : uint32) : TError;
+var
+    text : array[0..31] of Char;
+    cursor : PChar;
+    port, backlog : uint32;
+begin
+    if fileContext^.Port <> 0 then exit(eAlreadyExists);
+    fileContext^.WriteFirst := true;
+    fileContext^.WriteStatus := eInvalidArgument;
+    if not CopyAction(buffer, length, @text[0], SizeOf(text)) then exit(eInvalidArgument);
+    cursor := @text[0];
+    if not ReadNumber(cursor, High(uint16), port) or (port = 0) then exit(eInvalidArgument);
+    backlog := defaultBacklog;
+    if (cursor^ <> #0) and not (cursor^ in [' ', #9]) then exit(eInvalidArgument);
+    while cursor^ in [' ', #9] do inc(cursor);
+    if (cursor^ <> #0) and not ReadNumber(cursor, High(uint8), backlog) then exit(eInvalidArgument);
+    if (backlog = 0) or (cursor^ <> #0) then exit(eInvalidArgument);
+    fileContext^.WriteStatus := ReserveTCP(port, backlog, fileContext);
+    WriteBinding := fileContext^.WriteStatus;
+end;
+
+procedure AppendText(var cursor : PChar; value : PChar);
+begin
+    while value^ <> #0 do begin
+        cursor^ := value^;
+        inc(cursor);
+        inc(value);
+    end;
+end;
+
+procedure AppendNumber(var cursor : PChar; value : uint32);
+var
+    digits : array[0..9] of Char;
+    index : sint32;
+begin
+    index := 0;
+    repeat
+        digits[index] := Char(Ord('0') + (value mod 10));
+        value := value div 10;
+        inc(index);
+    until value = 0;
+    for index := index - 1 downto 0 do begin
+        cursor^ := digits[index];
+        inc(cursor);
+    end;
+end;
+
+function WritePath(port : uint16; id : uint32; buffer : PUInt8) : uint32;
+var
+    cursor : PChar;
+begin
+    cursor := PChar(buffer);
+    AppendText(cursor, '/dev/net/protocol/tcp/');
+    AppendNumber(cursor, port);
+    if id <> 0 then begin
+        AppendText(cursor, '/connections/');
+        AppendNumber(cursor, id);
+    end;
+    AppendText(cursor, '/');
+    cursor^ := #10;
+    WritePath := uint32(cursor) - uint32(buffer) + 1;
+end;
+
+function ReadBindPath(fileContext : PTCPFile; buffer : PUInt8;
+                      length : uint32; var count : uint32) : TError;
+var
+    error : TError;
+begin
+    if fileContext^.WriteFirst and (fileContext^.WriteStatus <> eNone) then exit(fileContext^.WriteStatus);
+    if (fileContext^.Binding <> nil) and fileContext^.Binding^.Closed then exit(eFileDoesNotExist);
+    if length < 29 then exit(eInvalidArgument);
+    if fileContext^.Port = 0 then begin
+        error := ReserveTCP(0, 0, fileContext);
+        if error <> eNone then exit(error);
+    end;
+    count := WritePath(fileContext^.Port, 0, buffer);
+    ReadBindPath := eNone;
+end;
+
+function AcceptTCP(fileContext : PTCPFile; buffer : PUInt8;
+                   length : uint32; var count : uint32) : TError;
+var
+    socket : PTCPSocket;
+    child, listener : PTCPBinding;
+begin
+    if length < TCP_PATH_LIMIT then exit(eInvalidArgument);
+    listener := fileContext^.Binding;
+    socket := FindAcceptable(listener);
+    if socket = nil then exit(eNone);
+    child := NewBinding(listener^.Port, listener);
+    if child = nil then exit(eOutOfMemory);
+    child^.Socket := socket;
+    child^.Connected := true;
+    child^.PeerFIN := socket^.TCB^.State = tssCloseWait;
+    socket^.UserData := void(child);
+    child^.References := 1;
+    child^.OwningHandles := 1;
+    DropTCPReference(fileContext^.Accepted, true);
+    fileContext^.Accepted := child;
+    count := WritePath(child^.Port, child^.ID, buffer);
+    AcceptTCP := eNone;
+end;
+
+function TCPStatus(node : PTCPBinding) : PChar;
+begin
+    if node^.Listener then exit('listening');
+    if node^.Failed then exit('failed');
+    if node^.Socket = nil then begin
+        if node^.Connected then exit('closed');
+        exit('idle');
+    end;
+    if not node^.Connected then exit('connecting');
+    TCPStatus := 'connected';
+end;
+
+function ReadStream(node : PTCPBinding; buffer : PUInt8; length : uint32; var count : uint32) : TError;
+var
+    tcb : PTCB;
+    index : uint32;
+    data : PChar;
+    wasFull : Boolean;
+begin
+    if node^.Failed then exit(eIOError);
+    tcb := nil;
+    if node^.Socket <> nil then tcb := node^.Socket^.TCB;
+    if (tcb = nil) or (tcb^.RecvBufLen = 0) then begin
+        if node^.PeerFIN then exit(eNone);
+        exit(eNoFreeSlot);
+    end;
+    count := length;
+    if count > tcb^.RecvBufLen then count := tcb^.RecvBufLen;
+    if count = 0 then exit(eNone);
+    wasFull := tcb^.RCV_WND = 0;
+    data := PChar(tcb^.RecvBuf);
+    memcpy(uint32(data), uint32(buffer), count);
+    dec(tcb^.RecvBufLen, count);
+    if tcb^.RecvBufLen <> 0 then
+        for index := 0 to tcb^.RecvBufLen - 1 do data[index] := data[index + count];
+    tcb^.RCV_WND := tcb^.RecvBufSize - tcb^.RecvBufLen;
+    if wasFull then SendSegment(tcb, TCP_FLAG_ACK, nil, 0);
+    ReadStream := eNone;
+end;
+
+function ReadTCPData(fileContext : PTCPFile; buffer : PUInt8;
+                     offset, length : uint32; var count : uint32) : TError;
+var
+    node : PTCPBinding;
+    line : PChar;
+    size : uint32;
+begin
+    if fileContext^.Kind = tfBind then begin
+        if offset <> 0 then exit(eInvalidArgument);
+        exit(ReadBindPath(fileContext, buffer, length, count));
+    end;
+    node := fileContext^.Binding;
+    if node^.Closed then exit(eFileDoesNotExist);
+    if fileContext^.Kind <> tfStatus then begin
+        if node^.Owner <> CurrentProcess then exit(ePermissionDenied);
+        if offset <> 0 then exit(eInvalidArgument);
+    end;
+    case fileContext^.Kind of
+        tfAccept: exit(AcceptTCP(fileContext, buffer, length, count));
+        tfRX: exit(ReadStream(node, buffer, length, count));
+        tfStatus: line := TCPStatus(node);
+        tfError: begin
+            if node^.ErrorCount = 0 then exit(eNone);
+            if node^.Errors[node^.ErrorHead] = tteReset then line := 'reset'
+            else line := 'timeout';
+            if length < stringSize(line) then exit(eInvalidArgument);
+            node^.ErrorHead := (node^.ErrorHead + 1) mod TCP_ERROR_DEPTH;
+            dec(node^.ErrorCount);
+        end;
+        else exit(eWriteOnly);
+    end;
+    size := stringSize(line);
+    if offset < size then begin
+        count := size - offset;
+        if count > length then count := length;
+        if count <> 0 then memcpy(uint32(line) + offset, uint32(buffer), count);
+    end;
+    ReadTCPData := eNone;
+end;
+
+procedure ReadTCP(volume : PStorage_Volume; directory, name : PChar;
+                  offset : uint32; buffer : PUInt32; length : uint32;
+                  context : Pointer; bytesRead : PUInt32; callback : TIOCallback; callbackData : Pointer);
+var
+    error : TError;
+    count, flags : uint32;
+begin
+    count := 0;
+    flags := LockTCP;
+    if buffer = nil then error := eInvalidArgument
+    else error := ReadTCPData(PTCPFile(context), PUInt8(buffer), offset, length, count);
+    UnlockTCP(flags);
+    if bytesRead <> nil then bytesRead^ := count;
+    if callback <> nil then callback(error, callbackData);
+end;
+
+function StartConnection(node : PTCPBinding; buffer : PUInt8; length : uint32) : TError;
+var
+    text : array[0..31] of Char;
+    cursor : PChar;
+    index, value : uint32;
+    request : TTCPConnectContext;
+    mac : PUInt8;
+begin
+    if node^.Socket <> nil then exit(eAlreadyExists);
+    if node^.Connected or node^.Failed then exit(eDeviceNotReady);
+    if not CopyAction(buffer, length, @text[0], SizeOf(text)) then exit(eInvalidArgument);
+    memset(uint32(@request), 0, SizeOf(request));
+    cursor := @text[0];
+    for index := 0 to 3 do begin
+        if not ReadNumber(cursor, 255, value) then exit(eInvalidArgument);
+        request.RemoteIP[index] := value;
+        if index < 3 then begin
+            if cursor^ <> '.' then exit(eInvalidArgument);
+            inc(cursor);
+        end;
+    end;
+    if not (cursor^ in [' ', #9]) then exit(eInvalidArgument);
+    while cursor^ in [' ', #9] do inc(cursor);
+    if not ReadNumber(cursor, High(uint16), value) or (value = 0) or (cursor^ <> #0) then exit(eInvalidArgument);
+    if not ipv4Config^.UP then exit(eDeviceNotReady);
+    if sameSubnetIPv4(@request.RemoteIP[0], @ipv4Config^.Address[0], @ipv4Config^.Netmask[0]) then
+        mac := arpHooks.Resolve(@request.RemoteIP[0])
+    else mac := arpHooks.Resolve(@ipv4Config^.Gateway[0]);
+    if mac = nil then exit(eDeviceNotReady);
+    request.RemotePort := value;
+    request.LocalPort := node^.Port;
+    request.OnEvent := @SocketEvent;
+    request.UserData := void(node);
+    if connect(@request, node) = nil then exit(eOutOfMemory);
+    SignalBinding(node);
+    StartConnection := eNone;
+end;
+
+function WriteTCPData(fileContext : PTCPFile; buffer : PUInt8;
+                      offset, length : uint32; var count : uint32) : TError;
+var
+    node : PTCPBinding;
+    error : TError;
+    requested : uint32;
+    text : array[0..7] of Char;
+begin
+    if (offset <> 0) or (buffer = nil) then begin
+        if (fileContext^.Kind = tfBind) and (fileContext^.Port = 0) then begin
+            fileContext^.WriteFirst := true;
+            fileContext^.WriteStatus := eInvalidArgument;
+        end;
+        exit(eInvalidArgument);
+    end;
+    if fileContext^.Kind = tfBind then begin
+        error := WriteBinding(fileContext, buffer, length);
+        if error = eNone then count := length;
+        exit(error);
+    end;
+    node := fileContext^.Binding;
+    if node^.Closed then exit(eFileDoesNotExist);
+    if node^.Owner <> CurrentProcess then exit(ePermissionDenied);
+    case fileContext^.Kind of
+        tfConnect: error := StartConnection(node, buffer, length);
+        tfTX: begin
+            if (node^.Socket = nil) or node^.WriteClosed then exit(eDeviceNotReady);
+            requested := length;
+            if requested > High(uint16) then requested := High(uint16);
+            if SendPartial(node^.Socket, void(buffer), requested, count) <> tteOK then exit(eDeviceNotReady);
+            if (count = 0) and (length <> 0) then exit(eNoFreeSlot);
+            exit(eNone);
+        end;
+        tfShutdown: begin
+            if not CopyAction(buffer, length, @text[0], SizeOf(text)) or not stringEquals(@text[0], 'write') then
+                exit(eInvalidArgument);
+            if node^.Socket = nil then exit(eDeviceNotReady);
+            if not node^.WriteClosed then begin
+                if close(node^.Socket) <> tteOK then exit(eDeviceNotReady);
+                node^.WriteClosed := true;
+                SignalBinding(node);
+            end;
+            error := eNone;
+        end;
+        else exit(eReadOnly);
+    end;
+    if error = eNone then count := length;
+    WriteTCPData := error;
+end;
+
+procedure WriteTCP(volume : PStorage_Volume; directory, name : PChar;
+                   offset : uint32; buffer : PUInt32; length : uint32;
+                   context : Pointer; bytesWritten : PUInt32; callback : TIOCallback; callbackData : Pointer);
+var
+    error : TError;
+    count, flags : uint32;
+begin
+    count := 0;
+    flags := LockTCP;
+    error := WriteTCPData(PTCPFile(context), PUInt8(buffer), offset, length, count);
+    UnlockTCP(flags);
+    if bytesWritten <> nil then bytesWritten^ := count;
+    if callback <> nil then callback(error, callbackData);
+end;
+
+function QueryTCP(volume : PStorage_Volume; directory : Boolean; context : Pointer;
+                  scope : TChangeScope; var source : Pointer; var revision : uint64;
+                  var readable : Boolean) : TError;
+var
+    fileContext : PTCPFile;
+    node : PTCPBinding;
+begin
+    if directory or (scope <> csObject) or (context = nil) then exit(eNotSupported);
+    fileContext := PTCPFile(context);
+    node := fileContext^.Binding;
+    if node = nil then exit(eNotSupported);
+    if node^.Closed then exit(eFileDoesNotExist);
+    source := node;
+    revision := node^.Revision;
+    readable := false;
+    case fileContext^.Kind of
+        tfAccept: readable := FindAcceptable(node) <> nil;
+        tfRX: readable := node^.PeerFIN or node^.Failed or ((node^.Socket <> nil) and (node^.Socket^.TCB^.RecvBufLen <> 0));
+        tfError: readable := node^.ErrorCount <> 0;
+    end;
+    QueryTCP := eNone;
+end;
+
+procedure ProcessPacket(data : void; length : uint16; context : PPacketContext);
+var
+    flags : uint32;
+begin
+    flags := LockTCP;
+    DispatchTCPPacket(data, length, context);
+    UnlockTCP(flags);
+end;
+
+procedure AdvanceTimers(elapsed : uint32);
+var
+    flags : uint32;
+begin
+    flags := LockTCP;
+    TickTCP(elapsed);
+    UnlockTCP(flags);
+end;
+
+procedure Init(const link : TEthernetHooks; settings : PIPv4Configuration;
+               const arp : TARPHooks; const hooks : TIPv4Hooks; var runTimers : TTCPAdvanceTimers);
+begin
+    ethernet := link;
+    ipv4Config := settings;
+    arpHooks := arp;
+    sendIPv4 := hooks.Send;
+    runTimers := @AdvanceTimers;
     if not Registered then begin
         Connections := DL_New(sizeof(uint32));
-        driver.net.proto.ipv4.registerProtocol(TCP_PROTOCOL_ID, @ProcessPacket);
-        arch.x86.isr.tmr0.hook(uint32(@TimerTick));
+        hooks.RegisterProtocol(TCP_PROTOCOL_ID, @ProcessPacket);
+        tcpFilesystem.sName := 'tcp';
+        tcpFilesystem.readDirCallback := @ListTCP;
+        tcpFilesystem.deleteDirCallback := @DeleteTCP;
+        tcpFilesystem.openFileModeCallback := @OpenTCP;
+        tcpFilesystem.closeFileCallback := @CloseTCP;
+        tcpFilesystem.readOffsetAsyncCallback := @ReadTCP;
+        tcpFilesystem.writeOffsetAsyncCallback := @WriteTCP;
+        tcpFilesystem.queryChangeCallback := @QueryTCP;
+        tcpVolume.filesystem := @tcpFilesystem;
+        tcpVolume.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
+        if mountVolume('/dev/net/protocol/tcp', @tcpVolume) <> pvRegistered then
+            io.syslog.logln('netd', 'Could not mount TCP sockets.');
         Registered := true;
         io.syslog.logln('TCP', 'TCP registered.');
     end;
+end;
+
+function Shutdown : Boolean;
+var
+    tcb : PTCB;
+begin
+    asm pushf; cli end;
+    Shutdown := InvalidateMountedVolume(@tcpVolume, '/dev/net/protocol/tcp');
+    if Shutdown and (Connections <> nil) then begin
+        while DL_Size(Connections) <> 0 do begin
+            tcb := PTCB(PUInt32(DL_Get(Connections, 0))^);
+            RemoveTCB(tcb);
+            if tcb^.Socket <> nil then DestroySocket(tcb^.Socket)
+            else DestroyTCB(tcb);
+        end;
+    end;
+    asm popf end;
+end;
+
+procedure ConfigurePorts(lowPort, highPort : uint16; backlog : uint8);
+var
+    flags : uint32;
+begin
+    flags := LockTCP;
+    ephemeralLow := lowPort;
+    ephemeralHigh := highPort;
+    defaultBacklog := backlog;
+    UnlockTCP(flags);
 end;
 
 end.

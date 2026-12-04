@@ -134,6 +134,7 @@ type
         eVolumeNotFound           { volume ID/path does not match any known volume }
     );
     PError = ^TError;
+    TChangeScope = (csObject, csChildren, csSubtree);
 
     { Forward declarations }
     PStorage_device  = ^TStorage_Device;
@@ -227,6 +228,13 @@ type
     PPOpenFileModeHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; allowCreate : boolean; var fileSize : uint32) : pointer;
     { Per-file close hook: frees the context allocated by openFileCallback. }
     PPCloseFileHook = procedure(ctx : pointer);
+    PPOpenDirectoryHook = function(volume : PStorage_Volume; path : PChar;
+                                   var context : Pointer) : TError;
+    { Read readiness and source identity under the VFS wait lock. The hook must not block. }
+    PPQueryChangeHook = function(volume : PStorage_Volume; directory : Boolean;
+                                 context : Pointer; scope : TChangeScope;
+                                 var source : Pointer; var revision : uint64;
+                                 var readable : Boolean) : TError;
 
     { === Async filesystem hook core.types ===
       Each mirrors the corresponding sync hook but receives a TIOCallback + callbackData.
@@ -329,6 +337,9 @@ type
         openFileCallback        : PPOpenFileHook;
         openFileModeCallback    : PPOpenFileModeHook;
         closeFileCallback       : PPCloseFileHook;
+        openDirectoryCallback   : PPOpenDirectoryHook;
+        closeDirectoryCallback  : PPCloseFileHook;
+        queryChangeCallback     : PPQueryChangeHook;
         formatParamFlags        : uint32;
         validateLabelCallback   : PPValidateLabelHook;
         setLabelCallback        : PPSetLabelHook;
@@ -361,6 +372,7 @@ const
     STORAGE_VOLUME_FLAG_INVALIDATING = 4;
     STORAGE_VOLUME_FLAG_REMOVED      = 8;
     STORAGE_VOLUME_FLAG_FREE_UNKNOWN = 16;
+    STORAGE_VOLUME_FLAG_DEVICELESS   = 32;
 
 
 implementation

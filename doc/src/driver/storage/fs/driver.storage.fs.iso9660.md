@@ -2,6 +2,8 @@
 
 Read-only ISO 9660 (CDFS) filesystem driver.
 
+File reads batch up to 64 contiguous sectors on AHCI optical drives. The driver copies only the requested bytes from the first and last sectors and stops at a failed transfer. Other controllers retain single-sector file reads.
+
 ## Overview
 
 This unit implements an ISO 9660 filesystem driver for reading files and directories from CD-ROM, DVD-ROM, and bootable ISO images. The driver is read-only; no write, create, or delete operations are provided.
