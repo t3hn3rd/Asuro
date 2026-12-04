@@ -6,8 +6,20 @@ workspace:
   path: /code
 
 steps:
+  - name: check-formatting
+    image: t3hn3rd/moderne-asuro-recipes:latest
+    pull: always
+    commands:
+      - sh toolchain/check-format.sh
+    when:
+      event:
+        - push
+        - pull_request
+
   - name: build-image
     image: plugins/docker
+    depends_on:
+      - check-formatting
     settings:
       repo: t3hn3rd/asuro-build
       tags: ${DRONE_COMMIT}
