@@ -224,9 +224,8 @@ type
       var parameter.  Returning nil is legal (disables per-call fast-path). }
     PPOpenFileHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
     { Mode-aware open avoids creating a missing file during a read-only open. }
-    TFileCreatedCallback = procedure(callbackData : pointer);
-    PPOpenFileNotifyHook = function(volume : PStorage_Volume; directory, name : pchar;
-        allowCreate : boolean; var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
+    PPOpenFileResultHook = function(volume : PStorage_Volume; directory, name : pchar;
+        allowCreate : boolean; var size : uint32; var created : boolean; var status : TError) : pointer;
     PPOpenFileModeHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; allowCreate : boolean; var fileSize : uint32) : pointer;
     { Per-file close hook: frees the context allocated by openFileCallback. }
     PPCloseFileHook = procedure(ctx : pointer);
@@ -337,12 +336,11 @@ type
         renameItemCallback      : PPRenameItemHook;
         { Per-file open/close — nil if FS does not cache per-file metadata }
         openFileCallback        : PPOpenFileHook;
-        openFileNotifyCallback  : PPOpenFileNotifyHook;
+        openFileResultCallback  : PPOpenFileResultHook;
         openFileModeCallback    : PPOpenFileModeHook;
         closeFileCallback       : PPCloseFileHook;
         openDirectoryCallback   : PPOpenDirectoryHook;
         closeDirectoryCallback  : PPCloseFileHook;
-        reportsVFSMutations     : Boolean; { all directory mutations pass through VFS }
         queryChangeCallback     : PPQueryChangeHook;
         formatParamFlags        : uint32;
         validateLabelCallback   : PPValidateLabelHook;

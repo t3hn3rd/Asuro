@@ -207,9 +207,8 @@ begin
     filesystem.validateLabelCallback:=@ValidateLabel; filesystem.setLabelCallback:=@SetLabel;
     filesystem.readDirCallback:=@ReadDirectory; filesystem.createDirCallback:=@CreateDirectory;
     filesystem.deleteFileCallback:=@DeleteFile; filesystem.deleteDirCallback:=@DeleteDirectory;
-    filesystem.reportsVFSMutations := true;
     filesystem.renameItemCallback:=@RenameItem;
-    filesystem.openFileNotifyCallback:=@OpenFileNotify;
+    filesystem.openFileResultCallback:=@OpenFileWithResult;
     filesystem.openFileModeCallback:=@OpenFile; filesystem.closeFileCallback:=@CloseFile;
     filesystem.readOffsetCallback:=@ReadOffset; filesystem.writeOffsetCallback:=@WriteOffset;
     filesystem.readOffsetAsyncCallback:=@ReadAsync; filesystem.writeOffsetAsyncCallback:=@WriteAsync;

@@ -119,7 +119,7 @@ The latest x86 complex test-only kernel passed 2,797 assertions across 43 units 
 
 The debug kernel booted from an AHCI-attached ISO, mounted the registry and DNS service, and opened two Files windows. Navigating one window to `/cfg` and closing it left the other window displaying `/`.
 
-Providers call the VFS creation callback once the directory entry commits. ext2 reports insertion during open. FAT32 reports it after writing the directory entry, including on a zero-byte write. Reopening an existing name emits no creation. Concurrent first writes on the same FAT32 volume queue in arrival order. Each request checks the name after preceding insertions finish and receives its own I/O result.
+FAT32 and ext2 report whether open created a directory entry. VFS publishes creation after the entry commits. Reopening an existing name produces no creation event. FAT32 serializes insertions per volume. Synchronous opens wait for directory I/O and asynchronous disk opens perform that work on the VFS open worker.
 
 
 The scheduled mixed-wait test mounts an instrumented IPC provider. Two processes open the same inbox, each with a directory watch at index 0 and its file at index 1. One notification wakes both. Closing the first open during the next wait returns `eIOCancelled` at index 1; the other reader subsequently receives revision 2 at index 1. The provider counted two file opens, two directory opens, three reads and zero path-based size lookups.

@@ -30,8 +30,8 @@ function RenameNode(op : PExt2Op; path, newName : pchar) : boolean;
 function ReadDirectory(volume : PStorage_Volume; directory : pchar; status : puint32) : PLinkedListBase;
 function Transfer(volume : PStorage_Volume; fileCtx : PExt2File; offset : uint32;
                   buffer : puint32; count : uint32; writing : boolean; var error : TError) : uint32;
-function OpenFileNotify(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
-                        var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
+function OpenFileWithResult(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
+                        var size : uint32; var created : boolean; var status : TError) : pointer;
 function OpenFile(volume : PStorage_Volume; directory, name : pchar;
                   allowCreate : boolean; var size : uint32) : pointer;
 procedure CloseFile(ctx : pointer);
@@ -813,17 +813,17 @@ begin
     EndOp(op);
 end;
 
-function OpenFileNotify(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
-                        var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
+function OpenFileWithResult(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
+                        var size : uint32; var created : boolean; var status : TError) : pointer;
 var op : PExt2Op; inode : TExt2Inode; parent, number, block, offset, length : uint32; f : PExt2File;
 begin
-    OpenFileNotify:=nil; size:=0; op:=BeginOp(volume); if op=nil then exit;
+    created:=false; status:=eDeviceNotReady; OpenFileWithResult:=nil; size:=0; op:=BeginOp(volume); if op=nil then exit;
     if ValidName(op,name,length) and Resolve(op,directory,parent,inode) then begin
         if not Lookup(op,inode,name,length,number,block,offset) then begin
             if allowCreate and (op^.Error=eFileDoesNotExist) then begin
                 op^.Error:=eNone;
                 if CreateNode(op,parent,name,false,number) then
-                    if FinishMutation(op) and Assigned(created) then created(callbackData);
+                    created:=FinishMutation(op);
             end;
         end;
         if op^.Error=eNone then
@@ -832,17 +832,19 @@ begin
                     f:=PExt2File(kalloc(sizeof(TExt2File)));
                     if f<>nil then begin
                         f^.Volume:=op^.V; f^.Inode:=number; f^.Next:=op^.V^.Files; op^.V^.Files:=f;
-                        size:=inode.Size; OpenFileNotify:=f;
-                    end;
-                end;
+                        size:=inode.Size; OpenFileWithResult:=f;
+                    end else op^.Error:=eOutOfMemory;
+                end else op^.Error:=eInvalidFileName;
     end;
+    status:=op^.Error;
     EndOp(op);
 end;
 
 function OpenFile(volume : PStorage_Volume; directory, name : pchar;
                   allowCreate : boolean; var size : uint32) : pointer;
+var created : boolean; status : TError;
 begin
-    OpenFile := OpenFileNotify(volume, directory, name, allowCreate, size, nil, nil);
+    OpenFile := OpenFileWithResult(volume, directory, name, allowCreate, size, created, status);
 end;
 
 procedure CloseFile(ctx : pointer);

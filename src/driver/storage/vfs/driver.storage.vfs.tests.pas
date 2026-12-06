@@ -855,7 +855,6 @@ begin
     DeleteItemAsync(nil, itDirectory, nil, @UTestDeleteComplete, @deleteState);
     test.harness.Assert(@context, (deleteState.Completions=2) and (deleteState.CompletedError=eInvalidArgument), 'async directory rejection supports nil error output');
     TestPartialTransfers(@context, mountFS);
-    mountFS^.reportsVFSMutations := true;
     mountVolume('/vfs_mount_alias', mountVolA);
     aliasFile := OpenFile('/vfs_mount_alias/test', omWrite, @errCode);
     originalFile := OpenFile('/disk/__MOUNT_TEST__/test', omWrite, @errCode);

@@ -159,8 +159,6 @@ type
         CleanName     : byteArray8;
         ExtPart       : pchar;
         DirLoc        : TFATDirEntryLocation;
-        CreatedCallback : TFileCreatedCallback;
-        CallbackData : pointer;
         Exists        : boolean;
         FatDirty      : boolean;
         MetaDirty     : boolean;
@@ -218,6 +216,7 @@ type
         RunHintValid         : boolean;
         RunHintIndex         : uint32;
         RunHintFileCluster   : uint32;
+        CreatedOut           : ^boolean;
         LastError            : TError;
         HeapAllocated        : boolean;
         Pumping, Resume, Finished : boolean;

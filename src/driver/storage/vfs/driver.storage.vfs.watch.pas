@@ -705,7 +705,7 @@ begin
     if obj = nil then WatchPath := eDirectoryDoesNotExist
     else begin
         if (volume <> nil) and not VolumeCanDispatch(volume) then WatchPath := eDeviceRemoved
-        else if (volume <> nil) and not volume^.filesystem^.reportsVFSMutations then WatchPath := eNotSupported
+        else if (volume <> nil) and (volume^.device = nil) then WatchPath := eNotSupported
         else if PathValid(normalized) <> pvDirectory then WatchPath := eNotADirectory
         else WatchPath := RegisterCallback(normalized, volume, obj, scope, callback, callbackData, handle);
     end;

@@ -5,6 +5,8 @@ interface
 uses
     driver.storage.types;
 
+function FAT32OpenFileWithResult(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
+    var size : uint32; var created : boolean; var status : TError) : pointer;
 function FAT32ReadFileAtOffset(volume : PStorage_Volume; directory : pchar; fileName : pchar;
     offset : uint32; buffer : puint32; byteCount : uint32; ctx : pointer) : uint32;
 function FAT32WriteFileAtOffset(volume : PStorage_Volume; directory : pchar; fileName : pchar;
@@ -352,11 +354,12 @@ end;
 
 type
     PReadWait = ^TReadWait;
-    TReadWait = record Done, Bytes : uint32; Process : PProcessContext; end;
+    TReadWait = record Done, Bytes : uint32; Process : PProcessContext; Error : TError; end;
 procedure readWaitDone(error : TError; data : pointer);
 var wait : PReadWait;
 begin
     wait := PReadWait(data);
+    wait^.Error := error;
     if wait^.Process <> nil then wait^.Process^.State := psReady;
     puint32(@wait^.Done)^ := 1;
 end;
@@ -509,8 +512,11 @@ begin
       the preceding insertion, including when two opens use the same name. }
     current := first;
     repeat
-        current^.LastError := FAT32EnsureCapacityForWrite(current^.OpenFile,
-            current^.Offset, current^.ByteCount);
+        if current^.CreatedOut <> nil then
+            current^.LastError := FAT32EnsureDirEntry(current^.OpenFile, current^.CreatedOut^)
+        else
+            current^.LastError := FAT32EnsureCapacityForWrite(current^.OpenFile,
+                current^.Offset, current^.ByteCount);
         flags := SaveAndDisableInterrupts;
         following := current^.Next;
         if following = nil then volume^.CreateTail := nil;
@@ -526,6 +532,47 @@ begin
         startPreparedWrite(current);
         current := following;
     until current = nil;
+end;
+
+function FAT32OpenFileWithResult(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
+    var size : uint32; var created : boolean; var status : TError) : pointer;
+var
+    ofi : PFATOpenFile;
+    request : PFATTransferCtx;
+    wait : TReadWait;
+    flags : uint32;
+begin
+    created := false;
+    ofi := FAT32PrepareOpen(volume, directory, name, size, status);
+    if ofi = nil then exit(nil);
+    if ofi^.Exists then exit(ofi);
+
+    status := eFileDoesNotExist;
+    if allowCreate then begin
+        request := FAT32TransferAlloc(volume, true);
+        if request = nil then status := eOutOfMemory
+        else begin
+            wait.Done := 0;
+            wait.Process := CurrentProcess;
+            request^.OpenFile := ofi;
+            request^.CreatedOut := @created;
+            request^.Callback := @readWaitDone;
+            request^.CallbackData := @wait;
+            queueCreate(request);
+            flags := SaveAndDisableInterrupts;
+            if (puint32(@wait.Done)^ = 0) and (wait.Process <> nil) then
+                wait.Process^.State := psAwaiting;
+            RestoreInterrupts(flags);
+            while puint32(@wait.Done)^ = 0 do asm hlt end;
+            status := wait.Error;
+        end;
+    end;
+    if status <> eNone then begin
+        FAT32CloseFile(ofi);
+        exit(nil);
+    end;
+    size := ofi^.ByteSize;
+    FAT32OpenFileWithResult := ofi;
 end;
 
 procedure FAT32WriteFileAtOffsetAsync(volume : PStorage_Volume; directory : pchar; fileName : pchar;

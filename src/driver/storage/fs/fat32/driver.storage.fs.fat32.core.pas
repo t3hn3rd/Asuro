@@ -19,8 +19,9 @@ function FAT32GetVolumeInfo(volume : PStorage_Volume) : PFATVolumeInfo;
 procedure FAT32Flush(volume : PStorage_Volume);
 procedure FAT32ReleaseVolumeCtx(volume : PStorage_Volume);
 
-function FAT32OpenFileNotify(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
-                             var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
+function FAT32EnsureDirEntry(ofi : PFATOpenFile; var created : boolean) : TError;
+function FAT32PrepareOpen(volume : PStorage_Volume; directory, fileName : pchar;
+    var fileSize : uint32; var status : TError) : pointer;
 function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
 procedure FAT32CloseFile(ctx : pointer);
 function FAT32GetFileSize(volume : PStorage_Volume; directory : pchar; fileName : pchar) : uint32;
@@ -1412,23 +1413,24 @@ begin
     adoptDirectoryEntry := true;
 end;
 
-function ensureDirEntry(ofi : PFATOpenFile) : TError;
+function FAT32EnsureDirEntry(ofi : PFATOpenFile; var created : boolean) : TError;
 var
     sectorBuf : puint32;
     rawDir    : PDirectory;
     location : TFATDirEntryLocation;
     status : TError;
 begin
-    ensureDirEntry := eNone;
+    created := false;
+    FAT32EnsureDirEntry := eNone;
     if ofi = nil then begin
-        ensureDirEntry := eInvalidArgument;
+        FAT32EnsureDirEntry := eInvalidArgument;
         exit;
     end;
     if ofi^.DirLoc.Valid then exit;
 
     sectorBuf := puint32(kalloc(ofi^.VolumeInfo^.BootRecord.sectorSize));
     if sectorBuf = nil then begin
-        ensureDirEntry := eOutOfMemory;
+        FAT32EnsureDirEntry := eOutOfMemory;
         exit;
     end;
 
@@ -1446,7 +1448,7 @@ begin
     end;
     if not locateFreeDirEntry(ofi^.Volume, ofi^.VolumeInfo, ofi^.DirLoc.ParentCluster, location, sectorBuf) then begin
         kfree(sectorBuf);
-        ensureDirEntry := eDirectoryFull;
+        FAT32EnsureDirEntry := eDirectoryFull;
         exit;
     end;
 
@@ -1463,10 +1465,10 @@ begin
         ofi^.Exists := true;
         fatRememberFreeEntryFromBuffer(ofi^.Volume, location.ParentCluster, location.SectorLBA,
             sectorBuf, ofi^.VolumeInfo^.BootRecord.sectorSize div sizeof(TDirectory));
-        if Assigned(ofi^.CreatedCallback) then ofi^.CreatedCallback(ofi^.CallbackData);
+        created := true;
     end;
     kfree(sectorBuf);
-    ensureDirEntry := status;
+    FAT32EnsureDirEntry := status;
 end;
 
 procedure fatUpdateAllocHint(volume : PStorage_Volume; info : PFATVolumeInfo; nextCluster : uint32);
@@ -1704,6 +1706,7 @@ var
     i                : uint32;
     lastTail         : uint32;
     prevLastCluster  : uint32;
+    created          : boolean;
 begin
     FAT32EnsureCapacityForWrite := eNone;
     if (ofi = nil) or (ofi^.VolumeInfo = nil) then begin
@@ -1711,7 +1714,7 @@ begin
         exit;
     end;
 
-    FAT32EnsureCapacityForWrite := ensureDirEntry(ofi);
+    FAT32EnsureCapacityForWrite := FAT32EnsureDirEntry(ofi, created);
     if (FAT32EnsureCapacityForWrite <> eNone) or (byteCount = 0) then
         exit;
 
@@ -1810,6 +1813,7 @@ begin
         if not allowOverflow then exit;
         ctx := PFATTransferCtx(kalloc(sizeof(TFATTransferCtx) + volCtx^.Info.BootRecord.sectorSize));
         if ctx = nil then exit;
+        memset(uint32(ctx), 0, sizeof(TFATTransferCtx));
         ctx^.HeapAllocated := true;
         ctx^.ScratchSector := puint32(uint32(ctx) + sizeof(TFATTransferCtx));
     end else begin
@@ -1839,7 +1843,7 @@ begin
     asm popf end;
 end;
 
-function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
+function FAT32PrepareOpen(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32; var status : TError) : pointer;
 var
     ofi           : PFATOpenFile;
     info          : PFATVolumeInfo;
@@ -1849,14 +1853,17 @@ var
     cleanName     : byteArray8;
     parentCluster : uint32;
 begin
+    status := eDeviceNotReady;
     fileSize := 0;
-    FAT32OpenFile := nil;
+    FAT32PrepareOpen := nil;
     info := FAT32GetVolumeInfo(volume);
     if info = nil then exit;
 
+    status := eInvalidFileName;
     if not isValidFAT32Name(fileName) then
         exit;
 
+    status := eOutOfMemory;
     ofi := PFATOpenFile(kalloc(sizeof(TFATOpenFile)));
     if ofi = nil then exit;
     memset(uint32(ofi), 0, sizeof(TFATOpenFile));
@@ -1875,6 +1882,7 @@ begin
     ofi^.ExtPart := stringCopy(extPart);
 
     if not resolveDirectoryCluster(volume, info, directory, parentCluster) then begin
+        status := eDirectoryDoesNotExist;
         if namePart <> nil then kfree(void(namePart));
         if extPart <> nil then kfree(void(extPart));
         FAT32CloseFile(ofi);
@@ -1891,8 +1899,9 @@ begin
         exit;
     end;
     if sectorBuf <> nil then begin
-        if locateDirEntry(volume, info, parentCluster, cleanName, extPart, ofi^.DirLoc, sectorBuf) then begin
+        if lookupDirEntry(volume, info, parentCluster, cleanName, extPart, ofi^.DirLoc, sectorBuf, status) then begin
             if not adoptDirectoryEntry(ofi, ofi^.DirLoc, sectorBuf) then begin
+                status := eIOError;
                 kfree(sectorBuf);
                 if namePart <> nil then kfree(void(namePart));
                 if extPart <> nil then kfree(void(extPart));
@@ -1905,20 +1914,18 @@ begin
 
     if namePart <> nil then kfree(void(namePart));
     if extPart <> nil then kfree(void(extPart));
+    if status <> eNone then begin
+        FAT32CloseFile(ofi);
+        exit;
+    end;
     fileSize := ofi^.ByteSize;
-    FAT32OpenFile := ofi;
+    FAT32PrepareOpen := ofi;
 end;
 
-function FAT32OpenFileNotify(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
-                             var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
-var fileCtx : PFATOpenFile;
+function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
+var status : TError;
 begin
-    fileCtx := PFATOpenFile(FAT32OpenFile(volume, directory, name, size));
-    if (fileCtx <> nil) and not fileCtx^.Exists then begin
-        fileCtx^.CreatedCallback := created;
-        fileCtx^.CallbackData := callbackData;
-    end;
-    FAT32OpenFileNotify := fileCtx;
+    FAT32OpenFile := FAT32PrepareOpen(volume, directory, fileName, fileSize, status);
 end;
 
 procedure FAT32CloseFile(ctx : pointer);

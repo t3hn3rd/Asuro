@@ -92,7 +92,7 @@ end;
 procedure PublishFileEvent(fd : PFileDescriptor; event : TVFSWatchEvent);
 var path : pchar;
 begin
-    if not fd^.Volume^.filesystem^.reportsVFSMutations then begin
+    if fd^.Volume^.device = nil then begin
         DirCache_Invalidate(fd^.Volume, nil);
         exit;
     end;
@@ -101,25 +101,24 @@ begin
     kfree(void(path));
 end;
 
-procedure FileCreated(callbackData : pointer);
-begin
-    PublishFileEvent(PFileDescriptor(callbackData), weCreated);
-end;
-
 function OpenVolumeFile(fd : PFileDescriptor; mode : TOpenMode) : TError;
 var volume : PStorage_Volume;
     fs : PFilesystem;
-    createFile : Boolean;
+    createFile, created : Boolean;
+    status : TError;
 begin
     volume := fd^.Volume;
     if not VolumeCanDispatch(volume) then exit(eDeviceRemoved);
     fs := volume^.filesystem;
     fd^.OpenMode := uint8(ord(mode));
-    if (fs^.openFileNotifyCallback <> nil) or (fs^.openFileModeCallback <> nil) or (fs^.openFileCallback <> nil) then begin
+    if (fs^.openFileResultCallback <> nil) or (fs^.openFileModeCallback <> nil) or (fs^.openFileCallback <> nil) then begin
         createFile := (mode = omCreate) or ((mode = omWrite) and (volume^.device <> nil));
-        if fs^.openFileNotifyCallback <> nil then
-            fd^.FSPrivate := fs^.openFileNotifyCallback(volume, fd^.Directory, fd^.FileName,
-                createFile, fd^.DataSize, @FileCreated, fd)
+        if fs^.openFileResultCallback <> nil then begin
+            fd^.FSPrivate := fs^.openFileResultCallback(volume, fd^.Directory, fd^.FileName,
+                createFile, fd^.DataSize, created, status);
+            if created then PublishFileEvent(fd, weCreated);
+            if status <> eNone then exit(status);
+        end
         else if fs^.openFileModeCallback <> nil then
             fd^.FSPrivate := fs^.openFileModeCallback(volume, fd^.Directory, fd^.FileName, createFile, fd^.DataSize)
         else

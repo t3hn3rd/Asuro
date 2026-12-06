@@ -18,7 +18,7 @@ type
     TQueuedCreate = record
         Volume : PStorage_Volume;
         Handles : array[0..2] of pointer;
-        Created, Buffer, Count : uint32;
+        Buffer, Count : uint32;
         Order : array[0..2] of uint32;
         Errors : array[0..2] of TError;
         ReturnedPending : boolean;
@@ -94,11 +94,6 @@ end;
 procedure completion(error : TError; data : pointer);
 var m : PMock;
 begin m := PMock(data); Inc(m^.Callbacks); m^.Error := error; end;
-
-procedure countCreation(data : pointer);
-begin
-    inc(puint32(data)^);
-end;
 
 type
     PWatchProbe = ^TWatchProbe;
@@ -248,7 +243,9 @@ end;
 
 procedure TestExt2Creation(volume : PStorage_Volume; var params : TFSFormatParams; context : PTestContext);
 var handle : pointer;
-    count, size : uint32;
+    size : uint32;
+    created : boolean;
+    status : TError;
 begin
     params.ClusterSize := 2;
     if (FormatVolume(volume, volume^.sectorCount, volume^.sectorStart, @params) <> eNone) or
@@ -256,12 +253,11 @@ begin
         test.harness.Assert(context, false, 'prepare memory-backed ext2 creation fixture');
         exit;
     end;
-    count := 0;
-    handle := OpenFileNotify(volume, '', 'entry', true, size, @countCreation, @count);
-    test.harness.Assert(context, (handle <> nil) and (count = 1), 'ext2 reports insertion during open');
+    handle := OpenFileWithResult(volume, '', 'entry', true, size, created, status);
+    test.harness.Assert(context, (handle <> nil) and created and (status = eNone), 'ext2 reports insertion during open');
     CloseFile(handle);
-    handle := OpenFileNotify(volume, '', 'entry', true, size, @countCreation, @count);
-    test.harness.Assert(context, (handle <> nil) and (count = 1), 'ext2 reopening an existing file emits no creation');
+    handle := OpenFileWithResult(volume, '', 'entry', true, size, created, status);
+    test.harness.Assert(context, (handle <> nil) and not created and (status = eNone), 'ext2 reopening an existing file emits no creation');
     CloseFile(handle);
     driver.storage.fs.ext2.core.ReleaseVolume(volume);
 end;
@@ -273,7 +269,8 @@ var
     results : array[0..2] of TCreateResult;
     names : array[0..2] of pchar;
     i, size, bytes, readBack : uint32;
-    firstError : TError;
+    firstError, status : TError;
+    created : boolean;
     reserved, slot : PFATTransferCtx;
 begin
     memset(uint32(@fixture), 0, sizeof(fixture));
@@ -282,8 +279,7 @@ begin
     names[1] := otherName;
     names[2] := firstName;
     for i := 0 to 2 do begin
-        fixture.Handles[i] := FAT32OpenFileNotify(volume, '', names[i], true, size,
-            @countCreation, @fixture.Created);
+        fixture.Handles[i] := FAT32OpenFile(volume, '', names[i], size);
         results[i].Fixture := @fixture;
         results[i].Index := i;
     end;
@@ -326,10 +322,9 @@ begin
         (fixture.Order[1] = 1) and (fixture.Order[2] = 2), 'three empty writes complete once each in FIFO order');
     test.harness.Assert(context, (fixture.Errors[0] = firstError) and (fixture.Errors[1] = eNone) and
         (fixture.Errors[2] = eNone), 'each queued create receives its own result');
-    test.harness.Assert(context, fixture.Created = 2, 'overlapping writes publish each created name once');
     for i := 0 to 2 do FAT32CloseFile(fixture.Handles[i]);
     for i := 0 to 1 do begin
-        fixture.Handles[i] := FAT32OpenFileNotify(volume, '', names[i], false, size, nil, nil);
+        fixture.Handles[i] := FAT32OpenFileWithResult(volume, '', names[i], false, size, created, status);
         test.harness.Assert(context, fixture.Handles[i] <> nil, 'queued file can be reopened without creation');
         if syncFirst and (i = 0) and (fixture.Handles[i] <> nil) then begin
             readBack := 0;
@@ -343,31 +338,31 @@ end;
 
 procedure TestFATCreation(volume : PStorage_Volume; mock : PMock; context : PTestContext);
 var first, second : pointer;
-    count, size, buffer : uint32;
+    size : uint32;
+    created : boolean;
+    status : TError;
 begin
-    count := 0;
-    first := FAT32OpenFileNotify(volume, '', 'NEW.TXT', true, size, @countCreation, @count);
-    second := FAT32OpenFileNotify(volume, '', 'NEW.TXT', true, size, @countCreation, @count);
-    test.harness.Assert(context, (first <> nil) and (second <> nil) and (count = 0),
-        'FAT32 opening a missing name defers creation');
+    first := FAT32OpenFileWithResult(volume, '', 'NEW.TXT', false, size, created, status);
+    test.harness.Assert(context, (first = nil) and not created and (status = eFileDoesNotExist),
+        'opening a missing FAT32 file without creation fails');
     mock^.FailRead := true;
-    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
-    test.harness.Assert(context, (mock^.Error = eIOError) and (count = 0), 'failed name lookup cannot publish an insertion');
+    first := FAT32OpenFileWithResult(volume, '', 'NEW.TXT', true, size, created, status);
+    test.harness.Assert(context, (first = nil) and not created and (status = eIOError),
+        'FAT32 propagates directory lookup errors during open');
     mock^.FailRead := false;
     mock^.FailWrite := mock^.Writes + 1;
-    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
-    test.harness.Assert(context, (mock^.Error = eIOError) and (count = 0), 'failed directory write emits no creation');
+    first := FAT32OpenFileWithResult(volume, '', 'NEW.TXT', true, size, created, status);
+    test.harness.Assert(context, (first = nil) and not created and (status = eIOError),
+        'failed FAT32 directory write fails open without reporting creation');
     mock^.FailWrite := 0;
-    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
-    test.harness.Assert(context, (mock^.Error = eNone) and (count = 1), 'retrying an empty write reports the FAT32 insertion');
-    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, second, nil, @completion, mock);
-    test.harness.Assert(context, (mock^.Error = eNone) and (count = 1), 'another pending open adopts the committed entry');
+    first := FAT32OpenFileWithResult(volume, '', 'NEW.TXT', true, size, created, status);
+    test.harness.Assert(context, (first <> nil) and created and (size = 0) and (status = eNone),
+        'retry creates an empty FAT32 file during open');
+    second := FAT32OpenFileWithResult(volume, '', 'NEW.TXT', true, size, created, status);
+    test.harness.Assert(context, (second <> nil) and not created and (status = eNone),
+        'FAT32 entry can be opened again before any write or close');
     FAT32CloseFile(first);
     FAT32CloseFile(second);
-    first := FAT32OpenFileNotify(volume, '', 'NEW.TXT', true, size, @countCreation, @count);
-    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
-    test.harness.Assert(context, (mock^.Error = eNone) and (count = 1), 'empty write after reopen emits no creation');
-    FAT32CloseFile(first);
     TestQueuedCreates(volume, mock, context, 'FIRST.TXT', 'OTHER.TXT', false, false);
     TestQueuedCreates(volume, mock, context, 'RETRY.TXT', 'LATER.TXT', true, false);
     TestQueuedCreates(volume, mock, context, 'SYNC.TXT', 'ASYNC.TXT', false, true);
