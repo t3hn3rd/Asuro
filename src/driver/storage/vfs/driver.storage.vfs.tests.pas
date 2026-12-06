@@ -109,6 +109,7 @@ type
         Error : TError;
         Closed, DeliveredBeforeSignal : boolean;
         Revision, Listings : uint32;
+        ServiceCalls, OwnerCompletions : uint32;
     end;
 
 function HeldOpen(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
@@ -218,6 +219,66 @@ begin
     ListingDuringMutation := list;
 end;
 
+function ServiceListing(volume : PStorage_Volume; path : pchar; status : puint32) : PLinkedListBase;
+var probe : POpenProbe;
+begin
+    probe := POpenProbe(volume^.fsPrivate);
+    if CurrentProcess = probe^.Worker then inc(probe^.ServiceCalls);
+    status^ := ord(eNone);
+    ServiceListing := LL_New(sizeof(TDirectory_Entry));
+end;
+
+procedure ServiceDelete(volume : PStorage_Volume; name : pchar; status : puint32);
+var probe : POpenProbe;
+begin
+    probe := POpenProbe(volume^.fsPrivate);
+    if CurrentProcess = probe^.Worker then inc(probe^.ServiceCalls);
+    status^ := ord(eReadOnly);
+end;
+
+function ServiceTransfer(volume : PStorage_Volume; directory, name : pchar;
+    offset : uint32; buffer : puint32; count : uint32; ctx : pointer) : uint32;
+var probe : POpenProbe;
+begin
+    probe := POpenProbe(ctx);
+    if CurrentProcess = probe^.Worker then inc(probe^.ServiceCalls);
+    ServiceTransfer := count;
+end;
+
+procedure ServiceCompleted(status : TError; data : pointer);
+var probe : POpenProbe;
+begin
+    probe := POpenProbe(data);
+    if (CurrentProcess = probe^.Owner) and (status in [eNone, eReadOnly]) then
+        inc(probe^.OwnerCompletions);
+end;
+
+procedure TestSharedService(context : PTestContext; volume : PStorage_Volume; var probe : TOpenProbe);
+var handle : TFileHandle;
+    listing : PHashMap;
+    status : TError;
+    buffer, written, bytesRead : uint32;
+begin
+    volume^.filesystem^.readDirCallback := @ServiceListing;
+    volume^.filesystem^.deleteFileCallback := @ServiceDelete;
+    volume^.filesystem^.writeOffsetCallback := @ServiceTransfer;
+    volume^.filesystem^.readOffsetCallback := @ServiceTransfer;
+    handle := OpenFile('/vfs_open_test/signal', omReadWrite, nil);
+    GetDirectoryListingAsync('/vfs_open_test', @listing, @ServiceCompleted, @probe);
+    DeleteItemAsync('/vfs_open_test/test', itFile, @status, @ServiceCompleted, @probe);
+    WriteFileAsync(handle, 0, @buffer, sizeof(buffer), @written, @ServiceCompleted, @probe);
+    test.harness.Assert(context, WaitForValue(@probe.OwnerCompletions, 3) and
+        (listing <> nil) and (status = eReadOnly) and (written = sizeof(buffer)),
+        'listing, delete error and fallback write return to their owner');
+    ReadFileAsync(handle, 0, @buffer, sizeof(buffer), @bytesRead, @ServiceCompleted, @probe);
+    test.harness.Assert(context, WaitForValue(@probe.OwnerCompletions, 4) and
+        (bytesRead = sizeof(buffer)) and (probe.ServiceCalls = 4),
+        'listed, deleted and transferred on the same process as disk open');
+    CloseFile(handle);
+    FreeDirectoryListing(listing);
+    DirCache_Invalidate(volume, nil);
+end;
+
 procedure TestDiskOpen(context : PTestContext);
 var volume : PStorage_Volume;
     fs : PFilesystem;
@@ -248,6 +309,7 @@ begin
         'owner completion can close the published descriptor');
     test.harness.Assert(context, WaitForValue(@probe.Failed, 1) and (probe.Calls = 2),
         'second completion reports failure in FIFO order');
+    TestSharedService(context, volume, probe);
     memset(uint32(@probe), 0, sizeof(probe));
     probe.Owner := CurrentProcess;
     fs^.queryChangeCallback := @OpenSignalQuery;

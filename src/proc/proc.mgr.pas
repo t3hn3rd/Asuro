@@ -103,7 +103,7 @@ var
 
 implementation
 
-uses driver.storage.vfs.watch, driver.storage.vfs.files;
+uses driver.storage.vfs.watch, svc.vfs;
 
 { ---- Internal helpers ---- }
 
@@ -626,7 +626,9 @@ begin
         if (ctx^.State = psFinished) or (ctx^.State = psError) then begin
             { Don't reap the currently running process }
             if ctx = CurrentProcess then continue;
-            if (ctx^.OpeningFiles <> 0) or (ctx^.PendingStorageTransfers <> 0) or fd_table_has_async(PFDTable(ctx^.FDTable)) then continue;
+            if (ctx^.PendingIORequests <> 0) or (ctx^.PendingStorageTransfers <> 0) then continue;
+            DiscardIOCompletions(ctx);
+            if fd_table_has_async(PFDTable(ctx^.FDTable)) then continue;
             { Never reap the idle process }
             if ctx^.ProcessID = 0 then continue;
             { Notify parent (if it exists) that a child has exited }
@@ -635,7 +637,6 @@ begin
                 if parent <> nil then
                     sendMessage(parent^.ProcessID, smChildExited, void(ctx^.ProcessID));
             end;
-            DiscardOpenCompletions(ctx);
             FinishProcessCallback(ctx^.WatchQueue);
             { Clean up file descriptors }
             if ctx^.FDTable <> nil then begin

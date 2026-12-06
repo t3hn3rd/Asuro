@@ -119,7 +119,9 @@ The latest x86 complex test-only kernel passed 2,797 assertions across 43 units 
 
 The debug kernel booted from an AHCI-attached ISO, mounted the registry and DNS service, and opened two Files windows. Navigating one window to `/cfg` and closing it left the other window displaying `/`.
 
-FAT32 and ext2 report whether open created a directory entry. VFS publishes creation after the entry commits. Reopening an existing name produces no creation event. FAT32 serializes insertions per volume. Synchronous opens wait for directory I/O and asynchronous disk opens perform that work on the VFS open worker.
+The persistent `vfs.io` service runs disk opens, asynchronous listings and deletions, and asynchronous disk reads or writes with only a synchronous provider hook. Requests share one FIFO across volumes. The requesting process receives its output and callback through the scheduler. Keep buffers and output pointers valid until completion. Native asynchronous transfers still use the provider directly.
+
+FAT32 and ext2 report whether open created a directory entry. VFS publishes creation after the entry commits. Reopening an existing name produces no creation event. FAT32 serializes insertions per volume. Synchronous opens wait for directory I/O and asynchronous disk opens perform that work on the VFS I/O service.
 
 
 The scheduled mixed-wait test mounts an instrumented IPC provider. Two processes open the same inbox, each with a directory watch at index 0 and its file at index 1. One notification wakes both. Closing the first open during the next wait returns `eIOCancelled` at index 1; the other reader subsequently receives revision 2 at index 1. The provider counted two file opens, two directory opens, three reads and zero path-based size lookups.
@@ -142,4 +144,3 @@ The subsequent x86 complex suite passed 2,803 assertions across 43 units. The op
 On successful deletion, the directory entry disappears immediately. Every existing open of that file, including the handle passed to `DeleteItem`, remains usable until its owner calls `CloseFile`. Closing one handle leaves the others usable. The filesystem may reclaim the contents once the last link and the last open reference are gone.
 
 Verify with two independent opens. Delete through the first, check that a fresh open by name fails, then create a replacement at the same path. Write through one old handle and read through the other. Close each old handle in turn and verify that the replacement's contents and directory entry survive both closes.
-

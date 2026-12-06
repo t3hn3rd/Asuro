@@ -29,7 +29,7 @@ procedure GetDirectoryListingAsync(Path : pchar; ResultMap : PPHashMap; Callback
 implementation
 
 uses
-    driver.storage.vfs.cache, proc.mgr, proc.types, driver.storage.vfs.namespace, core.ds.lists, core.util, core.strings, memory.heap, debug.tracer, arch.x86.util;
+    driver.storage.vfs.cache, svc.vfs, driver.storage.vfs.namespace, core.ds.lists, core.util, core.strings, memory.heap, debug.tracer, arch.x86.util;
 
 procedure FreeDirectoryListing(map : PHashMap);
 var
@@ -206,10 +206,10 @@ end;
 
 type
     TVFSDirAsyncCtx = record
+        Request      : TVFSRequest;
+        Map          : PHashMap;
         Path         : pchar;     { absolute path to list (freed by completion) }
         ResultMap    : PPHashMap;  { caller's pointer — written before callback }
-        UserCallback : TIOCallback;
-        UserData     : pointer;
     end;
     PVFSDirAsyncCtx = ^TVFSDirAsyncCtx;
 
@@ -224,37 +224,29 @@ begin
     GetDirectoryListingFrom := GetDirectoryListing(AbsPath);
     kfree(void(AbsPath));
 end;
-procedure vfs_dirlist_worker(pctx : proc.types.PProcessContext);
-var
-    ctx  : PVFSDirAsyncCtx;
-    map  : PHashMap;
+function RunListing(request : PVFSRequest) : TError;
+var ctx : PVFSDirAsyncCtx;
 begin
-    ctx := PVFSDirAsyncCtx(pctx^.Local);
-    if ctx = nil then begin
-        proc.mgr.proc_exit(1);
-        exit;
-    end;
-
-    { GetDirectoryListing is sync and may block on disk I/O — safe in a
-      dedicated worker process. The result is a caller-owned snapshot. }
-    map := GetDirectoryListing(ctx^.Path);
-    ctx^.ResultMap^ := map;
-
-    if ctx^.Path <> nil then kfree(void(ctx^.Path));
-    if ctx^.UserCallback <> nil then begin
-        if map <> nil then
-            ctx^.UserCallback(eNone, ctx^.UserData)
-        else
-            ctx^.UserCallback(eInvalidPath, ctx^.UserData);
-    end;
-    kfree(void(ctx));
-    proc.mgr.proc_exit(0);
+    ctx := PVFSDirAsyncCtx(request);
+    ctx^.Map := GetDirectoryListing(ctx^.Path);
+    if ctx^.Map = nil then exit(eInvalidPath);
+    RunListing := eNone;
 end;
+
+procedure FinishListing(request : PVFSRequest; deliver : boolean);
+var ctx : PVFSDirAsyncCtx;
+begin
+    ctx := PVFSDirAsyncCtx(request);
+    if deliver then ctx^.ResultMap^ := ctx^.Map
+    else FreeDirectoryListing(ctx^.Map);
+    kfree(void(ctx^.Path));
+end;
+
 procedure GetDirectoryListingAsync(Path : pchar; ResultMap : PPHashMap; Callback : TIOCallback; CallbackData : pointer);
 var
     ctx     : PVFSDirAsyncCtx;
     absPath : pchar;
-    worker  : proc.types.PProcessContext;
+    status  : TError;
 begin
     debug.tracer.push_trace('driver.storage.vfs.GetDirectoryListingAsync.enter');
     if ResultMap <> nil then ResultMap^ := nil;
@@ -266,6 +258,10 @@ begin
 
     absPath := MakeAbsolutePath(Path);
 
+    if absPath = nil then begin
+        if Assigned(Callback) then Callback(eOutOfMemory, CallbackData);
+        exit;
+    end;
     ctx := PVFSDirAsyncCtx(kalloc(sizeof(TVFSDirAsyncCtx)));
     if ctx = nil then begin
         if absPath <> nil then
@@ -276,16 +272,15 @@ begin
     memset(uint32(ctx), 0, sizeof(TVFSDirAsyncCtx));
     ctx^.Path         := absPath;
     ctx^.ResultMap    := ResultMap;
-    ctx^.UserCallback := Callback;
-    ctx^.UserData     := CallbackData;
-
-    worker := proc.mgr.create('vfs.dirls', @vfs_dirlist_worker, void(ctx), 1);
-    if worker = nil then begin
-        if ctx^.Path <> nil then
-            kfree(void(ctx^.Path));
+    ctx^.Request.Run := @RunListing;
+    ctx^.Request.Finish := @FinishListing;
+    ctx^.Request.Callback := Callback;
+    ctx^.Request.Data := CallbackData;
+    status := QueueIO(@ctx^.Request);
+    if status <> eNone then begin
+        kfree(void(ctx^.Path));
         kfree(void(ctx));
-        if Callback <> nil then Callback(eOutOfMemory, CallbackData);
-        exit;
+        if Assigned(Callback) then Callback(status, CallbackData);
     end;
     debug.tracer.push_trace('driver.storage.vfs.GetDirectoryListingAsync.exit');
 end;

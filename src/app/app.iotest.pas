@@ -42,7 +42,6 @@ type
         Done      : uint32;
         Error     : TError;
         BytesDone : uint32;
-        Process   : proc.types.PProcessContext;
     end;
     PIOTSyncWaitCtx = ^TIOTSyncWaitCtx;
 
@@ -176,8 +175,6 @@ var
 begin
     ctx := PIOTSyncWaitCtx(userdata);
     if ctx = nil then exit;
-    if ctx^.Process <> nil then
-        ctx^.Process^.State := psReady;
     ctx^.Error := error;
     puint32(@ctx^.Done)^ := 1;
 end;
@@ -239,21 +236,12 @@ begin
     waitForIOTask := false;
     startT := currentTicks;
 
-    asm pushf; cli end;
-    if puint32(@wait.Done)^ = 0 then begin
-        if proc.mgr.CurrentProcess <> nil then
-            proc.mgr.CurrentProcess^.State := psAwaiting;
-    end;
-    asm popf end;
-
-    while puint32(@wait.Done)^ = 0 do begin
-        if (timeoutTicks > 0) and ((currentTicks - startT) >= timeoutTicks) then begin
-            err := eIOTimeout;
-            if proc.mgr.CurrentProcess <> nil then
-                proc.mgr.CurrentProcess^.State := psReady;
-            exit;
-        end;
-        asm hlt end;
+    { Owner-delivered callbacks run when this process is scheduled. Keep the
+      stack result and transfer buffer live until the provider releases them. }
+    while puint32(@wait.Done)^ = 0 do asm hlt end;
+    if (timeoutTicks > 0) and ((currentTicks - startT) >= timeoutTicks) then begin
+        err := eIOTimeout;
+        exit;
     end;
 
     err := wait.Error;
@@ -268,7 +256,6 @@ begin
     writeFileWithError := 0;
     memset(uint32(@wait), 0, sizeof(TIOTSyncWaitCtx));
     wait.Error := eUnknown;
-    wait.Process := proc.mgr.CurrentProcess;
 
     driver.storage.vfs.WriteFileAsync(fileHandle, position, buffer, length,
         @wait.BytesDone, @iot_sync_complete, @wait);
@@ -284,7 +271,6 @@ begin
     readFileWithError := 0;
     memset(uint32(@wait), 0, sizeof(TIOTSyncWaitCtx));
     wait.Error := eUnknown;
-    wait.Process := proc.mgr.CurrentProcess;
 
     driver.storage.vfs.ReadFileAsync(fileHandle, position, buffer, length,
         @wait.BytesDone, @iot_sync_complete, @wait);
@@ -295,28 +281,10 @@ end;
 function deleteFileWithTimeout(path : pchar; var err : TError; timeoutTicks : uint32) : boolean;
 var
     wait   : TIOTSyncWaitCtx;
-    startT : uint32;
 begin
-    deleteFileWithTimeout := false;
-    memset(uint32(@wait), 0, sizeof(TIOTSyncWaitCtx));
-    wait.Error := eUnknown;
-    wait.Process := proc.mgr.CurrentProcess;
-    startT := currentTicks;
-
-    driver.storage.vfs.DeleteItemAsync(path, itFile, @err, @iot_sync_complete, @wait);
-
-    while puint32(@wait.Done)^ = 0 do begin
-        if (currentTicks - startT) >= timeoutTicks then begin
-            err := eIOTimeout;
-            if proc.mgr.CurrentProcess <> nil then
-                proc.mgr.CurrentProcess^.State := psReady;
-            exit;
-        end;
-        asm hlt end;
-    end;
-
-    err := wait.Error;
-    deleteFileWithTimeout := wait.Error = eNone;
+    memset(uint32(@wait), 0, sizeof(wait));
+    driver.storage.vfs.DeleteItemAsync(path, itFile, nil, @iot_sync_complete, @wait);
+    deleteFileWithTimeout := waitForIOTask(wait, timeoutTicks, err);
 end;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);

@@ -592,7 +592,7 @@ begin
             end;
             for i := 0 to bound - 1 do InsertChangeWait(@waits[i]);
             if process^.CallbackReturnESP = 0 then process^.AwaitingChange := true;
-            if (Assigned(process^.OpenCompletion) or Assigned(process^.ResumeCallback)) and
+            if (Assigned(process^.IOCompletion) or Assigned(process^.ResumeCallback)) and
                (process^.CallbackReturnESP = 0) and (process^.PendingStorageTransfers = 0) then begin
                 UnlockChangeWaits(flags);
                 proc_yield;

@@ -112,9 +112,9 @@ type
         PendingStorageTransfers : uint32;
         { A pending process callback resumes on its own stack after IRQ return. }
         AwaitingChange : Boolean;
-        OpenCompletion : TProcessEntryPoint;
-        OpenHead, OpenTail : pointer;
-        OpeningFiles : uint32;
+        IOCompletion : TProcessEntryPoint;
+        IOHead, IOTail : pointer;
+        PendingIORequests : uint32;
         ResumeCallback : TProcessEntryPoint;
         CallbackStack : void;
         WatchQueue : void;

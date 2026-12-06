@@ -27,7 +27,7 @@ procedure VFS_OnMutation(event : TVFSWatchEvent; path, previousPath : pchar; vol
 implementation
 
 uses driver.storage.vfs.namespace, driver.storage.vfs.cache, driver.storage.vfs.watch,
-    core.util, core.strings, memory.heap, proc.types, proc.mgr, debug.tracer;
+    core.util, core.strings, memory.heap, svc.vfs, debug.tracer;
 
 procedure VFS_OnMutation(event : TVFSWatchEvent; path, previousPath : pchar; vol : PStorage_Volume);
 var absolute, normalized : pchar;
@@ -168,34 +168,25 @@ end;
 
 type
     TVFSPathAsyncCtx = record
+        Request      : TVFSRequest;
         Path         : pchar;
-        ErrorPtr     : PError;
+
         Kind         : TVFSItemType;
-        UserCallback : TIOCallback;
-        UserData     : pointer;
     end;
     PVFSPathAsyncCtx = ^TVFSPathAsyncCtx;
 
-procedure vfs_pathop_worker(pctx : proc.types.PProcessContext);
-var
-    ctx : PVFSPathAsyncCtx;
-    err : TError;
+function RunDelete(request : PVFSRequest) : TError;
+var ctx : PVFSPathAsyncCtx;
 begin
-    ctx := PVFSPathAsyncCtx(pctx^.Local);
-    if ctx = nil then begin
-        proc.mgr.proc_exit(1);
-        exit;
-    end;
-
-    err := DeleteItem(ctx^.Path, ctx^.Kind, ctx^.ErrorPtr);
-
-    if ctx^.UserCallback <> nil then
-        ctx^.UserCallback(err, ctx^.UserData);
-    if ctx^.Path <> nil then
-        kfree(void(ctx^.Path));
-    kfree(void(ctx));
-    proc.mgr.proc_exit(0);
+    ctx := PVFSPathAsyncCtx(request);
+    RunDelete := DeleteItem(ctx^.Path, ctx^.Kind, nil);
 end;
+
+procedure FinishDelete(request : PVFSRequest; deliver : boolean);
+begin
+    kfree(void(PVFSPathAsyncCtx(request)^.Path));
+end;
+
 procedure CompletePathOperation(Error : PError; ResultCode : TError;
                                 Callback : TIOCallback; CallbackData : pointer);
 begin
@@ -206,7 +197,7 @@ end;
 procedure DeleteItemAsync(Path : pchar; Kind : TVFSItemType; Error : PError; Callback : TIOCallback; CallbackData : pointer);
 var
     ctx : PVFSPathAsyncCtx;
-    worker : proc.types.PProcessContext;
+    status : TError;
 begin
     if Error <> nil then Error^ := eUnknown;
     if (Path = nil) or not (Kind in [itFile, itDirectory]) then begin
@@ -219,22 +210,23 @@ begin
         exit;
     end;
     memset(uint32(ctx), 0, sizeof(TVFSPathAsyncCtx));
-    ctx^.Path := stringCopy(Path);
+    ctx^.Path := MakeAbsolutePath(Path);
     if ctx^.Path = nil then begin
         kfree(void(ctx));
         CompletePathOperation(Error, eOutOfMemory, Callback, CallbackData);
         exit;
     end;
-    ctx^.ErrorPtr := Error;
+    ctx^.Request.ErrorOut := Error;
     ctx^.Kind := Kind;
-    ctx^.UserCallback := Callback;
-    ctx^.UserData := CallbackData;
-    worker := proc.mgr.create('vfs.delete', @vfs_pathop_worker, void(ctx), 1);
-    { A published worker owns ctx and may already have freed it. }
-    if worker = nil then begin
+    ctx^.Request.Run := @RunDelete;
+    ctx^.Request.Finish := @FinishDelete;
+    ctx^.Request.Callback := Callback;
+    ctx^.Request.Data := CallbackData;
+    status := QueueIO(@ctx^.Request);
+    if status <> eNone then begin
         kfree(void(ctx^.Path));
         kfree(void(ctx));
-        CompletePathOperation(Error, eOutOfMemory, Callback, CallbackData);
+        CompletePathOperation(Error, status, Callback, CallbackData);
     end;
 end;
 

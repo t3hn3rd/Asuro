@@ -42,8 +42,8 @@ implementation
 procedure dispatchProcessCallback;
 var callback : TProcessEntryPoint;
 begin
-    if Assigned(CurrentProcess^.OpenCompletion) then
-        callback := CurrentProcess^.OpenCompletion
+    if Assigned(CurrentProcess^.IOCompletion) then
+        callback := CurrentProcess^.IOCompletion
     else begin
         callback := CurrentProcess^.ResumeCallback;
         CurrentProcess^.ResumeCallback := nil;
@@ -116,7 +116,7 @@ const
 var frame : uint32;
 begin
     resumeStack := ctx^.SavedESP;
-    if (not Assigned(ctx^.ResumeCallback) and not Assigned(ctx^.OpenCompletion)) or (ctx^.CallbackStack = nil) or
+    if (not Assigned(ctx^.ResumeCallback) and not Assigned(ctx^.IOCompletion)) or (ctx^.CallbackStack = nil) or
        (ctx^.CallbackReturnESP <> 0) or (ctx^.PendingStorageTransfers <> 0) or
        (ctx^.State <> psRunning) or (ctx^.PendingMsg in [smKill, smTerminate]) then exit;
     frame := uint32(ctx^.CallbackStack) + PROCESS_STACK_SIZE - frameSize;

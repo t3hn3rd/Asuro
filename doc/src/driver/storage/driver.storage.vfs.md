@@ -8,7 +8,11 @@ Applications use `driver.storage.vfs` for file I/O, paths, directory listings an
 
 `ReadFile(handle, position, buffer, length, transferred)` and `WriteFile(handle, position, buffer, length, transferred)` return a status and a byte count. The four-argument overloads return only the byte count. Use `FileSizeFromHandle` to query an existing open. Release it with `CloseFile`.
 
-Disk-backed OpenFileAsync requests share a persistent FIFO. Submission reserves a descriptor in the caller; the provider runs in vfs.open. Keep the handle output, optional error output and callback argument alive until completion. The handle is zero while pending. The scheduler delivers completion when the owner can run, and the callback can immediately use the handle. ISO9660 and FlatFS use the same queue for their file-size lookup. RAMFS performs its in-memory lookup inline. Device nodes and device-less services also complete inline, preserving caller identity for process-owned endpoints.
+The persistent `vfs.io` service runs disk opens, asynchronous listings and deletions, and asynchronous disk reads or writes with only a synchronous provider hook. The service queues a `TVFSRequest` for each operation. Requests share one FIFO across volumes. The requesting process receives its output and callback through the scheduler. Keep buffers and output pointers valid until completion. Native asynchronous transfers still use the provider directly.
+
+`IOTEST` stays runnable while waiting for the scheduler to deliver a completion. It reports a missed deadline after the operation releases the test buffer. Its deadline does not cancel provider I/O.
+
+Disk-backed OpenFileAsync requests share a persistent FIFO. Submission reserves a descriptor in the caller; the provider runs in vfs.io. Keep the handle output, optional error output and callback argument alive until completion. The handle is zero while pending. The scheduler delivers completion when the owner can run, and the callback can immediately use the handle. ISO9660 and FlatFS use the same queue for their file-size lookup. RAMFS performs its in-memory lookup inline. Device nodes and device-less services also complete inline, preserving caller identity for process-owned endpoints.
 
 ## Paths and directory contents
 
@@ -34,7 +38,7 @@ ready input before waiting again.
 
 For detailed callbacks, `WatchDirectory(path, scope, callback, callbackData, handle)` returns a `TError`. The callback receives the event, the affected path, the previous path for a rename, and the caller's optional context. Paths are valid during the callback. The shorthand `WatchDirectory(path, callback, callbackData)` watches direct children and returns zero on failure. Use `csSubtree` to include descendants. Directory providers that only publish revisions reject detailed subscriptions.
 
-FAT32 and ext2 report whether open created a directory entry. VFS publishes creation after the entry commits. Reopening an existing name produces no creation event. FAT32 serializes insertions per volume. Synchronous opens wait for directory I/O and asynchronous disk opens perform that work on the VFS open worker.
+FAT32 and ext2 report whether open created a directory entry. VFS publishes creation after the entry commits. Reopening an existing name produces no creation event. FAT32 serializes insertions per volume. Synchronous opens wait for directory I/O and asynchronous disk opens perform that work on the VFS I/O service.
 
 Each process has a lazy queue of 16 detailed events. Overflow discards pending detail for the affected watch and schedules `weRescan`. The timer scheduler resumes the owner on a callback stack. Disk I/O completion takes precedence. Unwatching discards pending work, and process reaping releases registrations, queued paths and callback stack storage. A rename carries the new path and previous path. The watch follows a renamed directory. Removal of its target and volume detachment invalidate its handle.
 

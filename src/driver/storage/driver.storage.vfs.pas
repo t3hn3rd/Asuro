@@ -427,7 +427,6 @@ end;
 
 initialization
     boot.mgr.registerBoot('driver.storage.vfs', @init, 'Virtual File System', BOOT_MGR_BARRIER_STORAGE);
-    boot.mgr.registerBoot('driver.storage.vfs.open', @StartOpenWorker, 'VFS open queue', 'proc.mgr');
     boot.mgr.registerBoot('driver.storage.vol.mount', @auto_mount_volumes, 'Mount Storage Volumes', BOOT_MGR_BARRIER_LATE);
 
 end.

@@ -19,8 +19,6 @@ interface
 
 uses proc.types, driver.storage.types, driver.storage.vfs.types, driver.storage.fdtable;
 
-procedure StartOpenWorker;
-procedure DiscardOpenCompletions(owner : PProcessContext);
 function PinVolumeHandle(fd : PFileDescriptor) : TError;
 
 function OpenVolumeFile(fd : PFileDescriptor; mode : TOpenMode) : TError;
@@ -41,7 +39,7 @@ procedure OpenFileAsync(Filename : pchar; OpenMode : TOpenMode; var OutHandle : 
 
 implementation
 
-uses driver.storage.vfs.items, driver.storage.vfs.cache, arch.x86.util, driver.storage.vfs.namespace, proc.mgr, core.util, memory.heap, core.strings, debug.tracer, io.syslog;
+uses svc.vfs, driver.storage.vfs.items, driver.storage.vfs.cache, arch.x86.util, driver.storage.vfs.namespace, proc.mgr, core.util, memory.heap, core.strings, debug.tracer, io.syslog;
 
 type
     TVFSWriteAsyncCtx = record
@@ -268,6 +266,10 @@ end;
 
 { One blocking bridge for both directions. The async callback owns completion;
   check Done with interrupts masked before parking to avoid a lost wakeup. }
+procedure StartRead(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesRead : puint32; Callback : TIOCallback; CallbackData : pointer; queueFallback : boolean); forward;
+
+procedure StartWrite(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesWritten : puint32; Callback : TIOCallback; CallbackData : pointer; queueFallback : boolean); forward;
+
 function TransferFileSync(FileHandle : TFileHandle; Position : uint32;
                           Buffer : puint8; Length : uint32; Writing : boolean; var transferred : uint32) : TError;
 var
@@ -290,9 +292,9 @@ begin
         end;
     end;
     if Writing then
-        WriteFileAsync(FileHandle, Position, Buffer, Length, @wait.BytesDone, @vfs_sync_complete, @wait)
+        StartWrite(FileHandle, Position, Buffer, Length, @wait.BytesDone, @vfs_sync_complete, @wait, false)
     else
-        ReadFileAsync(FileHandle, Position, Buffer, Length, @wait.BytesDone, @vfs_sync_complete, @wait);
+        StartRead(FileHandle, Position, Buffer, Length, @wait.BytesDone, @vfs_sync_complete, @wait, false);
 
     flags := SaveAndDisableInterrupts;
     if puint32(@wait.Done)^ = 0 then
@@ -362,7 +364,83 @@ end;
 { WriteFileAsync — set up a write and return immediately.
   Callers must keep Buffer alive until Callback fires.
   BytesWritten may be nil; when provided it is filled before Callback. }
-procedure WriteFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesWritten : puint32; Callback : TIOCallback; CallbackData : pointer);
+type
+    PTransferJob = ^TTransferJob;
+    TTransferJob = record
+        Request : TVFSRequest;
+        FD : PFileDescriptor;
+        Buffer : puint8;
+        Position, Length, Transferred : uint32;
+        BytesOut : puint32;
+        Writing : boolean;
+    end;
+
+function TransferAtOffset(fd : PFileDescriptor; writing : boolean; position : uint32;
+    buffer : puint8; length : uint32) : uint32;
+var volume : PStorage_Volume;
+    count : uint32;
+begin
+    volume := fd^.Volume;
+    if writing then begin
+        count := volume^.filesystem^.writeOffsetCallback(volume, fd^.Directory, fd^.FileName,
+            position, puint32(buffer), length, fd^.FSPrivate);
+        if count > 0 then begin
+            if position + count > fd^.DataSize then fd^.DataSize := position + count;
+            PublishFileEvent(fd, weModified);
+        end;
+    end else
+        count := volume^.filesystem^.readOffsetCallback(volume, fd^.Directory, fd^.FileName,
+            position, puint32(buffer), length, fd^.FSPrivate);
+    TransferAtOffset := count;
+end;
+
+function RunTransfer(request : PVFSRequest) : TError;
+var job : PTransferJob;
+begin
+    job := PTransferJob(request);
+    if not VolumeCanDispatch(job^.FD^.Volume) then exit(eDeviceRemoved);
+    job^.Transferred := TransferAtOffset(job^.FD, job^.Writing, job^.Position, job^.Buffer, job^.Length);
+    RunTransfer := eNone;
+end;
+
+procedure FinishTransfer(request : PVFSRequest; deliver : boolean);
+var job : PTransferJob;
+begin
+    job := PTransferJob(request);
+    fd_end_async(job^.FD);
+    if deliver and (job^.BytesOut <> nil) then job^.BytesOut^ := job^.Transferred;
+end;
+
+{ Consumes the descriptor pin taken by the caller. }
+procedure QueueTransfer(fd : PFileDescriptor; writing : boolean; position, length : uint32;
+    buffer : puint8; bytesOut : puint32; callback : TIOCallback; data : pointer);
+var job : PTransferJob;
+    status : TError;
+begin
+    status := eOutOfMemory;
+    job := PTransferJob(kalloc(sizeof(TTransferJob)));
+    if job <> nil then begin
+        job^.FD := fd;
+        job^.Writing := writing;
+        job^.Position := position;
+        job^.Length := length;
+        job^.Transferred := 0;
+        job^.Buffer := buffer;
+        job^.BytesOut := bytesOut;
+        job^.Request.Run := @RunTransfer;
+        job^.Request.Finish := @FinishTransfer;
+        job^.Request.ErrorOut := nil;
+        job^.Request.Callback := callback;
+        job^.Request.Data := data;
+        status := QueueIO(@job^.Request);
+        if status = eNone then exit;
+        kfree(void(job));
+    end;
+    fd_end_async(fd);
+    if Assigned(callback) then callback(status, data);
+end;
+
+procedure StartWrite(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesWritten : puint32; Callback : TIOCallback; CallbackData : pointer; queueFallback : boolean);
 var
     fd       : PFileDescriptor;
     vol      : PStorage_Volume;
@@ -440,14 +518,11 @@ begin
             if Callback <> nil then Callback(status, CallbackData);
             exit;
         end;
-        padSize := vol^.filesystem^.writeOffsetCallback(
-            vol, fd^.Directory, fd^.FileName,
-            Position, puint32(Buffer), Length, fd^.FSPrivate);
-        if padSize > 0 then PublishFileEvent(fd, weModified);
-        if padSize > 0 then begin
-            if Position + padSize > fd^.DataSize then
-                fd^.DataSize := Position + padSize;
+        if queueFallback and (vol^.device <> nil) then begin
+            QueueTransfer(fd, true, Position, Length, Buffer, BytesWritten, Callback, CallbackData);
+            exit;
         end;
+        padSize := TransferAtOffset(fd, true, Position, Buffer, Length);
         fd_end_async(fd);
         if BytesWritten <> nil then BytesWritten^ := padSize;
         if Callback <> nil then Callback(eNone, CallbackData);
@@ -461,148 +536,58 @@ end;
 type
     POpenJob = ^TOpenJob;
     TOpenJob = record
-        Next : POpenJob;
-        Owner : PProcessContext;
+        Request : TVFSRequest;
         FD : PFileDescriptor;
         Slot : TFileHandle;
         Mode : TOpenMode;
-        Status : TError;
         HandleOut : ^TFileHandle;
-        ErrorOut : PError;
-        Callback : TIOCallback;
-        Data : pointer;
     end;
 
-var
-    openWorker : PProcessContext;
-    openHead, openTail : POpenJob;
-    workerIdle : boolean;
-
-function PopCompletion(owner : PProcessContext) : POpenJob;
-var flags : uint32;
-    job : POpenJob;
-begin
-    flags := SaveAndDisableInterrupts;
-    job := POpenJob(owner^.OpenHead);
-    if job <> nil then owner^.OpenHead := job^.Next;
-    if owner^.OpenHead = nil then begin
-        owner^.OpenTail := nil;
-        owner^.OpenCompletion := nil;
-    end;
-    RestoreInterrupts(flags);
-    PopCompletion := job;
-end;
-
-procedure DiscardOpenCompletions(owner : PProcessContext);
+function RunOpen(request : PVFSRequest) : TError;
 var job : POpenJob;
 begin
-    repeat
-        job := PopCompletion(owner);
-        if job = nil then exit;
-        fd_finish_open(PFDTable(owner^.FDTable), job^.Slot, false);
-        kfree(void(job));
-    until false;
+    job := POpenJob(request);
+    RunOpen := OpenVolumeFile(job^.FD, job^.Mode);
 end;
 
-procedure DeliverOpen(owner : PProcessContext);
+procedure FinishOpen(request : PVFSRequest; deliver : boolean);
 var job : POpenJob;
-    callback : TIOCallback;
-    status : TError;
-    data : pointer;
+    success : boolean;
 begin
-    job := PopCompletion(owner);
-    if job = nil then exit;
-    status := job^.Status;
-    fd_finish_open(PFDTable(owner^.FDTable), job^.Slot, status = eNone);
-    if status = eNone then job^.HandleOut^ := job^.Slot;
-    if job^.ErrorOut <> nil then job^.ErrorOut^ := status;
-    callback := job^.Callback;
-    data := job^.Data;
-    kfree(void(job));
-    if Assigned(callback) then callback(status, data);
-end;
-
-procedure OpenLoop(self : PProcessContext);
-var flags : uint32;
-    job : POpenJob;
-    owner : PProcessContext;
-begin
-    while true do begin
-        flags := SaveAndDisableInterrupts;
-        job := openHead;
-        if job = nil then begin
-            workerIdle := true;
-            self^.State := psAwaiting;
-        end else begin
-            openHead := job^.Next;
-            if openHead = nil then openTail := nil;
-            job^.Next := nil;
-        end;
-        RestoreInterrupts(flags);
-        if job = nil then begin
-            proc_yield;
-            continue;
-        end;
-        owner := job^.Owner;
-        if owner^.State in [psFinished, psError] then job^.Status := eIOCancelled
-        else job^.Status := OpenVolumeFile(job^.FD, job^.Mode);
-        flags := SaveAndDisableInterrupts;
-        if owner^.OpenTail = nil then owner^.OpenHead := job
-        else POpenJob(owner^.OpenTail)^.Next := job;
-        owner^.OpenTail := job;
-        owner^.OpenCompletion := @DeliverOpen;
-        dec(owner^.OpeningFiles);
-        WakeForCallback(owner);
-        RestoreInterrupts(flags);
-    end;
-end;
-
-procedure StartOpenWorker;
-begin
-    openWorker := proc.mgr.create('vfs.open', @OpenLoop, nil, 1);
+    job := POpenJob(request);
+    success := deliver and (request^.Status = eNone);
+    fd_finish_open(PFDTable(request^.Owner^.FDTable), job^.Slot, success);
+    if success then job^.HandleOut^ := job^.Slot;
 end;
 
 procedure OpenFileAsync(Filename : pchar; OpenMode : TOpenMode; var OutHandle : TFileHandle; Error : PError; Callback : TIOCallback; CallbackData : pointer);
-var owner : PProcessContext;
-    table : PFDTable;
-    slot, flags : uint32;
+var table : PFDTable;
+    slot : uint32;
     fd : PFileDescriptor;
     job : POpenJob;
     status : TError;
 begin
     OutHandle := 0;
-    owner := CurrentProcess;
     table := currentFDTable;
     status := PrepareOpen(Filename, OpenMode, table, slot, fd);
     if (status = eNone) and (fd^.Volume <> nil) then begin
         if fd^.Volume^.device = nil then status := OpenVolumeFile(fd, OpenMode)
-        else if openWorker = nil then status := eDeviceNotReady
         else begin
-            if owner^.CallbackStack = nil then owner^.CallbackStack := kalloc(PROCESS_STACK_SIZE);
-            if owner^.CallbackStack = nil then status := eOutOfMemory
+            job := POpenJob(kalloc(sizeof(TOpenJob)));
+            if job = nil then status := eOutOfMemory
             else begin
-                job := POpenJob(kalloc(sizeof(TOpenJob)));
-                if job = nil then status := eOutOfMemory
-                else begin
-                    job^.Owner := owner;
-                    job^.FD := fd;
-                    job^.Slot := slot;
-                    job^.Mode := OpenMode;
-                    job^.HandleOut := @OutHandle;
-                    job^.ErrorOut := Error;
-                    job^.Callback := Callback;
-                    job^.Data := CallbackData;
-                    flags := SaveAndDisableInterrupts;
-                    inc(owner^.OpeningFiles);
-                    if openTail = nil then openHead := job else openTail^.Next := job;
-                    openTail := job;
-                    if workerIdle then begin
-                        workerIdle := false;
-                        openWorker^.State := psReady;
-                    end;
-                    RestoreInterrupts(flags);
-                    exit;
-                end;
+                job^.FD := fd;
+                job^.Slot := slot;
+                job^.Mode := OpenMode;
+                job^.HandleOut := @OutHandle;
+                job^.Request.Run := @RunOpen;
+                job^.Request.Finish := @FinishOpen;
+                job^.Request.ErrorOut := Error;
+                job^.Request.Callback := Callback;
+                job^.Request.Data := CallbackData;
+                status := QueueIO(@job^.Request);
+                if status = eNone then exit;
+                kfree(void(job));
             end;
         end;
     end;
@@ -653,7 +638,7 @@ end;
 
 { ===================== Async Read ========================================== }
 
-procedure ReadFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesRead : puint32; Callback : TIOCallback; CallbackData : pointer);
+procedure StartRead(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesRead : puint32; Callback : TIOCallback; CallbackData : pointer; queueFallback : boolean);
 var
     fd       : PFileDescriptor;
     status   : TError;
@@ -742,16 +727,28 @@ begin
             Position, puint32(Buffer), copyLen, fd^.FSPrivate, @ctx^.BytesRead,
             @vfs_read_complete, ctx);
     end else begin
+        if queueFallback and (copyLen > 0) and (fd^.Volume^.device <> nil) then begin
+            QueueTransfer(fd, false, Position, copyLen, Buffer, BytesRead, Callback, CallbackData);
+            exit;
+        end;
         if copyLen > 0 then
-            copyLen := fd^.Volume^.filesystem^.readOffsetCallback(
-                fd^.Volume, fd^.Directory, fd^.FileName,
-                Position, puint32(Buffer), copyLen, fd^.FSPrivate);
+            copyLen := TransferAtOffset(fd, false, Position, Buffer, copyLen);
         fd_end_async(fd);
 
         if BytesRead <> nil then BytesRead^ := copyLen;
         if Callback <> nil then Callback(eNone, CallbackData);
     end;
     debug.tracer.push_trace('driver.storage.vfs.ReadFileAsync.exit');
+end;
+
+procedure ReadFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesRead : puint32; Callback : TIOCallback; CallbackData : pointer);
+begin
+    StartRead(FileHandle, Position, Buffer, Length, BytesRead, Callback, CallbackData, true);
+end;
+
+procedure WriteFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesWritten : puint32; Callback : TIOCallback; CallbackData : pointer);
+begin
+    StartWrite(FileHandle, Position, Buffer, Length, BytesWritten, Callback, CallbackData, true);
 end;
 
 end.
