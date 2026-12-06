@@ -732,6 +732,7 @@ var
   initialBytes : uint32;
 begin
   DL := PDList(kalloc(sizeof(TDList)));
+  if DL = nil then exit(nil);
   DL^.ElementSize := ElementSize;
   DL^.Count := 0;
 
@@ -748,6 +749,10 @@ begin
     initialBytes := ElementSize * 64;
 
   DL^.Data := kalloc(initialBytes);
+  if DL^.Data = nil then begin
+    kfree(void(DL));
+    exit(nil);
+  end;
   DL^.DataSize := initialBytes;
 
   DL_New := DL;
@@ -772,8 +777,10 @@ begin
     oldData := DList^.Data;
     oldSize := DList^.DataSize;
 
-    DList^.DataSize := DList^.DataSize * 2;
-    DList^.Data := kalloc(DList^.DataSize);
+    newElem := kalloc(oldSize * 2);
+    if newElem = nil then exit(nil);
+    DList^.DataSize := oldSize * 2;
+    DList^.Data := newElem;
     memset(uint32(DList^.Data), 0, DList^.DataSize);
 
     // Copy old data into the new buffer

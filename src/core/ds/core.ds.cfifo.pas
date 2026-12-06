@@ -144,12 +144,16 @@ end;
 function CFIFO_New(ElementSize : uint32; InitialCapacity : uint32) : PCFIFOQueue;
 begin
   CFIFO_New := PCFIFOQueue(kalloc(sizeof(TCFIFOQueue)));
+  if CFIFO_New = nil then exit;
   CFIFO_New^.ElementSize := ElementSize;
   CFIFO_New^.Capacity    := InitialCapacity;
   CFIFO_New^.Count       := 0;
   CFIFO_New^.Head        := 0;
   CFIFO_New^.Data        := kalloc(InitialCapacity * ElementSize);
-  memset(uint32(CFIFO_New^.Data), 0, InitialCapacity * ElementSize);
+  if CFIFO_New^.Data = nil then begin
+    kfree(void(CFIFO_New));
+    exit(nil);
+  end;
 end;
 
 procedure CFIFO_Enqueue(Queue : PCFIFOQueue; Data : void);
