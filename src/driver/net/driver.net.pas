@@ -41,6 +41,7 @@ procedure writeToLogLn(str : pchar);
 implementation
 
 uses  
+    driver.storage.vfs.types,
     core.ds.lists,
     core.strings,
     core.util,
@@ -578,7 +579,7 @@ begin
         if listed then PublishEvent(EVENT_ENDPOINT, 'net.adapters.changed');
         proc_sleep_ms(25);
     end;
-    DeleteDirectory(EVENT_ENDPOINT, nil);
+    DeleteItem(EVENT_ENDPOINT, itDirectory, nil);
 end;
 
 procedure init;

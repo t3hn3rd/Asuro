@@ -40,6 +40,7 @@ procedure ConfigurePorts(lowPort, highPort : uint16; backlog : uint8);
 implementation
 
 uses
+    driver.storage.vfs.types,
     debug.tracer,
     driver.net.util,
     memory.heap,

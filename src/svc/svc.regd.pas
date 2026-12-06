@@ -48,6 +48,7 @@ procedure UnitTest;
 implementation
 
 uses
+    driver.storage.vfs.types,
     boot.mgr,
     proc.mgr,
     proc.types,
@@ -134,14 +135,14 @@ end;
 
 procedure CollectVolume(key : PChar; data : void; unused : void);
 var
-    obj : PVFSObject;
+    obj : PVFSItem;
     volume : PStorage_Volume;
     source, current, previous : PSource;
     directory : PChar;
 begin
-    obj := PVFSObject(data);
+    obj := PVFSItem(data);
     if obj = nil then Exit;
-    if obj^.ObjectType <> otDRIVE then Exit;
+    if obj^.ItemType <> itDrive then Exit;
     volume := PStorage_Volume(obj^.Reference);
     if volume = nil then Exit;
     if (volume^.device = nil) or (volume^.filesystem = nil) then Exit;
@@ -1319,10 +1320,10 @@ end;
 function PromoteRecovery : TError;
 begin
     if PathValid(primarySavePath) = pvFile then begin
-        PromoteRecovery := DeleteFile(primarySavePath, nil);
+        PromoteRecovery := DeleteItem(primarySavePath, itFile, nil);
         if PromoteRecovery <> eNone then exit;
     end;
-    PromoteRecovery := RenameFile(recoverySavePath, 'asuro.db', nil);
+    PromoteRecovery := RenameItem(recoverySavePath, 'asuro.db', nil);
     if PromoteRecovery = eNone then recoveryPending := False;
 end;
 
@@ -1347,7 +1348,7 @@ begin
     stage := 'remove old recovery snapshot';
     path := recoverySavePath;
     if PathValid(recoverySavePath) = pvFile then begin
-        error := DeleteFile(recoverySavePath, nil);
+        error := DeleteItem(recoverySavePath, itFile, nil);
         if error <> eNone then exit(error);
     end;
     stage := 'open recovery snapshot';
@@ -1445,7 +1446,7 @@ begin
             end;
         end;
     end;
-    if not PublishDiscovery then DeleteDirectory(EVENT_ENDPOINT, nil);
+    if not PublishDiscovery then DeleteItem(EVENT_ENDPOINT, itDirectory, nil);
 end;
 
 procedure CompleteDiscovery;
@@ -1868,7 +1869,7 @@ begin
     CompleteDiscovery;
     savedVersion := 1;
     RegistryPump(ctx, control, savedVersion);
-    if ctx^.PendingMsg = smTerminate then DeleteDirectory(EVENT_ENDPOINT, nil);
+    if ctx^.PendingMsg = smTerminate then DeleteItem(EVENT_ENDPOINT, itDirectory, nil);
     CloseFile(control);
     if (ctx^.PendingMsg = smTerminate) and mounted and (writeSource <> nil) and
        not saveBlocked and (savedVersion <> Revision) then begin

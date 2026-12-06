@@ -12,6 +12,7 @@ unit app.inio;
 interface
 
 uses
+    driver.storage.vfs.types,
     io.syslog,
     memory.heap,
     driver.storage.types,
@@ -31,7 +32,7 @@ var
     absPath    : pchar;
     op         : pchar;
     fError     : driver.storage.types.TError;
-    fHandle    : driver.storage.vfs.TFileHandle;
+    fHandle    : TFileHandle;
     buf        : pchar;
     bytesRead  : uint32;
     content    : pchar;

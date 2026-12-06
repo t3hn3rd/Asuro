@@ -35,11 +35,11 @@ const
     MAX_FDS = 64;
 
 type
-    TChangeWaitClose = procedure(context : Pointer);
     PFileDescriptor = ^TFileDescriptor;
     TFileDescriptor = record
         InUse       : boolean;
         AsyncRefs   : uint32;      { in-flight async ops using this descriptor }
+        Mount       : pointer;
         Volume      : PStorage_Volume;
         Directory   : pchar;       { directory path within the volume }
         FileName    : pchar;       { filename within that directory }
@@ -50,16 +50,16 @@ type
         DeviceData  : pointer;     { opaque data passed to device callbacks }
         FSPrivate   : pointer;     { opaque FS-level per-file metadata (from openFileCallback) }
         FSCloseHook : pointer;     { procedure(pointer) — frees FSPrivate on close }
-        IsDirectory : Boolean;
-        Closing     : Boolean;
-        ChangeWait  : Pointer;
-        CloseWait   : TChangeWaitClose;
     end;
 
     PFDTable = ^TFDTable;
     TFDTable = record
+        Reserved : set of 0..MAX_FDS-1;
         Entries : array[0..MAX_FDS-1] of TFileDescriptor;
     end;
+    TFDClosingCallback = procedure(entry : PFileDescriptor);
+
+procedure fd_set_closing_callback(callback : TFDClosingCallback);
 
 { Allocate and zero-initialise a new FD table on the heap.
   Called once per process at creation time.
@@ -74,6 +74,10 @@ procedure fd_table_free(table : PFDTable);
   Returns 1-based handle (1..MAX_FDS) on success, 0 if table is full. }
 function  fd_alloc(table : PFDTable) : uint32;
 
+{ Reserve a number while the provider initializes a file. }
+function fd_reserve(table : PFDTable) : uint32;
+procedure fd_finish_open(table : PFDTable; handle : uint32; success : Boolean);
+
 { Get a pointer to the descriptor for a 1-based handle.
   Returns nil if handle is out of range or the slot is not in use. }
 function  fd_get(table : PFDTable; handle : uint32) : PFileDescriptor;
@@ -84,17 +88,31 @@ function  fd_has_async(entry : PFileDescriptor) : boolean;
 { Close a single file descriptor: free its buffers and core.strings,
   mark the slot as not-in-use.
   Returns true if the handle was valid and open, false otherwise. }
+function fd_close_status(table : PFDTable; handle : uint32) : TError;
 function  fd_close(table : PFDTable; handle : uint32) : boolean;
 
 { Close ALL open file descriptors in the table.
   Used during process cleanup. }
+function fd_table_has_async(table : PFDTable) : Boolean;
 procedure fd_close_all(table : PFDTable);
 
 { Close all file descriptors in the table that reference a specific volume.
   Called when a volume is removed to prevent dangling pointers. }
-procedure fd_close_for_volume(table : PFDTable; vol : PStorage_Volume);
+procedure fd_close_for_volume(table : PFDTable; vol : PStorage_Volume; mount : pointer);
+
+function currentFDTable : PFDTable;
 
 implementation
+
+uses proc.mgr;
+
+function currentFDTable : PFDTable;
+begin
+    currentFDTable := nil;
+    if proc.mgr.CurrentProcess <> nil then
+        currentFDTable := PFDTable(proc.mgr.CurrentProcess^.FDTable);
+end;
+
 
 function fd_table_new : PFDTable;
 var
@@ -109,30 +127,16 @@ end;
 type
     TFSPrivateClose = procedure(data : pointer);
 
-procedure fd_free_entry(entry : PFileDescriptor);
 var
-    flags : uint32;
-    canClose : Boolean;
+    closingCallback : TFDClosingCallback;
+
+procedure fd_set_closing_callback(callback : TFDClosingCallback);
 begin
-    if entry = nil then exit;
-    asm
-        pushfd
-        cli
-        pop flags
-    end;
-    canClose := entry^.InUse and not entry^.Closing;
-    if canClose then entry^.Closing := true;
-    asm
-        push flags
-        popfd
-    end;
-    if not canClose then exit;
+    closingCallback := callback;
+end;
 
-    if (entry^.ChangeWait <> nil) and (entry^.CloseWait <> nil) then
-        entry^.CloseWait(entry^.ChangeWait);
-    entry^.ChangeWait := nil;
-    entry^.CloseWait := nil;
-
+procedure releaseResources(entry : PFileDescriptor);
+begin
     { Free FS-level per-file metadata first }
     if (entry^.FSPrivate <> nil) and (entry^.FSCloseHook <> nil) then
         TFSPrivateClose(entry^.FSCloseHook)(entry^.FSPrivate);
@@ -156,14 +160,41 @@ begin
     entry^.DataSize := 0;
     entry^.DeviceOps := nil;
     entry^.DeviceData := nil;
-    entry^.IsDirectory := false;
+    entry^.Volume := nil;
+end;
+
+function fd_free_entry(table : PFDTable; index : uint32) : TError;
+var
+    flags : uint32;
+    entry : PFileDescriptor;
+begin
+    entry := @table^.Entries[index];
     asm
         pushfd
         cli
         pop flags
     end;
-    entry^.InUse := false;
-    entry^.Closing := false;
+    if not entry^.InUse then fd_free_entry := eInvalidHandle
+    else if entry^.AsyncRefs > 0 then fd_free_entry := eFileInUse
+    else begin
+        fd_free_entry := eNone;
+        Include(table^.Reserved, index);
+        entry^.InUse := false;
+        if Assigned(closingCallback) then closingCallback(entry);
+    end;
+    asm
+        push flags
+        popfd
+    end;
+    if fd_free_entry <> eNone then exit;
+
+    releaseResources(entry);
+    asm
+        pushfd
+        cli
+        pop flags
+    end;
+    Exclude(table^.Reserved, index);
     asm
         push flags
         popfd
@@ -184,11 +215,34 @@ begin
     fd_alloc := 0;
     if table = nil then exit;
     for i := 0 to MAX_FDS - 1 do begin
-        if not table^.Entries[i].InUse then begin
+        if not table^.Entries[i].InUse and not (i in table^.Reserved) then begin
             fd_alloc := i + 1;  { 1-based }
             exit;
         end;
     end;
+end;
+
+function fd_reserve(table : PFDTable) : uint32;
+var
+    flags : uint32; handle : uint32;
+begin
+    flags := SaveAndDisableInterrupts;
+    handle := fd_alloc(table);
+    if handle <> 0 then Include(table^.Reserved, handle - 1);
+    RestoreInterrupts(flags);
+    fd_reserve := handle;
+end;
+
+procedure fd_finish_open(table : PFDTable; handle : uint32; success : Boolean);
+var
+    flags : uint32; entry : PFileDescriptor;
+begin
+    entry := @table^.Entries[handle - 1];
+    if not success then releaseResources(entry);
+    flags := SaveAndDisableInterrupts;
+    entry^.InUse := success;
+    Exclude(table^.Reserved, handle - 1);
+    RestoreInterrupts(flags);
 end;
 
 function fd_get(table : PFDTable; handle : uint32) : PFileDescriptor;
@@ -196,29 +250,31 @@ begin
     fd_get := nil;
     if table = nil then exit;
     if (handle = 0) or (handle > MAX_FDS) then exit;
-    if not table^.Entries[handle - 1].InUse or table^.Entries[handle - 1].Closing then exit;
+    if not table^.Entries[handle - 1].InUse then exit;
     fd_get := @table^.Entries[handle - 1];
 end;
 
 function fd_begin_async(entry : PFileDescriptor) : boolean;
+var flags : uint32;
 begin
     fd_begin_async := false;
     if entry = nil then exit;
-    asm pushf; cli end;
-    if entry^.InUse and not entry^.Closing then begin
+    flags := SaveAndDisableInterrupts;
+    if entry^.InUse then begin
         entry^.AsyncRefs := entry^.AsyncRefs + 1;
         fd_begin_async := true;
     end;
-    asm popf end;
+    RestoreInterrupts(flags);
 end;
 
 procedure fd_end_async(entry : PFileDescriptor);
+var flags : uint32;
 begin
     if entry = nil then exit;
-    asm pushf; cli end;
+    flags := SaveAndDisableInterrupts;
     if entry^.AsyncRefs > 0 then
         entry^.AsyncRefs := entry^.AsyncRefs - 1;
-    asm popf end;
+    RestoreInterrupts(flags);
 end;
 
 function fd_has_async(entry : PFileDescriptor) : boolean;
@@ -228,14 +284,24 @@ begin
     fd_has_async := entry^.AsyncRefs > 0;
 end;
 
+function fd_close_status(table : PFDTable; handle : uint32) : TError;
+begin
+    if (table = nil) or (handle = 0) or (handle > MAX_FDS) then exit(eInvalidHandle);
+    fd_close_status := fd_free_entry(table, handle - 1);
+end;
+
 function fd_close(table : PFDTable; handle : uint32) : boolean;
 begin
-    fd_close := false;
+    fd_close := fd_close_status(table, handle) = eNone;
+end;
+
+function fd_table_has_async(table : PFDTable) : Boolean;
+var i : uint32;
+begin
+    fd_table_has_async := false;
     if table = nil then exit;
-    if (handle = 0) or (handle > MAX_FDS) then exit;
-    if not table^.Entries[handle - 1].InUse or table^.Entries[handle - 1].Closing then exit;
-    fd_free_entry(@table^.Entries[handle - 1]);
-    fd_close := true;
+    for i := 0 to MAX_FDS - 1 do
+        if table^.Entries[i].AsyncRefs <> 0 then exit(true);
 end;
 
 procedure fd_close_all(table : PFDTable);
@@ -245,19 +311,20 @@ begin
     if table = nil then exit;
     for i := 0 to MAX_FDS - 1 do begin
         if table^.Entries[i].InUse then
-            fd_free_entry(@table^.Entries[i]);
+            fd_free_entry(table, i);
     end;
 end;
 
-procedure fd_close_for_volume(table : PFDTable; vol : PStorage_Volume);
+procedure fd_close_for_volume(table : PFDTable; vol : PStorage_Volume; mount : pointer);
 var
     i : uint32;
 begin
     if table = nil then exit;
     if vol = nil then exit;
     for i := 0 to MAX_FDS - 1 do begin
-        if table^.Entries[i].InUse and (table^.Entries[i].Volume = vol) then
-            fd_free_entry(@table^.Entries[i]);
+        if table^.Entries[i].InUse and (table^.Entries[i].Volume = vol) and
+           ((mount = nil) or (table^.Entries[i].Mount = mount)) then
+            fd_free_entry(table, i);
     end;
 end;
 

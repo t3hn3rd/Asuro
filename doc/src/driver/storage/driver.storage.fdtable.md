@@ -6,7 +6,7 @@ Per-process file descriptor table management.
 
 Each process owns one `TFDTable`, allocated at process creation and freed when the process is reaped. The table holds up to `MAX_FDS` (64) file descriptor slots. File handles are 1-based indices into this table; handle 0 is always invalid.
 
-The VFS layer calls `fd_alloc`, `fd_get`, and `fd_close` rather than manipulating the table directly. This unit has no knowledge of VFS paths or filesystem drivers — it only manages slot lifetime, string ownership, and pre-loaded data buffers stored in each descriptor.
+The table manages file slot lifetime, owned path strings and provider cleanup. Directory revision watches and pending waits live in the VFS watch unit.
 
 ## Dependencies
 
@@ -33,15 +33,15 @@ One slot in the per-process FD table.
 | `Directory` | `pchar` | Directory path within the volume (heap-owned) |
 | `FileName` | `pchar` | Filename within that directory (heap-owned) |
 | `OpenMode` | `uint8` | `TOpenMode` ordinal (avoids circular VFS type dependency) |
-| `WriteMode` | `uint8` | `TWriteMode` ordinal |
-| `DataBuffer` | `puint32` | Pre-loaded file data for small files, nil otherwise |
-| `DataSize` | `uint32` | Size of pre-loaded data in bytes |
-| `Loaded` | `boolean` | True if data has been pre-loaded into `DataBuffer` |
-| `StreamOff` | `uint32` | Current byte offset for streaming / on-demand reads |
+| `VFSDir` | `pchar` | Full parent path in the VFS namespace |
+| `DataSize` | `uint32` | Cached file size |
+| `AsyncRefs` | `uint32` | In-flight operations on this open |
+| `DeviceOps`, `DeviceData` | `pointer` | Device operations and their context |
+| `FSPrivate`, `FSCloseHook` | `pointer` | Provider state and the procedure that releases it |
 
 ### TFDTable / PFDTable
 
-Fixed-size array of `MAX_FDS` file descriptor slots. One instance per process.
+The table holds `MAX_FDS` slots. Its `Reserved` set holds descriptor numbers during provider open and close. An opening descriptor becomes visible only after provider initialization succeeds. Lookup and new I/O stop as soon as close clears `InUse`. Allocation skips the reserved number until teardown finishes.
 
 ## Functions and Procedures
 
@@ -83,7 +83,7 @@ Returns a pointer to the descriptor for the given 1-based handle. Returns nil if
 function fd_close(table : PFDTable; handle : uint32) : boolean;
 ```
 
-Closes a single file descriptor: frees `DataBuffer`, `Directory`, and `FileName` strings, zeroes tracking fields, and marks the slot as not in-use. Returns true if the handle was valid and open, false otherwise.
+Claims the open slot, cancels any associated VFS wait, invokes the provider close hook and frees the three owned path strings. It then releases the descriptor number. Returns true when it claimed the slot.
 
 ### fd_close_all
 
@@ -97,4 +97,3 @@ Iterates all slots and closes every in-use descriptor. Used during process clean
 
 - Handles are 1-based so that 0 can serve as a sentinel "invalid handle" value throughout the kernel.
 - The `fd_free_entry` internal procedure performs the actual resource release; it is called by both `fd_close` and `fd_close_all`.
-- `DataBuffer` is only populated for pre-loaded files (e.g., files opened in `omReadOnly` or `omReadWrite` mode). Stream-mode handles leave it nil and use `StreamOff` for incremental reads.

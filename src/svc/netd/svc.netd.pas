@@ -5,6 +5,7 @@ interface
 implementation
 
 uses
+    driver.storage.vfs.types,
     arch.x86.bda,
     boot.mgr,
     core.strings,
@@ -498,7 +499,7 @@ begin
     SameProfile := true;
 end;
 
-procedure ApplyNetwork(registry, control : TFileHandle; carrier : Boolean);
+procedure ApplyNetwork(registry : TWatchHandle; control : TFileHandle; carrier : Boolean);
 var
     frame : TNetworkFrame;
     policy : TNetworkPolicy;
@@ -565,7 +566,7 @@ begin
 end;
 
 procedure RunNetworkLoop(context : PProcessContext; const adapter : TAdapterPath;
-                         registry, control, receive, link, transmit : TFileHandle);
+                         registry : TWatchHandle; control, receive, link, transmit : TFileHandle);
 const
     TIMER_INTERVAL_MS = 10;
 var
@@ -629,7 +630,8 @@ end;
 
 procedure ServeNetwork(context : PProcessContext);
 var
-    registry, control, receive, link, transmit : TFileHandle;
+    registry : TWatchHandle;
+    control, receive, link, transmit : TFileHandle;
     adapter : TAdapterPath;
     revision : uint64;
     status : TError;
@@ -641,7 +643,7 @@ begin
             DeclareEvent(ENDPOINT, 'net.ipv4.changed', false)) then
         io.syslog.logln('netd', 'Could not declare network events.');
     if WaitRegistryDiscovery(ENDPOINT, 0) then begin
-        registry := OpenDirectory('/cfg', nil);
+        WatchDirectory('/cfg', csSubtree, registry, revision);
         if registry <> 0 then begin
             if (PathValid('/dev/net/protocol/arp') = pvDirectory) and
                (PathValid('/dev/net/protocol/ipv4') = pvDirectory) and
@@ -681,10 +683,10 @@ begin
                 status := AwaitChange(registry, csSubtree, revision, ChangeDeadlineAfter(250));
                 if (status <> eNone) and (status <> eIOTimeout) then break;
             end;
-            CloseFile(registry);
+            UnwatchDirectory(registry);
         end;
     end;
-    DeleteDirectory(ENDPOINT, nil);
+    DeleteItem(ENDPOINT, itDirectory, nil);
 end;
 
 function UnmountDHCPControl :   Boolean;

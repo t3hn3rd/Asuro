@@ -23,6 +23,7 @@ procedure init();
 implementation
 
 uses
+    driver.storage.vfs.types,
     driver.storage.vfs, driver.storage.types,
     memory.heap, core.util, arch.x86.util,
     core.strings, arch.x86.bda,
@@ -302,7 +303,7 @@ begin
     wait.Process := proc.mgr.CurrentProcess;
     startT := currentTicks;
 
-    driver.storage.vfs.DeleteFileAsync(path, @err, @iot_sync_complete, @wait);
+    driver.storage.vfs.DeleteItemAsync(path, itFile, @err, @iot_sync_complete, @wait);
 
     while puint32(@wait.Done)^ = 0 do begin
         if (currentTicks - startT) >= timeoutTicks then begin

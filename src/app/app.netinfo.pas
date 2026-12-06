@@ -7,6 +7,7 @@ procedure Init;
 implementation
 
 uses
+    driver.storage.vfs.types,
     core.ds.hashmap,
     core.strings,
     driver.storage.vfs,

@@ -42,6 +42,7 @@ procedure ConfigurePorts(lowPort, highPort, depth : uint16);
 implementation
 
 uses
+    driver.storage.vfs.types,
     core.ds.lists,
     core.strings,
     driver.storage.types,

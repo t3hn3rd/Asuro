@@ -1,8 +1,26 @@
 # driver.storage.vfs
 
-## Directory handles and change waits
+Applications use `driver.storage.vfs` for file I/O, paths, directory listings and watches. Import `driver.storage.vfs.types` directly for handles, records, open modes and watch enums.
 
-`OpenDirectory` returns a handle from the same per-process descriptor table as `OpenFile`. Close it with `CloseFile`. Ordinary byte reads and writes require a file handle.
+## File I/O
+
+`OpenFile(path, mode, handle)` returns a `TError` and writes the process-owned handle on success. The overload `OpenFile(path, mode, errorPtr)` returns the handle, with zero indicating failure. The modes are `omRead`, `omWrite`, `omCreate` and `omReadWrite`.
+
+`ReadFile(handle, position, buffer, length, transferred)` and `WriteFile(handle, position, buffer, length, transferred)` return a status and a byte count. The four-argument overloads return only the byte count. Use `FileSizeFromHandle` to query an existing open. Release it with `CloseFile`.
+
+Disk-backed OpenFileAsync requests share a persistent FIFO. Submission reserves a descriptor in the caller; the provider runs in vfs.open. Keep the handle output, optional error output and callback argument alive until completion. The handle is zero while pending. The scheduler delivers completion when the owner can run, and the callback can immediately use the handle. ISO9660 and FlatFS use the same queue for their file-size lookup. RAMFS performs its in-memory lookup inline. Device nodes and device-less services also complete inline, preserving caller identity for process-owned endpoints.
+
+## Paths and directory contents
+
+Use `GetDirectoryListingFrom(path, baseDir)` to obtain a caller-owned snapshot. Release every successful result with `FreeDirectoryListing`, including listings of virtual directories. A nil result means the listing failed. An empty map is a successful listing.
+
+`CreateDirectory(path, errorPtr)`, `DeleteItem(path, kind, errorPtr)` and `RenameItem(oldPath, newName, errorPtr)` return a `TError`. `ResolvePathFrom` and `ChangeDirectoryFrom` take an explicit base directory. `GetWorkingDirectory` returns an allocated copy of the current process's path.
+
+Listings contain `PVFSItem` records with an `ItemName` and `ItemType`. For deletion pass `itFile` or `itDirectory` to select the provider operation. The same distinction applies to `DeleteItemAsync`. A mismatched kind is never retried as another kind. Rename accepts the old path and new name for either kind.
+
+## Directory watches and change waits
+
+For a revision watch, call `WatchDirectory(path, scope, handle, revision)`. On success it returns `eNone`, a process-owned `TWatchHandle` and the initial provider revision. Unsupported scopes return `eNotSupported` during registration. Release the registration with `UnwatchDirectory(handle)`. Settings uses `PathValid` when it only needs to check whether a directory exists.
 
 `GetChangeRevision` gets an initial revision for a watched object. `AwaitChange(handle, scope, revision, deadlineTicks)` parks the caller until the opted-in filesystem reports readable data or a different revision. A successful return updates `revision`. Pass `0` to wait indefinitely or use `ChangeDeadlineAfter(milliseconds)` for a monotonic deadline. The wait returns `eIOTimeout` when that deadline expires and `eIOCancelled` if the handle closes while waiting. A filesystem with no hook, or a hook that does not support the requested scope, returns `eNotSupported`.
 
@@ -14,278 +32,44 @@ affected entry. Timeout and process cancellation leave `selected` at -1.
 Callers that need fairness across inputs should service more than one
 ready input before waiting again.
 
+For detailed callbacks, `WatchDirectory(path, scope, callback, callbackData, handle)` returns a `TError`. The callback receives the event, the affected path, the previous path for a rename, and the caller's optional context. Paths are valid during the callback. The shorthand `WatchDirectory(path, callback, callbackData)` watches direct children and returns zero on failure. Use `csSubtree` to include descendants. Directory providers that only publish revisions reject detailed subscriptions.
+
+A provider implementing `openFileNotifyCallback` receives a creation callback and its context. The callback is valid for the lifetime of that open. Invoke it once when the directory entry has committed. ext2 reports creation during open. FAT32 defers it until the directory-entry write succeeds, including an empty write. A later data write can generate a separate `weModified` event. Synchronous and asynchronous first writes share the same FAT32 creation queue per volume. Insertions run in arrival order. Each request checks the name after preceding insertions finish and receives its own I/O result. When a file grows, FAT32 can allocate just the clusters required for the write if the preferred reservation does not fit.
+
+Each process has a lazy queue of 16 detailed events. Overflow discards pending detail for the affected watch and schedules `weRescan`. The timer scheduler resumes the owner on a callback stack. Disk I/O completion takes precedence. Unwatching discards pending work, and process reaping releases registrations, queued paths and callback stack storage. A rename carries the new path and previous path. The watch follows a renamed directory. Removal of its target and volume detachment invalidate its handle.
+
+`GetDirectoryRevision(path, scope, revision)` samples a provider revision without creating a watch. The status-returning `ReadFile` and `WriteFile` overloads accept an output byte count. Existing callers can continue using the byte-count return values.
+
 The VFS calls the filesystem's query hook with interrupts masked. The hook must return immediately and provide the identity used by `NotifyChange`. Filesystems notify after making their updated state visible.
 
-Virtual File System — unified path-based interface over all mounted volumes and virtual directories.
+## Where to change an implementation
 
-## Overview
-
-The VFS layer presents a single hierarchical namespace to the rest of the kernel and to user processes. It manages an in-memory tree of `TVFSObject` nodes rooted at `/`. Four top-level virtual directories are created at initialisation: `/disk`, `/dev`, `/mnt`, and `/cfg`. Storage volumes are mounted under `/disk/<name>` via `mountVolume`.
-
-File handles (`TFileHandle`) are 1-based indices into a per-process file descriptor table (`TFDTable`). The VFS is the only layer that touches the FD table directly; all higher-level code uses the handle opaquely.
-
-The VFS supports both synchronous and asynchronous operations. Sync functions call the filesystem driver's synchronous hooks; async functions call async hooks if available, otherwise fall back to the sync hooks. Path resolution handles `.` and `..` traversal, relative paths anchored to the current process working directory, and mount-point transparency.
-
-## Dependencies
-
-- `driver.storage.fdtable`
-- `core.ds.hashmap`
-- `core.ds.lists`
-- `memory.heap`
-- `driver.storage.types`
-- `core.strings`
-- `io.syslog`
-- `debug.tracer`
-- `driver.storage.fs.mgr` (implementation)
-- `proc.mgr`, `proc.types` (implementation)
-- `io.stdio` (implementation)
-- `core.util`, `arch.x86.util` (implementation)
-- `driver.storage.vol.mgr` (implementation)
-
-## Boot Registration
-
-- `driver.storage.vfs` at the `storage` barrier — initialises the VFS.
-- `driver.storage.vol.mount` at the `late` barrier — auto-mounts discovered volumes after all storage controllers and filesystems have registered.
-
-## Types
-
-### TOpenMode
-
-`(omReadOnly, omWriteOnly, omReadWrite, omStream)` — controls which operations are permitted on an open file handle, and whether data is pre-loaded (`omStream` enables on-demand offset reads).
-
-### TWriteMode
-
-`(wmRewrite, wmAppend, wmNew)` — controls write positioning semantics.
-
-### TIsPathValid
-
-`(pvInvalid, pvFile, pvDirectory)` — result of path resolution.
-
-### TRegError
-
-`(pvUnknown, pvNotRegistered, pvRegistered, pvUnregistered)` — result of mount/unmount operations.
-
-### TFileHandle
-
-`uint32` — 1-based file descriptor handle. 0 indicates an invalid/unallocated handle.
-
-### TObjectType
-
-`(otVDIRECTORY, otDRIVE, otDEVICE, otVFILE, otMOUNT, otDIRECTORY, otFILE)` — classifies a node in the VFS object tree.
-
-### TVFSObject / PVFSObject
-
-Internal VFS tree node.
-
-| Field | Description |
+| Unit under `src/driver/storage/vfs/` | Responsibility |
 |---|---|
-| `Parent` | Pointer to parent node (nil for root) |
-| `ObjectName` | Name of this node |
-| `ObjectType` | Node type |
-| `Reference` | Type-specific payload: `PHashMap` for virtual directories, `PStorage_Volume` for mounts |
+| `vfs.files` | File handles, reads, writes, sizes and queued disk opens |
+| `vfs.namespace` | Path resolution, namespace nodes, mount attachment and removal, directory creation |
+| `vfs.directory` | Directory listing and snapshot disposal |
+| `vfs.items` | File and directory deletion, rename and mutation notification |
+| `vfs.cache` | Cached listing snapshots, reader references and generation checks |
+| `vfs.watch` and `vfs.waitqueue` | Watch registration and callback delivery, wait bindings, notification and deadlines |
+| `vfs.mounts` | Automatic mounting and processing the boot volume's mount script |
+| `vfs.commands` | Terminal commands and the pushd/popd directory stack |
+| `vfs.tests` | Ordinary and scheduled VFS regression tests, called directly by the test runner |
 
-### TVFSMount / PVFSMount
+## Completion and lifetime rules
 
-Lightweight mount record used in the flat mount table (legacy; the tree model is primary).
+Device reads and writes return `eNotSupported` and zero transferred bytes when the device omits the requested hook.
 
-## Variables
+Named unmount closes the files and watches opened through that mount. Other mounts of the volume retain their handles and provider state. Physical volume invalidation detaches all its mounts.
 
-| Name | Description |
-|---|---|
-| `Root` | Pointer to the VFS root `TVFSObject` |
-| `PushPopDirectory` | Linked list used by pushd/popd-style directory stack |
+External watch teardown waits for an active callback before returning. A callback can unregister its own watch and finish its current invocation.
 
-## Functions and Procedures
+On partial reads and writes, the transferred byte count includes the completed prefix even when the operation returns an error. This applies to synchronous and asynchronous calls.
 
-### init
+For device-less endpoints with readiness support and a per-open context, reads pass the requested capacity to the provider. The provider bounds the read using that context. Explicit size queries still ask for the current size.
 
-```pascal
-procedure init();
-```
+When the last named unmount releases a filesystem context created during identification, remount runs identification before publishing the mount. A failed identification leaves the mount unavailable and can be retried.
 
-Initialises the VFS root object and creates the top-level virtual directories `/disk`, `/dev`, `/mnt`, and `/cfg`.
+A queued disk open can deliver its callback while the owner is parked in a VFS change wait. After callback delivery the wait rechecks its original sources and deadline. A provider error during directory listing returns nil and leaves the cache empty so the next listing retries the provider.
 
-### OpenFile
-
-```pascal
-function OpenFile(Filename : pchar; OpenMode : TOpenMode; WriteMode : TWriteMode; Error : PError) : TFileHandle;
-```
-
-Resolves `Filename` to an absolute path, locates the mount point, allocates a file descriptor in the current process's FD table, and pre-loads the file data for `omReadOnly`/`omReadWrite` modes. Returns a non-zero handle on success. `Error` is set to a `TError` code on failure.
-
-For `omStream` mode, data is not pre-loaded; subsequent `ReadFile` calls use the offset-based read hook.
-
-### WriteFile
-
-```pascal
-function WriteFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
-```
-
-Writes `Length` bytes from `Buffer` to the file identified by `FileHandle`. `Position` is currently unused (write behaviour is determined by the `WriteMode` set at open time). Returns the number of bytes written.
-
-### ReadFile
-
-```pascal
-function ReadFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
-```
-
-Reads up to `Length` bytes into `Buffer`. For pre-loaded files, copies from the in-memory buffer starting at `Position`. For stream handles, calls the filesystem's `readOffsetCallback` at the current `StreamOff` and advances the offset. Returns the number of bytes read.
-
-### CloseFile
-
-```pascal
-function CloseFile(Filehandle : TFileHandle) : TError;
-```
-
-Releases the file descriptor, frees the pre-loaded data buffer and path strings. Returns `eNone` on success, `eInvalidHandle` if the handle is not open.
-
-### WriteFileAsync
-
-```pascal
-procedure WriteFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; Callback : TIOCallback; CallbackData : pointer);
-```
-
-Non-blocking write. Returns immediately; `Callback` is fired on completion. Callers must keep all buffers alive until the callback fires.
-
-### OpenFileAsync
-
-```pascal
-procedure OpenFileAsync(Filename : pchar; OpenMode : TOpenMode; WriteMode : TWriteMode; var OutHandle : TFileHandle; Error : PError; Callback : TIOCallback; CallbackData : pointer);
-```
-
-Non-blocking file open. Allocates the FD synchronously, then issues an async read to populate the data buffer. `Callback` fires when the FD is ready for use.
-
-### FileSize
-
-```pascal
-function FileSize(Filename : pchar; error : PError) : uint32;
-```
-
-Returns the size in bytes of the named file by opening it, reading the size, and closing it. Returns 0 on failure.
-
-### CreateDirectory
-
-```pascal
-function CreateDirectory(Handle : uint32; Path : pchar) : TError;
-```
-
-Creates a directory at `Path` on the volume identified by `Handle`. Delegates to the filesystem's `createDirCallback`.
-
-### GetDirectories
-
-```pascal
-function GetDirectories(Handle : uint32; Path : pchar) : PHashMap;
-```
-
-Returns a `PHashMap` of directory entries for `Path` on the volume identified by `Handle`.
-
-### PathValid
-
-```pascal
-function PathValid(Path : pchar) : TIsPathValid;
-```
-
-Resolves `Path` (which may contain `.` and `..`) and returns `pvFile`, `pvDirectory`, or `pvInvalid`. Handles paths that traverse into mounted volumes.
-
-### changeDirectory
-
-```pascal
-function changeDirectory(Path : pchar) : TIsPathValid;
-```
-
-Changes the current process working directory to `Path`. Returns the validation result.
-
-### getWorkingDirectory
-
-```pascal
-function getWorkingDirectory : pchar;
-```
-
-Returns the current process working directory string. The caller must not free this pointer.
-
-### makeAbsolutePathFrom
-
-```pascal
-function makeAbsolutePathFrom(Path : pchar; BaseDir : pchar) : pchar;
-```
-
-If `Path` is already absolute, returns a copy. Otherwise, joins `BaseDir` and `Path`. Caller must free the result.
-
-### resolvePathFrom
-
-```pascal
-function resolvePathFrom(Path : pchar; BaseDir : pchar) : TIsPathValid;
-```
-
-Resolves `Path` relative to `BaseDir` and returns its validity type without changing process state.
-
-### GetDirectoryListingFrom
-
-```pascal
-function GetDirectoryListingFrom(Path : pchar; BaseDir : pchar) : PHashMap;
-```
-
-Returns the directory listing map for the resolved path. For virtual directories, returns the internal hashmap directly (do not free). For mounted volumes, returns a caller-owned map that should be freed with `FreeDirectoryListing`.
-
-### FreeDirectoryListing
-
-```pascal
-procedure FreeDirectoryListing(map : PHashMap);
-```
-
-Frees a directory listing map returned by `GetDirectoryListingFrom` for disk-backed directories.
-
-### changeDirectoryFrom
-
-```pascal
-function changeDirectoryFrom(Path : pchar; BaseDir : pchar; var NewDir : pchar) : TIsPathValid;
-```
-
-Resolves `Path` relative to `BaseDir`, and if valid, sets `NewDir` to the resolved absolute path (caller-owned). Does not modify process state.
-
-### MakeAbsolutePath
-
-```pascal
-function MakeAbsolutePath(Path : PChar) : pchar;
-```
-
-Converts `Path` to an absolute path using the current process working directory. Caller must free the result.
-
-### newVirtualDirectory
-
-```pascal
-function newVirtualDirectory(Path : pchar) : TError;
-```
-
-Creates a new in-memory virtual directory node at `Path`. The parent directory must already exist. Returns `eNone` on success, `eDirectoryDoesNotExist` if the parent is missing, or `eDirectoryAlreadyExists` if the path already exists.
-
-### mountVolume
-
-```pascal
-function mountVolume(mountPath : pchar; volume : PStorage_Volume) : TRegError;
-```
-
-Mounts `volume` at `mountPath` in the VFS tree. The parent directory must exist. Returns `pvRegistered` on success.
-
-### auto_mount_volumes
-
-```pascal
-procedure auto_mount_volumes();
-```
-
-Iterates all registered volumes and mounts each one under `/disk/vol<N>`. Registered with `boot.mgr` at the `late` barrier so it runs after PCI scan (at `bus.late`) has discovered storage controllers and registered their devices.
-
-### UnitTest
-
-```pascal
-procedure UnitTest;
-```
-
-Runs the VFS unit test suite via `io.syslog`. Tests path manipulation, virtual directory creation, and directory listing correctness.
-
-## Notes
-
-- The VFS tree uses `core.ds.hashmap` at each virtual directory node for O(1) child lookup.
-- The per-process FD table is managed by `driver.storage.fdtable`; the VFS accesses it via `proc.mgr.CurrentProcess^.FDTable`.
-- Path evaluation (`evaluatePath`) resolves `.` and `..` using a forward-scan with stack semantics, handling consecutive `..` segments safely.
-- For stream-mode handles, `ReadFile` advances `StreamOff` by the number of bytes actually returned by the offset hook, enabling sequential reads without the caller tracking position.
+A directory-cache hit holds a reference to the snapshot while copying it. Invalidation immediately removes matching snapshots from lookup. Existing readers release them after copying. Disk listings sample the cache generation before the provider read and check it again before publishing their snapshot. An intervening invalidation still allows the caller to receive its listing, but skips caching that result. The generation is shared across volumes, so an unrelated mutation can also cause a later cache miss.

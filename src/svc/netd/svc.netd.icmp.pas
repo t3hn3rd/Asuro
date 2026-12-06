@@ -33,6 +33,7 @@ function Shutdown : Boolean;
 implementation
 
 uses
+    driver.storage.vfs.types,
     arch.x86.bda,
     core.ds.lists,
     core.strings,

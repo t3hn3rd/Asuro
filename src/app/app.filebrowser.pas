@@ -16,6 +16,7 @@ procedure init();
 implementation
 
 uses
+    driver.storage.vfs.types,
     driver.video.desktop,
     driver.video.windows,
     driver.video.lvgl,
@@ -155,7 +156,10 @@ type
         { Hidden files }
         show_hidden    : boolean;
         { Directory watch }
-        watch_id       : uint32;
+        watch_id       : TWatchHandle;
+        watched_path   : pchar;
+        refresh_path   : pchar;
+        ui_closed, process_released : Boolean;
         watch_dirty    : boolean;
         watch_timer    : Plv_timer;
         { Async refresh pipeline }
@@ -182,9 +186,7 @@ type
         dispatch_result  : uint32; { PID returned by dispatch, 0 = no handler }
     end;
 
-var
-    g_win_id : uint32;
-    g_state  : PFileBrowserState;
+
 
 { Forward declarations }
 procedure fb_entry(ctx: PProcessContext); forward;
@@ -192,13 +194,13 @@ procedure launch; forward;
 procedure onClose(wid: uint32); forward;
 procedure onResize(wid: uint32; new_w, new_h: sint32); forward;
 procedure freeState(state: PFileBrowserState); forward;
-procedure do_refresh_load(state: PFileBrowserState); forward;
+procedure do_refresh_load(state: PFileBrowserState; path: pchar); forward;
 procedure do_refresh_build(state: PFileBrowserState); forward;
 procedure schedule_refresh(state: PFileBrowserState); forward;
 procedure fb_refresh_poll_cb(tmr: Plv_timer); cdecl; forward;
 function fb_error_name(err : TError) : pchar; forward;
 procedure fb_collect_cb(key: pchar; data: void; ud: void); forward;
-procedure do_refresh(state: PFileBrowserState); forward;
+
 procedure navigate_to(state: PFileBrowserState; newDir: pchar); forward;
 procedure push_history(state: PFileBrowserState; path: pchar); forward;
 procedure update_nav_btns(state: PFileBrowserState); forward;
@@ -231,7 +233,6 @@ procedure fb_newfile_cb(e: Plv_event); cdecl; forward;
 procedure fb_newfile_ok_cb(e: Plv_event); cdecl; forward;
 procedure fb_newfile_opened(error: TError; userdata: pointer); forward;
 procedure fb_start_newfile(state: PFileBrowserState); forward;
-procedure fb_newfile_written(error: TError; userdata: pointer); forward;
 procedure fb_newfile_done_timer(tmr: Plv_timer); cdecl; forward;
 { Phase 7 — context menu }
 procedure fb_row_long_press_cb(e: Plv_event); cdecl; forward;
@@ -275,7 +276,7 @@ procedure fb_header_type_cb(e: Plv_event); cdecl; forward;
 { Phase 15 — hidden files toggle }
 procedure fb_hidden_toggle_cb(e: Plv_event); cdecl; forward;
 { Phase 17 — directory watch live refresh }
-procedure fb_watch_cb(event: TVFSWatchEvent; path: pchar; userdata: pointer); forward;
+procedure fb_watch_cb(event: TVFSWatchEvent; path, previousPath: pchar; CallbackData: pointer); forward;
 procedure fb_watch_poll_timer(tmr: Plv_timer); cdecl; forward;
 { ============================================================
   free_tab_snapshot — release a TTabSnapshot and its contents
@@ -305,6 +306,8 @@ var
     i: uint32;
 begin
     if state = nil then exit;
+    if state^.watched_path <> nil then kfree(void(state^.watched_path));
+    if state^.refresh_path <> nil then kfree(void(state^.refresh_path));
     if state^.cur_path <> nil then kfree(void(state^.cur_path));
     if state^.sel_path <> nil then kfree(void(state^.sel_path));
     { Free history entries }
@@ -332,11 +335,6 @@ begin
     if state^.ta_timer <> nil then begin
         lv_timer_delete(state^.ta_timer);
         state^.ta_timer := nil;
-    end;
-    { Unwatch directory }
-    if state^.watch_id <> 0 then begin
-        driver.storage.vfs.UnwatchDirectory(state^.watch_id);
-        state^.watch_id := 0;
     end;
     if state^.watch_timer <> nil then begin
         lv_timer_delete(state^.watch_timer);
@@ -395,12 +393,21 @@ end;
 { ============================================================
   fb_entry — process entry point (keeps PS listing alive)
   ============================================================ }
+procedure releaseFilesProcess(data : void);
+var state : PFileBrowserState;
+begin
+    state := PFileBrowserState(data);
+    state^.process_released := true;
+    if state^.ui_closed then freeState(state);
+end;
+
 procedure fb_entry(ctx: PProcessContext);
 var
+    flags : uint32;
     state  : PFileBrowserState;
     opKind : uint32;
     err    : TError;
-    dpath  : pchar;
+    dpath, path : pchar;
     dpid   : uint32;
 begin
     state := PFileBrowserState(ctx^.Local);
@@ -408,10 +415,23 @@ begin
           (ctx^.PendingMsg <> smKill) and
           (ctx^.PendingMsg <> smTerminate) do begin
         { Check if a refresh was requested (volatile read per Lesson #6) }
-        if puint32(@state^.refresh_pending)^ = 1 then begin
+        if (puint32(@state^.refresh_pending)^ = 1) and (puint32(@state^.rd_ready)^ = 0) then begin
+            flags := SaveAndDisableInterrupts;
+            path := state^.refresh_path;
+            state^.refresh_path := nil;
             puint32(@state^.refresh_pending)^ := 0;
-            do_refresh_load(state);
-            puint32(@state^.rd_ready)^ := 1;
+            RestoreInterrupts(flags);
+            if path <> nil then begin
+                if (state^.watched_path = nil) or not stringEquals(state^.watched_path, path) then begin
+                    if state^.watch_id <> 0 then UnwatchDirectory(state^.watch_id);
+                    if state^.watched_path <> nil then kfree(void(state^.watched_path));
+                    state^.watched_path := stringCopy(path);
+                    state^.watch_id := WatchDirectory(path, @fb_watch_cb, state);
+                end;
+                do_refresh_load(state, path);
+                kfree(void(path));
+                puint32(@state^.rd_ready)^ := 1;
+            end;
         end;
         { Check for worker VFS operations }
         opKind := puint32(@state^.wop_pending)^;
@@ -422,7 +442,7 @@ begin
             case opKind of
                 1: err := driver.storage.vfs.CreateDirectory(
                               state^.wop_path1, @err);
-                2: err := driver.storage.vfs.RenameFile(
+                2: err := driver.storage.vfs.RenameItem(
                               state^.wop_path1, state^.wop_path2, @err);
                 3: fb_start_newfile(state);
             end;
@@ -447,51 +467,62 @@ begin
         end;
         proc.mgr.proc_yield;
     end;
+    if state^.watch_id <> 0 then UnwatchDirectory(state^.watch_id);
 end;
 
 { ============================================================
   onClose — called by the window manager when X is pressed
   ============================================================ }
 procedure onClose(wid: uint32);
+var
+    flags : uint32; state : PFileBrowserState;
+    content : Plv_obj;
 begin
+    state := nil;
+    content := driver.video.windows.getWindowContent(wid);
+    if content <> nil then state := PFileBrowserState(lv_obj_get_user_data(content));
     debug.tracer.push_trace('filebrowser.onClose');
-    if g_state <> nil then begin
-        { 1. Kill worker process so it stops touching state }
-        if g_state^.pid <> 0 then begin
-            proc.mgr.kill(g_state^.pid);
-            g_state^.pid := 0;
+    if state <> nil then begin
+        { Allow outstanding I/O to finish before the process releases its state. }
+        if state^.pid <> 0 then begin
+            proc.mgr.sendMessage(state^.pid, smTerminate, nil);
+            state^.pid := 0;
         end;
         { 2. Delete LVGL timers early to prevent callbacks during teardown }
-        if g_state^.ta_timer <> nil then begin
-            lv_timer_delete(g_state^.ta_timer);
-            g_state^.ta_timer := nil;
+        if state^.ta_timer <> nil then begin
+            lv_timer_delete(state^.ta_timer);
+            state^.ta_timer := nil;
         end;
-        if g_state^.watch_timer <> nil then begin
-            lv_timer_delete(g_state^.watch_timer);
-            g_state^.watch_timer := nil;
+        if state^.watch_timer <> nil then begin
+            lv_timer_delete(state^.watch_timer);
+            state^.watch_timer := nil;
         end;
-        if g_state^.refresh_poll <> nil then begin
-            lv_timer_delete(g_state^.refresh_poll);
-            g_state^.refresh_poll := nil;
+        if state^.refresh_poll <> nil then begin
+            lv_timer_delete(state^.refresh_poll);
+            state^.refresh_poll := nil;
         end;
         { 3. Clear selection — nil sel_row before deletion (Lesson #16) }
-        clear_selection(g_state);
+        clear_selection(state);
         { 4. Destroy context menu (lives on lv_layer_top, not in frame) }
-        destroy_context_menu(g_state);
+        destroy_context_menu(state);
         { 5. Free user_data strings from LVGL children }
-        free_children_userdata(g_state^.breadcrumb);
-        free_children_userdata(g_state^.content_area);
-        if g_state^.sidebar <> nil then
-            free_children_userdata(g_state^.sidebar);
+        free_children_userdata(state^.breadcrumb);
+        free_children_userdata(state^.content_area);
+        if state^.sidebar <> nil then
+            free_children_userdata(state^.sidebar);
         { 6. Destroy window — deletes all LVGL widget objects }
-        driver.video.windows.destroyWindow(g_win_id);
-        g_win_id := 0;
+        driver.video.windows.destroyWindow(wid);
         { 7. Now free remaining heap data and the state record }
-        freeState(g_state);
-        g_state := nil;
+        flags := SaveAndDisableInterrupts;
+        state^.ui_closed := true;
+        if state^.process_released then begin
+            RestoreInterrupts(flags);
+            freeState(state);
+        end else begin
+            RestoreInterrupts(flags);
+        end;
     end else begin
-        driver.video.windows.destroyWindow(g_win_id);
-        g_win_id := 0;
+        driver.video.windows.destroyWindow(wid);
     end;
     debug.tracer.pop_trace;
 end;
@@ -562,20 +593,13 @@ end;
   ============================================================ }
 procedure navigate_to(state: PFileBrowserState; newDir: pchar);
 begin
-    { Unwatch old directory }
-    if state^.watch_id <> 0 then begin
-        driver.storage.vfs.UnwatchDirectory(state^.watch_id);
-        state^.watch_id := 0;
-    end;
     push_history(state, newDir);
     if state^.cur_path <> nil then kfree(void(state^.cur_path));
     state^.cur_path := stringCopy(newDir);
     update_nav_btns(state);
     build_breadcrumbs(state);
     if state^.tab_bar <> nil then rebuild_tab_bar(state);
-    { Watch new directory }
     state^.watch_dirty := false;
-    state^.watch_id := driver.storage.vfs.WatchDirectory(newDir, @fb_watch_cb, state);
     schedule_refresh(state);
 end;
 
@@ -583,9 +607,13 @@ end;
   schedule_refresh — signal the fb_entry process to do VFS I/O
   ============================================================ }
 procedure schedule_refresh(state: PFileBrowserState);
+var flags : uint32;
 begin
-    { Signal the worker process to load data (volatile write) }
+    flags := SaveAndDisableInterrupts;
+    if state^.refresh_path <> nil then kfree(void(state^.refresh_path));
+    state^.refresh_path := stringCopy(state^.cur_path);
     puint32(@state^.refresh_pending)^ := 1;
+    RestoreInterrupts(flags);
 end;
 
 function fb_error_name(err : TError) : pchar;
@@ -643,8 +671,8 @@ begin
     state := PFileBrowserState(lv_timer_get_user_data(tmr));
     if state = nil then exit;
     if puint32(@state^.rd_ready)^ = 1 then begin
+        if puint32(@state^.refresh_pending)^ = 0 then do_refresh_build(state);
         puint32(@state^.rd_ready)^ := 0;
-        do_refresh_build(state);
     end;
     { Check for completed worker VFS operation }
     if puint32(@state^.wop_done)^ = 1 then begin
@@ -686,25 +714,25 @@ end;
 procedure fb_collect_cb(key: pchar; data: void; ud: void);
 var
     ctx : PFBCollectCtx;
-    obj : PVFSObject;
+    obj : PVFSItem;
     path : pchar;
 begin
     ctx := PFBCollectCtx(ud);
-    obj := PVFSObject(data);
+    obj := PVFSItem(data);
     if (ctx = nil) or (obj = nil) then exit;
     { Always hide '.' and '..' entries }
     if stringEquals(key, '.') or stringEquals(key, '..') then exit;
-    case obj^.ObjectType of
-        otVDIRECTORY, otDRIVE, otDIRECTORY, otMOUNT, otSYMLINK:
+    case obj^.ItemType of
+        itVirtualDirectory, itDrive, itDirectory, itMount, itSymlink:
             if ctx^.dir_count < ENTRY_MAX then begin
                 ctx^.dir_names^[ctx^.dir_count] := key;
                 ctx^.dir_count := ctx^.dir_count + 1;
             end;
-        otFILE, otVFILE, otDEVICE:
+        itFile, itVirtualFile, itDevice:
             if ctx^.file_count < ENTRY_MAX then begin
                 ctx^.file_names^[ctx^.file_count] := key;
                 ctx^.file_sizes^[ctx^.file_count] := obj^.FileSize;
-                if obj^.ObjectType = otDEVICE then begin
+                if obj^.ItemType = itDevice then begin
                     path := MakeAbsolutePathFrom(key, ctx^.directory);
                     if path <> nil then begin
                         ctx^.file_sizes^[ctx^.file_count] := FileSize(path, nil);
@@ -751,7 +779,7 @@ end;
   do_refresh_load — VFS I/O + sort (runs in fb_entry process)
   Stores results in state^.rd_* fields.
   ============================================================ }
-procedure do_refresh_load(state: PFileBrowserState);
+procedure do_refresh_load(state: PFileBrowserState; path: pchar);
 var
     Map        : PHashMap;
     ctx        : TFBCollectCtx;
@@ -803,7 +831,7 @@ begin
     memset(uint32(file_sizes), 0, sizeof(TSizeBuf));
 
     { Load directory from VFS — this may do disk I/O }
-    Map := driver.storage.vfs.GetDirectoryListingFrom(state^.cur_path, '/');
+    Map := driver.storage.vfs.GetDirectoryListingFrom(path, '/');
     if Map = nil then begin
         state^.rd_failed := true;
         kfree(void(dir_names));
@@ -822,7 +850,7 @@ begin
     end;
 
     { Collect entries }
-    ctx.directory  := state^.cur_path;
+    ctx.directory  := path;
     ctx.dir_names  := dir_names;
     ctx.file_names := file_names;
     ctx.file_sizes := file_sizes;
@@ -1121,8 +1149,8 @@ begin
         end;
         lv_obj_set_user_data(row, s1);
         lv_obj_add_flag(row, LV_OBJ_FLAG_USER_1);  { mark as directory row }
-        lv_obj_add_event_cb(row, @fb_dir_cb, LV_EVENT_CLICKED, g_state);
-        lv_obj_add_event_cb(row, @fb_row_long_press_cb, LV_EVENT_LONG_PRESSED, g_state);
+        lv_obj_add_event_cb(row, @fb_dir_cb, LV_EVENT_CLICKED, state);
+        lv_obj_add_event_cb(row, @fb_row_long_press_cb, LV_EVENT_LONG_PRESSED, state);
         shown := shown + 1;
     end;
 
@@ -1204,8 +1232,8 @@ begin
             s1 := s2;
         end;
         lv_obj_set_user_data(row, s1);
-        lv_obj_add_event_cb(row, @fb_file_cb, LV_EVENT_CLICKED, g_state);
-        lv_obj_add_event_cb(row, @fb_row_long_press_cb, LV_EVENT_LONG_PRESSED, g_state);
+        lv_obj_add_event_cb(row, @fb_file_cb, LV_EVENT_CLICKED, state);
+        lv_obj_add_event_cb(row, @fb_row_long_press_cb, LV_EVENT_LONG_PRESSED, state);
         shown := shown + 1;
     end;
 
@@ -1214,15 +1242,8 @@ begin
     debug.tracer.pop_trace;
 end;
 
-{ ============================================================
-  do_refresh — convenience: trigger load+build for callers that
-  run in the fb_entry process context (not used from LVGL)
-  ============================================================ }
-procedure do_refresh(state: PFileBrowserState);
-begin
-    do_refresh_load(state);
-    do_refresh_build(state);
-end;
+
+
 
 { ============================================================
   Row click callbacks
@@ -1418,7 +1439,7 @@ begin
     lv_obj_set_style_text_font(lbl, @lv_font_montserrat_14, 0);
     lv_obj_center(lbl);
     lv_obj_set_user_data(btn, stringCopy('/'));
-    lv_obj_add_event_cb(btn, @fb_crumb_cb, LV_EVENT_CLICKED, g_state);
+    lv_obj_add_event_cb(btn, @fb_crumb_cb, LV_EVENT_CLICKED, state);
 
     { Parse remaining segments }
     if len <= 1 then exit;  { root only }
@@ -1468,7 +1489,7 @@ begin
         memcpy(uint32(path), uint32(prefix), segEnd);
         prefix[segEnd] := char(0);
         lv_obj_set_user_data(btn, prefix);
-        lv_obj_add_event_cb(btn, @fb_crumb_cb, LV_EVENT_CLICKED, g_state);
+        lv_obj_add_event_cb(btn, @fb_crumb_cb, LV_EVENT_CLICKED, state);
 
         segStart := segEnd + 1;
     end;
@@ -1630,6 +1651,7 @@ procedure fb_delete_confirm_cb(e: Plv_event); cdecl;
 var
     state  : PFileBrowserState;
     mbox   : Plv_obj;
+    kind : TVFSItemType;
 begin
     if lv_event_get_code(e) <> LV_EVENT_CLICKED then exit;
     state := PFileBrowserState(lv_event_get_user_data(e));
@@ -1644,14 +1666,8 @@ begin
 
     { Start async delete }
     state^.op_err := eNone;
-    if state^.sel_is_dir then
-        driver.storage.vfs.DeleteDirectoryAsync(
-            state^.sel_path, @state^.op_err,
-            @fb_delete_done, state)
-    else
-        driver.storage.vfs.DeleteFileAsync(
-            state^.sel_path, @state^.op_err,
-            @fb_delete_done, state);
+    if state^.sel_is_dir then kind := itDirectory else kind := itFile;
+    driver.storage.vfs.DeleteItemAsync(state^.sel_path, kind, @state^.op_err, @fb_delete_done, state);
 end;
 
 { Async completion callback — runs outside the LVGL thread, so only set flags. }
@@ -1920,6 +1936,7 @@ begin
         puint32(@state^.wop_done)^ := 1;
         exit;
     end;
+    proc.mgr.bindResource(CurrentProcess, rkCustom, void(nfctx), @kfree);
     nfctx^.state  := state;
     nfctx^.err    := eNone;
     nfctx^.handle := 0;
@@ -1927,46 +1944,20 @@ begin
                                      @nfctx^.err, @fb_newfile_opened, nfctx);
 end;
 
-{ Async step 1: file descriptor opened — now write 0 bytes to create dir entry }
+{ Completion runs in Files, which owns the handle and can wait for the empty write. }
 procedure fb_newfile_opened(error: TError; userdata: pointer);
-var
-    nfctx : PNewFileCtx;
+var nfctx : PNewFileCtx;
+    transferred : uint32;
 begin
     nfctx := PNewFileCtx(userdata);
-    if nfctx = nil then exit;
-    nfctx^.err := error;
     if (error = eNone) and (nfctx^.handle <> 0) then begin
-        { WriteFileAsync needs a non-nil buffer; Length=0 so it is never read }
-        driver.storage.vfs.WriteFileAsync(nfctx^.handle, 0,
-            puint8(@nfctx^.err), 0, nil, @fb_newfile_written, nfctx);
-    end else begin
-        if nfctx^.handle <> 0 then
-            driver.storage.vfs.CloseFile(nfctx^.handle);
-        if nfctx^.state <> nil then begin
-            nfctx^.state^.wop_kind := 3;
-            nfctx^.state^.wop_result := nfctx^.err;
-            puint32(@nfctx^.state^.wop_done)^ := 1;
-        end;
-        kfree(void(nfctx));
-    end;
-end;
-
-{ Async step 2: write complete — close handle and defer UI work via poll flags }
-procedure fb_newfile_written(error: TError; userdata: pointer);
-var
-    nfctx : PNewFileCtx;
-begin
-    nfctx := PNewFileCtx(userdata);
-    if nfctx = nil then exit;
-    if error <> eNone then nfctx^.err := error;
-    if nfctx^.handle <> 0 then
+        error := driver.storage.vfs.WriteFile(nfctx^.handle, 0, puint8(@nfctx^.err), 0, transferred);
         driver.storage.vfs.CloseFile(nfctx^.handle);
-    if nfctx^.state <> nil then begin
-        nfctx^.state^.wop_kind := 3;
-        nfctx^.state^.wop_result := nfctx^.err;
-        puint32(@nfctx^.state^.wop_done)^ := 1;
     end;
-    kfree(void(nfctx));
+    nfctx^.state^.wop_kind := 3;
+    nfctx^.state^.wop_result := error;
+    puint32(@nfctx^.state^.wop_done)^ := 1;
+    proc.mgr.unbindResource(CurrentProcess, void(nfctx));
 end;
 
 procedure fb_newfile_done_timer(tmr: Plv_timer); cdecl;
@@ -2539,10 +2530,10 @@ end;
 
 { fb_watch_cb — called from VFS context when directory changes.
   MUST NOT call LVGL or disk I/O; just sets a flag. }
-procedure fb_watch_cb(event: TVFSWatchEvent; path: pchar; userdata: pointer);
+procedure fb_watch_cb(event: TVFSWatchEvent; path, previousPath: pchar; CallbackData: pointer);
 var state: PFileBrowserState;
 begin
-    state := PFileBrowserState(userdata);
+    state := PFileBrowserState(CallbackData);
     if state <> nil then
         state^.watch_dirty := true;
 end;
@@ -3042,6 +3033,7 @@ end;
   ============================================================ }
 procedure launch;
 var
+    win_id : uint32;
     scr_w, scr_h : sint32;
     wx, wy       : sint32;
     content      : Plv_obj;
@@ -3056,39 +3048,36 @@ var
 begin
     debug.tracer.push_trace('filebrowser.launch');
 
-    { Single instance guard }
-    if driver.video.windows.isWindowOpen(g_win_id) then begin
-        debug.tracer.pop_trace; exit;
-    end;
 
     scr_w := sint32(driver.video.frontBufferWidth);
     scr_h := sint32(driver.video.frontBufferHeight);
     wx    := (scr_w - WIN_W) div 2;
     wy    := (scr_h - WIN_H) div 2 - 30;
 
-    g_win_id := driver.video.windows.createWindow('Files', wx, wy, WIN_W, WIN_H,
+    win_id := driver.video.windows.createWindow('Files', wx, wy, WIN_W, WIN_H,
                                                   @onClose, nil);
-    if g_win_id = 0 then begin
+    if win_id = 0 then begin
         debug.tracer.pop_trace; exit;
     end;
 
-    content := driver.video.windows.getWindowContent(g_win_id);
+    content := driver.video.windows.getWindowContent(win_id);
     if content = nil then begin
-        driver.video.windows.destroyWindow(g_win_id);
-        g_win_id := 0;
+        driver.video.windows.destroyWindow(win_id);
+        win_id := 0;
         debug.tracer.pop_trace; exit;
     end;
 
     { Allocate and zero-initialise state }
     state := PFileBrowserState(kalloc(sizeof(TFileBrowserState)));
     memset(uint32(state), 0, sizeof(TFileBrowserState));
-    state^.win_id   := g_win_id;
+    state^.win_id   := win_id;
     state^.cur_path := stringCopy('/');
     state^.view_mode := vmDetail;
     state^.sort_col  := 0;   { name }
     state^.sort_asc  := true;
     state^.show_hidden := false;
-    g_state := state;
+    lv_obj_set_user_data(content, state);
+    state^.process_released := true;
 
     { ---- Content area: flex column ---- }
     lv_obj_set_style_layout(content, LV_LAYOUT_FLEX, 0);
@@ -3297,13 +3286,15 @@ begin
     state^.status_label := sl;
 
     { Register resize callback }
-    driver.video.windows.setWindowResizeCallback(g_win_id, @onResize);
+    driver.video.windows.setWindowResizeCallback(win_id, @onResize);
 
     { Create process so filebrowser appears in PS }
     ctx := proc.mgr.create('Files', @fb_entry, void(state), 1);
     if ctx <> nil then begin
+        state^.process_released := false;
+        proc.mgr.bindResource(ctx, rkCustom, void(state), @releaseFilesProcess);
         state^.pid := ctx^.ProcessID;
-        driver.video.windows.setWindowOwner(g_win_id, ctx^.ProcessID);
+        driver.video.windows.setWindowOwner(win_id, ctx^.ProcessID);
     end;
 
     { Create 50ms poll timer so LVGL can pick up async refresh data }
@@ -3332,8 +3323,6 @@ end;
 procedure init();
 begin
     debug.tracer.push_trace('filebrowser.init');
-    g_win_id := 0;
-    g_state  := nil;
     driver.video.desktop.registerProgram('Files', @launch);
     debug.tracer.pop_trace;
 end;

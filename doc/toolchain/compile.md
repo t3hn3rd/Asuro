@@ -34,7 +34,7 @@ docker compose run --rm builder iso --arch x86 --testonly
 docker compose run --rm builder iso --arch x86 --profile test:complex --testonly
 ```
 
-`--testonly` selects the standard test suite unless the effective profile is `test:complex`, which runs both suites. Test-only builds have separate caches. After printing the final test summary over COM1, the kernel requests power-off on a QEMU PC with SeaBIOS and ACPI enabled.
+`--testonly` selects the standard test suite unless the effective profile is `test:complex`, which runs both suites. Test-only builds have separate caches. The test-only kernel starts the scheduler and runs the VFS callback ownership tests in process context. After printing the final test summary over COM1, the kernel requests power-off on a QEMU PC with SeaBIOS and ACPI enabled.
 
 The standard suite was verified with 2 GiB of guest RAM. Run QEMU under a host-side timeout for regression testing.
 

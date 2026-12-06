@@ -52,6 +52,7 @@ function Shutdown : Boolean;
 implementation
 
 uses
+    driver.storage.vfs.types,
     io.syslog;
 
 var

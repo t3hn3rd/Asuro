@@ -22,6 +22,7 @@ unit driver.storage.types;
 interface
 
 uses
+    driver.storage.vfs.types,
     core.ds.types,
     core.ds.lists;
 
@@ -134,8 +135,6 @@ type
         eVolumeNotFound           { volume ID/path does not match any known volume }
     );
     PError = ^TError;
-    TChangeScope = (csObject, csChildren, csSubtree);
-
     { Forward declarations }
     PStorage_device  = ^TStorage_Device;
     PStorage_Volume  = ^TStorage_Volume;
@@ -201,7 +200,7 @@ type
     PPSetLabelHook = function(volume : PStorage_Volume; text : pchar) : TError;
     PPReleaseVolumeHook = procedure(volume : PStorage_Volume);
     PPIdentifyHook   = function(volume : PStorage_Volume) : boolean;
-    PPRenameFileHook = procedure(volume : PStorage_Volume; filePath : pchar; newName : pchar; status : puint32);
+    PPRenameItemHook = procedure(volume : PStorage_Volume; filePath : pchar; newName : pchar; status : puint32);
     { Offset-based read: reads byteCount bytes starting at byte offset into the file.
       Returns the number of bytes actually read.  ctx is the opaque per-file
       context returned by openFileCallback (nil when called without a handle). }
@@ -225,6 +224,9 @@ type
       var parameter.  Returning nil is legal (disables per-call fast-path). }
     PPOpenFileHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
     { Mode-aware open avoids creating a missing file during a read-only open. }
+    TFileCreatedCallback = procedure(callbackData : pointer);
+    PPOpenFileNotifyHook = function(volume : PStorage_Volume; directory, name : pchar;
+        allowCreate : boolean; var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
     PPOpenFileModeHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; allowCreate : boolean; var fileSize : uint32) : pointer;
     { Per-file close hook: frees the context allocated by openFileCallback. }
     PPCloseFileHook = procedure(ctx : pointer);
@@ -332,13 +334,15 @@ type
         createAsyncCallback : PPCreateAsyncHook;
         createDirAsyncCallback  : PPCreateDirAsyncHook;
         readDirAsyncCallback    : PPReadDirAsyncHook;
-        renameFileCallback      : PPRenameFileHook;
+        renameItemCallback      : PPRenameItemHook;
         { Per-file open/close — nil if FS does not cache per-file metadata }
         openFileCallback        : PPOpenFileHook;
+        openFileNotifyCallback  : PPOpenFileNotifyHook;
         openFileModeCallback    : PPOpenFileModeHook;
         closeFileCallback       : PPCloseFileHook;
         openDirectoryCallback   : PPOpenDirectoryHook;
         closeDirectoryCallback  : PPCloseFileHook;
+        reportsVFSMutations     : Boolean; { all directory mutations pass through VFS }
         queryChangeCallback     : PPQueryChangeHook;
         formatParamFlags        : uint32;
         validateLabelCallback   : PPValidateLabelHook;
@@ -358,6 +362,9 @@ type
         filesystem   : PFilesystem;
         isBootDrive  : boolean;
         lifecycleFlags : uint32;
+        VFSRegistrations : uint32; { provider directory registrations in progress }
+        VFSDetaching : Boolean;
+        VFSNeedsIdentify : Boolean; { last unmount released the provider context }
         labelText    : TVolumeLabel;
         fsPrivate    : pointer;      { FS-driver private data (e.g. PFATCache for FAT32) }
     end;

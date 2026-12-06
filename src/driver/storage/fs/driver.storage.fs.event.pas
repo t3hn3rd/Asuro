@@ -9,6 +9,7 @@ procedure UnitTest;
 implementation
 
 uses
+    driver.storage.vfs.types,
     boot.mgr,
     core.ds.lists,
     core.strings,
@@ -1045,8 +1046,8 @@ begin
     if declaration <> 0 then driver.storage.vfs.CloseFile(declaration);
     if subscriber <> 0 then driver.storage.vfs.CloseFile(subscriber);
     if publisher <> 0 then driver.storage.vfs.CloseFile(publisher);
-    driver.storage.vfs.DeleteDirectory('/dev/event/test.subscriber', nil);
-    driver.storage.vfs.DeleteDirectory('/dev/event/test.publisher', nil);
+    driver.storage.vfs.DeleteItem('/dev/event/test.subscriber', itDirectory, nil);
+    driver.storage.vfs.DeleteItem('/dev/event/test.publisher', itDirectory, nil);
 end;
 
 procedure TestManyRules(context : PTestContext);
@@ -1080,7 +1081,7 @@ begin
     end;
     test.harness.Assert(context, publications, 'create more than 32 publication declarations');
     test.harness.Assert(context, subscriptions, 'create more than 32 subscriptions');
-    driver.storage.vfs.DeleteDirectory(ENDPOINT, nil);
+    driver.storage.vfs.DeleteItem(ENDPOINT, itDirectory, nil);
 end;
 
 procedure TestPatterns(context : PTestContext);
@@ -1118,7 +1119,7 @@ begin
             driver.storage.vfs.CloseFile(marker);
         end;
         test.harness.Assert(@context, IsUnowned('test.eventd'), 'override detaches endpoint ownership');
-        test.harness.Assert(@context, driver.storage.vfs.DeleteDirectory(TEST_ENDPOINT, nil) = eNone, 'remove endpoint through VFS');
+        test.harness.Assert(@context, driver.storage.vfs.DeleteItem(TEST_ENDPOINT, itDirectory, nil) = eNone, 'remove endpoint through VFS');
         test.harness.Assert(@context, not HasEndpoint('test.eventd'), 'removed endpoint is absent');
     end;
     TestPatterns(@context);

@@ -795,7 +795,7 @@ begin
 end;
 
 procedure attach_worker(ctx : PProcessContext);
-var c : PMSDevice; d : PStorage_Device; sectors, sectorSize, i, flags : uint32;
+var c : PMSDevice; d : PStorage_Device; sectors, sectorSize, flags : uint32;
     claimed : boolean;
 begin
     c := PMSDevice(ctx^.Local);
@@ -832,14 +832,14 @@ begin
     d^.mergeMaxSectors := MAX_COMMAND_BYTES div sectorSize;
     d^.dispatchRead := @dispatch; d^.dispatchWrite := @dispatch;
     c^.Ready := true;
-    driver.storage.mgr.register_device(d);
-    { Manager copies the record; never keep the temporary descriptor. }
-    i := 0;
-    while i < driver.storage.mgr.get_device_count do begin
-        if driver.storage.mgr.get_device(i)^.controllerId0 = uint32(c) then begin
-            c^.Disk := driver.storage.mgr.get_device(i); break;
-        end;
-        inc(i);
+    if driver.storage.mgr.register_device(d, c^.Disk) <> eNone then begin
+        DL_Free(d^.volumes);
+        kfree(void(d));
+        c^.Offline := true;
+        finish_attach(c);
+        AttachBusy := false;
+        io.syslog.logln('USBMSC', 'Storage device registration failed.');
+        exit;
     end;
     kfree(void(d));
     finish_attach(c); AttachBusy := false;

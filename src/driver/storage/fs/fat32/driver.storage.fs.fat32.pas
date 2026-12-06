@@ -58,7 +58,9 @@ begin
     filesystem.identifyCallback := @identify_volume;
     filesystem.deleteFileCallback := @FAT32DeleteFile;
     filesystem.deleteDirCallback := @FAT32DeleteDir;
-    filesystem.renameFileCallback := @FAT32RenameFile;
+    filesystem.reportsVFSMutations := true;
+    filesystem.renameItemCallback := @FAT32RenameItem;
+    filesystem.openFileNotifyCallback := @FAT32OpenFileNotify;
     filesystem.openFileCallback := @FAT32OpenFile;
     filesystem.closeFileCallback := @FAT32CloseFile;
     filesystem.createDirAsyncCallback := nil;

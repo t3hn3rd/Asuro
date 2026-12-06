@@ -32,6 +32,7 @@ procedure relayout;
 implementation
 
 uses
+    driver.storage.vfs.types,
     io.syslog,
     core.ds.lists,
     memory.heap,

@@ -5,6 +5,7 @@ interface
 implementation
 
 uses
+    driver.storage.vfs.types,
     arch.x86.bda,
     boot.mgr,
     core.ds.lists,
@@ -162,7 +163,7 @@ begin
     CloseFile(handle);
 end;
 
-procedure RefreshConfiguration(registry, dhcp : TFileHandle);
+procedure RefreshConfiguration(registry : TWatchHandle; dhcp : TFileHandle);
 var
     flags : uint32;
     raw, manual, selected : TNameserverText;
@@ -175,6 +176,7 @@ begin
     if not ReadNetworkNumber('/cfg/asuro/net/protocol/dns/query-timeout-ms.u32', 4, timeout) or
        not ReadNetworkNumber('/cfg/asuro/net/protocol/dns/max-attempts.u8', 1, attempts) or
        (timeout = 0) or (timeout > 60000) or (attempts = 0) or (attempts > DHCP_MAX_NAMESERVERS) then begin
+        if CurrentProcess^.PendingMsg in [smTerminate, smKill] then exit;
         if (queryTimeout <> 0) or (maxAttempts <> 0) then
             io.syslog.logln('dnsd', 'Missing or invalid resolver settings.');
         queryTimeout := 0;
@@ -608,7 +610,7 @@ begin
     UnlockDNS(flags);
 end;
 
-procedure ResolveLookup(node : PDNSLabel; registry, dhcp : TFileHandle);
+procedure ResolveLookup(node : PDNSLabel; registry : TWatchHandle; dhcp : TFileHandle);
 var
     flags : uint32;
     entry : PDNSResult;
@@ -645,7 +647,7 @@ begin
     UnlockDNS(flags);
 end;
 
-procedure Run(context : PProcessContext; registry, root : TFileHandle);
+procedure Run(context : PProcessContext; registry, root : TWatchHandle);
 var
     watches : array[0..2] of TChangeWatch;
     dhcp : TFileHandle;
@@ -702,7 +704,8 @@ end;
 
 procedure Main(context : PProcessContext);
 var
-    registry, root : TFileHandle;
+    revision : uint64;
+    registry, root : TWatchHandle;
     node : PDNSLabel;
 begin
     if CreateDirectory(EVENT_PATH, nil) <> eNone then exit;
@@ -710,14 +713,14 @@ begin
             DeclareEvent(EVENT_PATH, 'dns.nameservers.changed', false)) then
         io.syslog.logln('dnsd', 'Could not declare resolver events.');
     if WaitRegistryDiscovery(EVENT_PATH, 0) then begin
-        registry := OpenDirectory('/cfg', nil);
+        WatchDirectory('/cfg', csSubtree, registry, revision);
         if registry <> 0 then begin
             if mountVolume(MOUNT_PATH, @volume) = pvRegistered then begin
                 io.syslog.logln('dnsd', 'Mounted /dev/net/protocol/dns.');
-                root := OpenDirectory(MOUNT_PATH, nil);
+                WatchDirectory(MOUNT_PATH, csObject, root, revision);
                 if root <> 0 then begin
                     Run(context, registry, root);
-                    CloseFile(root);
+                    UnwatchDirectory(root);
                 end;
                 while not InvalidateMountedVolume(@volume, MOUNT_PATH) do proc_sleep_ms(1);
                 while labels <> nil do begin
@@ -727,10 +730,10 @@ begin
                     kfree(void(node));
                 end;
             end else io.syslog.logln('dnsd', 'Could not mount /dev/net/protocol/dns.');
-            CloseFile(registry);
+            UnwatchDirectory(registry);
         end else io.syslog.logln('dnsd', 'Settings registry unavailable.');
     end;
-    DeleteDirectory(EVENT_PATH, nil);
+    DeleteItem(EVENT_PATH, itDirectory, nil);
 end;
 
 procedure Init;

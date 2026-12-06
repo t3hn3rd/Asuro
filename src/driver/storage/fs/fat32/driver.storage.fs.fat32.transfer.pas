@@ -404,6 +404,8 @@ var
     tempCtx  : pointer;
     fileSize : uint32;
     err      : TError;
+    wait     : TReadWait;
+    flags    : uint32;
 begin
     FAT32WriteFileAtOffset := 0;
     if buffer = nil then exit;
@@ -416,17 +418,24 @@ begin
     end;
     if ofi = nil then exit;
 
-    if byteCount = 0 then begin
-        FAT32EnsureDirEntry(ofi);
-        if tempCtx <> nil then
-            FAT32CloseFile(tempCtx);
-        exit;
+    if not ofi^.DirLoc.Valid then begin
+        wait.Done := 0;
+        wait.Bytes := 0;
+        wait.Process := CurrentProcess;
+        FAT32WriteFileAtOffsetAsync(volume, directory, fileName, offset, buffer, byteCount,
+            ofi, @wait.Bytes, @readWaitDone, @wait);
+        flags := SaveAndDisableInterrupts;
+        if (puint32(@wait.Done)^ = 0) and (wait.Process <> nil) then
+            wait.Process^.State := psAwaiting;
+        RestoreInterrupts(flags);
+        while puint32(@wait.Done)^ = 0 do asm hlt end;
+        FAT32WriteFileAtOffset := wait.Bytes;
+    end else if byteCount > 0 then begin
+        err := FAT32EnsureCapacityForWrite(ofi, offset, byteCount);
+        if err = eNone then
+            FAT32WriteFileAtOffset := transferSync(ofi, buffer, offset, byteCount, ftmWrite,
+                ofi^.ScratchSector, ofi^.ScratchSize);
     end;
-
-    err := FAT32EnsureCapacityForWrite(ofi, offset, byteCount);
-    if err = eNone then
-        FAT32WriteFileAtOffset := transferSync(ofi, buffer, offset, byteCount, ftmWrite,
-            ofi^.ScratchSector, ofi^.ScratchSize);
 
     if tempCtx <> nil then
         FAT32CloseFile(tempCtx);
@@ -453,7 +462,7 @@ begin
         exit;
     end;
 
-    asyncCtx := FAT32TransferAlloc(volume);
+    asyncCtx := FAT32TransferAlloc(volume, false);
     if asyncCtx = nil then begin
         if callback <> nil then callback(eOutOfMemory, callbackData);
         exit;
@@ -471,13 +480,60 @@ begin
     asyncContinue(asyncCtx);
 end;
 
+procedure startPreparedWrite(ctx : PFATTransferCtx);
+begin
+    if (ctx^.LastError <> eNone) or (ctx^.ByteCount = 0) then
+        asyncComplete(ctx, ctx^.LastError)
+    else
+        asyncContinue(ctx);
+end;
+
+procedure queueCreate(first : PFATTransferCtx);
+var
+    volume : PFATVolumeCtx;
+    current, following : PFATTransferCtx;
+    flags : uint32;
+begin
+    volume := first^.VolumeCtx;
+    flags := SaveAndDisableInterrupts;
+    if volume^.CreateTail <> nil then begin
+        volume^.CreateTail^.Next := first;
+        volume^.CreateTail := first;
+        RestoreInterrupts(flags);
+        exit;
+    end;
+    volume^.CreateTail := first;
+    RestoreInterrupts(flags);
+
+    { The first submitter drains metadata in task context. Each lookup sees
+      the preceding insertion, including when two opens use the same name. }
+    current := first;
+    repeat
+        current^.LastError := FAT32EnsureCapacityForWrite(current^.OpenFile,
+            current^.Offset, current^.ByteCount);
+        flags := SaveAndDisableInterrupts;
+        following := current^.Next;
+        if following = nil then volume^.CreateTail := nil;
+        RestoreInterrupts(flags);
+        current := following;
+    until current = nil;
+
+    { Release queue ownership before any transfer can complete inline and
+      submit another write. Completion recycles its context and Next field. }
+    current := first;
+    repeat
+        following := current^.Next;
+        startPreparedWrite(current);
+        current := following;
+    until current = nil;
+end;
+
 procedure FAT32WriteFileAtOffsetAsync(volume : PStorage_Volume; directory : pchar; fileName : pchar;
     offset : uint32; buffer : puint32; byteCount : uint32; ctx : pointer; bytesWritten : puint32;
     callback : TIOCallback; callbackData : pointer);
 var
     ofi      : PFATOpenFile;
     asyncCtx : PFATTransferCtx;
-    err      : TError;
 begin
     if bytesWritten <> nil then bytesWritten^ := 0;
     ofi := PFATOpenFile(ctx);
@@ -486,19 +542,12 @@ begin
         exit;
     end;
 
-    if byteCount = 0 then begin
-        err := FAT32EnsureDirEntry(ofi);
-        if callback <> nil then callback(err, callbackData);
+    if ofi^.DirLoc.Valid and (byteCount = 0) then begin
+        if callback <> nil then callback(eNone, callbackData);
         exit;
     end;
 
-    err := FAT32EnsureCapacityForWrite(ofi, offset, byteCount);
-    if err <> eNone then begin
-        if callback <> nil then callback(err, callbackData);
-        exit;
-    end;
-
-    asyncCtx := FAT32TransferAlloc(volume);
+    asyncCtx := FAT32TransferAlloc(volume, not ofi^.DirLoc.Valid);
     if asyncCtx = nil then begin
         if callback <> nil then callback(eOutOfMemory, callbackData);
         exit;
@@ -513,7 +562,11 @@ begin
     asyncCtx^.BytesOut := bytesWritten;
     asyncCtx^.Callback := callback;
     asyncCtx^.CallbackData := callbackData;
-    asyncContinue(asyncCtx);
+    if ofi^.DirLoc.Valid then begin
+        asyncCtx^.LastError := FAT32EnsureCapacityForWrite(ofi, offset, byteCount);
+        startPreparedWrite(asyncCtx);
+    end else
+        queueCreate(asyncCtx);
 end;
 
 end.

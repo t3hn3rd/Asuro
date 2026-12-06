@@ -31,6 +31,8 @@ uses
     arch.x86.bda;
 
 function  INTE : boolean;
+function SaveAndDisableInterrupts : uint32;
+procedure RestoreInterrupts(flags : uint32);
 procedure CLI();
 procedure STI();
 procedure GPF();
@@ -189,6 +191,18 @@ begin
         POP EDX
         POP EAX   
     end;  
+end;
+
+function SaveAndDisableInterrupts : uint32; assembler; nostackframe;
+asm
+    pushfd
+    cli
+    pop eax
+end;
+
+procedure RestoreInterrupts(flags : uint32);
+begin
+    if (flags and $200) <> 0 then STI;
 end;
 
 procedure CLI(); assembler; nostackframe;

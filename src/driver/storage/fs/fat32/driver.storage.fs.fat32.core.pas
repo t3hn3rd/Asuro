@@ -19,6 +19,8 @@ function FAT32GetVolumeInfo(volume : PStorage_Volume) : PFATVolumeInfo;
 procedure FAT32Flush(volume : PStorage_Volume);
 procedure FAT32ReleaseVolumeCtx(volume : PStorage_Volume);
 
+function FAT32OpenFileNotify(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
+                             var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
 function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
 procedure FAT32CloseFile(ctx : pointer);
 function FAT32GetFileSize(volume : PStorage_Volume; directory : pchar; fileName : pchar) : uint32;
@@ -26,9 +28,9 @@ function FAT32ReadDirectory(volume : PStorage_Volume; directory : pchar; statusO
 procedure FAT32CreateDirectory(volume : PStorage_Volume; directory : pchar; dirName : pchar; attributes : uint32; statusOut : puint32);
 procedure FAT32DeleteFile(volume : PStorage_Volume; filePath : pchar; statusOut : puint32);
 procedure FAT32DeleteDir(volume : PStorage_Volume; path : pchar; statusOut : puint32);
-procedure FAT32RenameFile(volume : PStorage_Volume; filePath : pchar; newName : pchar; statusOut : puint32);
+procedure FAT32RenameItem(volume : PStorage_Volume; filePath : pchar; newName : pchar; statusOut : puint32);
 
-function FAT32TransferAlloc(volume : PStorage_Volume) : PFATTransferCtx;
+function FAT32TransferAlloc(volume : PStorage_Volume; allowOverflow : boolean) : PFATTransferCtx;
 procedure FAT32TransferFree(ctx : PFATTransferCtx);
 
 function FAT32FindRunForOffset(ofi : PFATOpenFile; fileOffset : uint32;
@@ -38,7 +40,6 @@ function FAT32FindRunForOffset(ofi : PFATOpenFile; fileOffset : uint32;
     var outAvailableBytes : uint32) : boolean;
 
 function FAT32EnsureCapacityForWrite(ofi : PFATOpenFile; offset : uint32; byteCount : uint32) : TError;
-function FAT32EnsureDirEntry(ofi : PFATOpenFile) : TError;
 function FAT32GetReadLimit(ofi : PFATOpenFile; offset : uint32; byteCount : uint32) : uint32;
 function FAT32ClusterToLBA(info : PFATVolumeInfo; cluster : uint32) : uint32;
 
@@ -1189,7 +1190,7 @@ begin
     end;
 
     while bestSlot >= 0 do begin
-        driver.storage.mgr.storage_read(volume^.device, ctx^.DirHints[uint32(bestSlot)].SectorLBA, 1, buffer);
+        if driver.storage.mgr.storage_read(volume^.device, ctx^.DirHints[uint32(bestSlot)].SectorLBA, 1, buffer) <> eNone then exit;
         entryIdx := findFreeEntryInSector(buffer, info^.BootRecord.sectorSize div sizeof(TDirectory));
         if (entryIdx >= 0) and (uint32(entryIdx) = ctx^.DirHints[uint32(bestSlot)].EntryIdx) then begin
             loc.Valid := true;
@@ -1230,8 +1231,8 @@ begin
         fatForgetDirHintsForParent(volume, parentCluster);
 end;
 
-function locateDirEntry(volume : PStorage_Volume; info : PFATVolumeInfo; parentCluster : uint32;
-    cleanName : byteArray8; ext : pchar; var loc : TFATDirEntryLocation; buffer : puint32) : boolean;
+function lookupDirEntry(volume : PStorage_Volume; info : PFATVolumeInfo; parentCluster : uint32;
+    cleanName : byteArray8; ext : pchar; var loc : TFATDirEntryLocation; buffer : puint32; var status : TError) : boolean;
 var
     currentCluster : uint32;
     nextCluster    : uint32;
@@ -1242,7 +1243,8 @@ var
     clusterLBA     : uint32;
     iterCount      : uint32;
 begin
-    locateDirEntry := false;
+    status := eNone;
+    lookupDirEntry := false;
     loc.Valid := false;
     if (info = nil) or (parentCluster < 2) then exit;
 
@@ -1258,14 +1260,15 @@ begin
 
         clusterLBA := FAT32ClusterToLBA(info, currentCluster);
         for ds := 0 to info^.BootRecord.spc - 1 do begin
-            driver.storage.mgr.storage_read(volume^.device, clusterLBA + ds, 1, buffer);
+            status := driver.storage.mgr.storage_read(volume^.device, clusterLBA + ds, 1, buffer);
+            if status <> eNone then exit;
             entryIdx := findEntryInSector(buffer, entriesPerSec, cleanName, ext, hitEnd);
             if entryIdx >= 0 then begin
                 loc.Valid := true;
                 loc.ParentCluster := parentCluster;
                 loc.SectorLBA := clusterLBA + ds;
                 loc.EntryIdx := uint32(entryIdx);
-                locateDirEntry := true;
+                lookupDirEntry := true;
                 exit;
             end;
             if hitEnd then
@@ -1278,6 +1281,13 @@ begin
         currentCluster := nextCluster;
         iterCount := iterCount + 1;
     end;
+end;
+
+function locateDirEntry(volume : PStorage_Volume; info : PFATVolumeInfo; parentCluster : uint32;
+    cleanName : byteArray8; ext : pchar; var loc : TFATDirEntryLocation; buffer : puint32) : boolean;
+var status : TError;
+begin
+    locateDirEntry := lookupDirEntry(volume, info, parentCluster, cleanName, ext, loc, buffer, status);
 end;
 
 function locateFreeDirEntry(volume : PStorage_Volume; info : PFATVolumeInfo; parentCluster : uint32;
@@ -1311,7 +1321,7 @@ begin
 
         clusterLBA := FAT32ClusterToLBA(info, currentCluster);
         for ds := 0 to info^.BootRecord.spc - 1 do begin
-            driver.storage.mgr.storage_read(volume^.device, clusterLBA + ds, 1, buffer);
+            if driver.storage.mgr.storage_read(volume^.device, clusterLBA + ds, 1, buffer) <> eNone then exit;
             entryIdx := findFreeEntryInSector(buffer, entriesPerSec);
             if entryIdx >= 0 then begin
                 loc.Valid := true;
@@ -1388,42 +1398,75 @@ begin
     resolveDirectoryCluster := true;
 end;
 
-function FAT32EnsureDirEntry(ofi : PFATOpenFile) : TError;
+function adoptDirectoryEntry(ofi : PFATOpenFile; const location : TFATDirEntryLocation; buffer : puint32) : boolean;
+var entry : PDirectory;
+begin
+    entry := @PDirectory(buffer)[location.EntryIdx];
+    ofi^.FirstCluster := dirFirstCluster(entry);
+    ofi^.ByteSize := entry^.byteSize;
+    if (ofi^.FirstCluster >= 2) and not buildRunMap(ofi^.Volume, ofi^.VolumeInfo, ofi^.FirstCluster, ofi^.RunMap) then
+        exit(false);
+    ofi^.AllocClusters := ofi^.RunMap.TotalClusters;
+    ofi^.DirLoc := location;
+    ofi^.Exists := true;
+    adoptDirectoryEntry := true;
+end;
+
+function ensureDirEntry(ofi : PFATOpenFile) : TError;
 var
     sectorBuf : puint32;
     rawDir    : PDirectory;
+    location : TFATDirEntryLocation;
+    status : TError;
 begin
-    FAT32EnsureDirEntry := eNone;
+    ensureDirEntry := eNone;
     if ofi = nil then begin
-        FAT32EnsureDirEntry := eInvalidArgument;
+        ensureDirEntry := eInvalidArgument;
         exit;
     end;
     if ofi^.DirLoc.Valid then exit;
 
     sectorBuf := puint32(kalloc(ofi^.VolumeInfo^.BootRecord.sectorSize));
     if sectorBuf = nil then begin
-        FAT32EnsureDirEntry := eOutOfMemory;
+        ensureDirEntry := eOutOfMemory;
         exit;
     end;
 
-    if not locateFreeDirEntry(ofi^.Volume, ofi^.VolumeInfo, ofi^.DirLoc.ParentCluster, ofi^.DirLoc, sectorBuf) then begin
+    location := ofi^.DirLoc;
+    if lookupDirEntry(ofi^.Volume, ofi^.VolumeInfo, location.ParentCluster, ofi^.CleanName,
+                      ofi^.ExtPart, location, sectorBuf, status) then begin
+        if adoptDirectoryEntry(ofi, location, sectorBuf) then status := eNone
+        else status := eIOError;
         kfree(sectorBuf);
-        FAT32EnsureDirEntry := eDirectoryFull;
+        exit(status);
+    end;
+    if status <> eNone then begin
+        kfree(sectorBuf);
+        exit(status);
+    end;
+    if not locateFreeDirEntry(ofi^.Volume, ofi^.VolumeInfo, ofi^.DirLoc.ParentCluster, location, sectorBuf) then begin
+        kfree(sectorBuf);
+        ensureDirEntry := eDirectoryFull;
         exit;
     end;
 
-    rawDir := @PDirectory(sectorBuf)[ofi^.DirLoc.EntryIdx];
+    rawDir := @PDirectory(sectorBuf)[location.EntryIdx];
     memset(uint32(rawDir), 0, sizeof(TDirectory));
     rawDir^.fileName := ofi^.CleanName;
     rawDir^.attributes := 0;
     fillFatExt(rawDir^.fileExtension, ofi^.ExtPart);
     rawDir^.byteSize := 0;
     setDirFirstCluster(rawDir, 0);
-    fatRememberFreeEntryFromBuffer(ofi^.Volume, ofi^.DirLoc.ParentCluster, ofi^.DirLoc.SectorLBA,
-        sectorBuf, ofi^.VolumeInfo^.BootRecord.sectorSize div sizeof(TDirectory));
-    driver.storage.mgr.storage_write(ofi^.Volume^.device, ofi^.DirLoc.SectorLBA, 1, sectorBuf);
+    status := driver.storage.mgr.storage_write(ofi^.Volume^.device, location.SectorLBA, 1, sectorBuf);
+    if status = eNone then begin
+        ofi^.DirLoc := location;
+        ofi^.Exists := true;
+        fatRememberFreeEntryFromBuffer(ofi^.Volume, location.ParentCluster, location.SectorLBA,
+            sectorBuf, ofi^.VolumeInfo^.BootRecord.sectorSize div sizeof(TDirectory));
+        if Assigned(ofi^.CreatedCallback) then ofi^.CreatedCallback(ofi^.CallbackData);
+    end;
     kfree(sectorBuf);
-    ofi^.Exists := true;
+    ensureDirEntry := status;
 end;
 
 procedure fatUpdateAllocHint(volume : PStorage_Volume; info : PFATVolumeInfo; nextCluster : uint32);
@@ -1668,10 +1711,8 @@ begin
         exit;
     end;
 
-    if byteCount = 0 then exit;
-
-    FAT32EnsureCapacityForWrite := FAT32EnsureDirEntry(ofi);
-    if FAT32EnsureCapacityForWrite <> eNone then
+    FAT32EnsureCapacityForWrite := ensureDirEntry(ofi);
+    if (FAT32EnsureCapacityForWrite <> eNone) or (byteCount = 0) then
         exit;
 
     { Register as a writer the first time we extend this file (DirLoc is now valid) }
@@ -1684,7 +1725,7 @@ begin
     if needClusters > ofi^.AllocClusters then begin
         reserve := fatPreallocClusterCount(ofi^.VolumeInfo^.BytesPerCluster);
         targetClusters := ofi^.AllocClusters + reserve;
-        if targetClusters < needClusters then
+        if (targetClusters > ofi^.VolumeInfo^.MaxCluster - 2) or (targetClusters < needClusters) then
             targetClusters := needClusters;
     end;
 
@@ -1711,6 +1752,8 @@ begin
             ofi^.FirstCluster := firstNew;
     end else begin
         tempRuns := findFreeClusterRuns(ofi^.Volume, ofi^.VolumeInfo, extraClusters);
+        if (tempRuns = nil) and (targetClusters > needClusters) then
+            tempRuns := findFreeClusterRuns(ofi^.Volume, ofi^.VolumeInfo, needClusters - ofi^.AllocClusters);
         if tempRuns = nil then begin
             FAT32EnsureCapacityForWrite := eDiskFull;
             exit;
@@ -1747,7 +1790,7 @@ begin
     ofi^.MetaDirty := true;
 end;
 
-function FAT32TransferAlloc(volume : PStorage_Volume) : PFATTransferCtx;
+function FAT32TransferAlloc(volume : PStorage_Volume; allowOverflow : boolean) : PFATTransferCtx;
 var
     volCtx : PFATVolumeCtx;
     ctx    : PFATTransferCtx;
@@ -1763,11 +1806,18 @@ begin
         volCtx^.TransferFreeList := pointer(ctx^.Next);
     asm popf end;
 
-    if ctx = nil then exit;
-    idx := (uint32(ctx) - uint32(volCtx^.TransferPoolBuf)) div sizeof(TFATTransferCtx);
-    memset(uint32(ctx), 0, sizeof(TFATTransferCtx));
+    if ctx = nil then begin
+        if not allowOverflow then exit;
+        ctx := PFATTransferCtx(kalloc(sizeof(TFATTransferCtx) + volCtx^.Info.BootRecord.sectorSize));
+        if ctx = nil then exit;
+        ctx^.HeapAllocated := true;
+        ctx^.ScratchSector := puint32(uint32(ctx) + sizeof(TFATTransferCtx));
+    end else begin
+        idx := (uint32(ctx) - uint32(volCtx^.TransferPoolBuf)) div sizeof(TFATTransferCtx);
+        memset(uint32(ctx), 0, sizeof(TFATTransferCtx));
+        ctx^.ScratchSector := puint32(uint32(volCtx^.TransferScratchBuf) + idx * volCtx^.Info.BootRecord.sectorSize);
+    end;
     ctx^.VolumeCtx := volCtx;
-    ctx^.ScratchSector := puint32(uint32(volCtx^.TransferScratchBuf) + (idx * volCtx^.Info.BootRecord.sectorSize));
     ctx^.ScratchSize := volCtx^.Info.BootRecord.sectorSize;
     FAT32TransferAlloc := ctx;
 end;
@@ -1777,6 +1827,10 @@ var
     volCtx : PFATVolumeCtx;
 begin
     if ctx = nil then exit;
+    if ctx^.HeapAllocated then begin
+        kfree(void(ctx));
+        exit;
+    end;
     volCtx := ctx^.VolumeCtx;
     if volCtx = nil then exit;
     asm pushf; cli end;
@@ -1838,17 +1892,13 @@ begin
     end;
     if sectorBuf <> nil then begin
         if locateDirEntry(volume, info, parentCluster, cleanName, extPart, ofi^.DirLoc, sectorBuf) then begin
-            ofi^.Exists := true;
-            ofi^.FirstCluster := dirFirstCluster(@PDirectory(sectorBuf)[ofi^.DirLoc.EntryIdx]);
-            ofi^.ByteSize := PDirectory(sectorBuf)[ofi^.DirLoc.EntryIdx].byteSize;
-            if (ofi^.FirstCluster >= 2) and not buildRunMap(volume, info, ofi^.FirstCluster, ofi^.RunMap) then begin
+            if not adoptDirectoryEntry(ofi, ofi^.DirLoc, sectorBuf) then begin
                 kfree(sectorBuf);
                 if namePart <> nil then kfree(void(namePart));
                 if extPart <> nil then kfree(void(extPart));
                 FAT32CloseFile(ofi);
                 exit;
             end;
-            ofi^.AllocClusters := ofi^.RunMap.TotalClusters;
         end;
         kfree(sectorBuf);
     end;
@@ -1857,6 +1907,18 @@ begin
     if extPart <> nil then kfree(void(extPart));
     fileSize := ofi^.ByteSize;
     FAT32OpenFile := ofi;
+end;
+
+function FAT32OpenFileNotify(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
+                             var size : uint32; created : TFileCreatedCallback; callbackData : pointer) : pointer;
+var fileCtx : PFATOpenFile;
+begin
+    fileCtx := PFATOpenFile(FAT32OpenFile(volume, directory, name, size));
+    if (fileCtx <> nil) and not fileCtx^.Exists then begin
+        fileCtx^.CreatedCallback := created;
+        fileCtx^.CallbackData := callbackData;
+    end;
+    FAT32OpenFileNotify := fileCtx;
 end;
 
 procedure FAT32CloseFile(ctx : pointer);
@@ -2475,7 +2537,7 @@ begin
     if statusOut <> nil then statusOut^ := ord(resultErr);
 end;
 
-procedure FAT32RenameFile(volume : PStorage_Volume; filePath : pchar; newName : pchar; statusOut : puint32);
+procedure FAT32RenameItem(volume : PStorage_Volume; filePath : pchar; newName : pchar; statusOut : puint32);
 var
     info          : PFATVolumeInfo;
     parentDir     : pchar = nil;

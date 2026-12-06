@@ -28,8 +28,10 @@ an empty effective list when there is no active DHCP DNS lease.
 Any process can create domain label directories under `/dev/net/protocol/dns`,
 such as `com/site/my`. Labels are displayed in lowercase. Creating
 `com/site/my/@` queues an IPv4 lookup for `my.site.com`. Concurrent
-callers share the result. Open and read the existing file to retrieve the
-answer. A status-bearing read returns `eNoFreeSlot` while pending.
+callers share the result. Use `omCreate` to queue the lookup, acquire an
+`omRead` handle to the same path, then close the creation handle. Wait and
+read through the read handle. A read on the creation handle returns
+`eWriteOnly`. A status-bearing read on a pending result returns `eNoFreeSlot`.
 `AwaitChange` wakes when the results are ready. The file contains one
 IPv4 address per line or a short error message.
 

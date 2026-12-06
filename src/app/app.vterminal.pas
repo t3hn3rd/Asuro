@@ -16,6 +16,7 @@ unit app.vterminal;
 interface
 
 uses
+    driver.storage.vfs.types,
     driver.video.lvgl, driver.video, driver.video.windows, driver.video.desktop, driver.hid.keyboard, debug.tracer,
     core.strings, core.util, arch.x86.util, memory.heap, core.version, io.stdio, driver.storage.vfs,
     proc.mgr, proc.types, core.ds.lists, core.ds.hashmap, driver.storage.filedispatch;

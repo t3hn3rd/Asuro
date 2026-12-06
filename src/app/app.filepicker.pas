@@ -56,6 +56,7 @@ procedure show_save(title        : pchar;
 implementation
 
 uses
+    driver.storage.vfs.types,
     core.ds.hashmap,
     memory.heap,
     driver.video.lvgl,
@@ -271,18 +272,18 @@ end;
 procedure fp_collect_cb(key: pchar; data: void; ud: void);
 var
     ctx : PFPCollectCtx;
-    obj : PVFSObject;
+    obj : PVFSItem;
 begin
     ctx := PFPCollectCtx(ud);
-    obj := PVFSObject(data);
+    obj := PVFSItem(data);
     if (ctx = nil) or (obj = nil) then exit;
-    case obj^.ObjectType of
-        otVDIRECTORY, otDRIVE, otDIRECTORY, otMOUNT, otSYMLINK:
+    case obj^.ItemType of
+        itVirtualDirectory, itDrive, itDirectory, itMount, itSymlink:
             if ctx^.dir_count < ENTRY_MAX then begin
                 ctx^.dir_names^[ctx^.dir_count] := key;
                 ctx^.dir_count := ctx^.dir_count + 1;
             end;
-        otFILE, otVFILE:
+        itFile, itVirtualFile:
             if stringEndsWith(key, ctx^.filter) then
                 if ctx^.file_count < ENTRY_MAX then begin
                     ctx^.file_names^[ctx^.file_count] := key;

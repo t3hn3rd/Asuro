@@ -22,6 +22,7 @@ procedure init;
 implementation
 
 uses
+    driver.storage.vfs.types,
     boot.mgr,
     boot.splash,
     driver.storage.fs.registry,

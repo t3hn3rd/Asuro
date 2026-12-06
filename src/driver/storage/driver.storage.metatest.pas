@@ -1,27 +1,68 @@
 unit driver.storage.metatest;
 
 interface
+procedure TestWatchVolume;
 procedure UnitTest;
 procedure init;
 
 implementation
-uses boot.mgr, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
+uses driver.storage.vfs.types, driver.storage.vfs, driver.storage.fs.mgr, proc.mgr, boot.mgr, io.stdio, io.syslog, memory.heap, core.util, core.ds.cfifo,
+     core.ds.lists, arch.x86.util,
      driver.storage.types, driver.storage.mgr, driver.storage.vol.mbr,
      driver.storage.vol.mgr, driver.storage.fs.fat32.types,
-     driver.storage.fs.fat32.vol, driver.storage.fs.fat32.labels, core.strings, test.harness;
+     driver.storage.fs.ext2.core, driver.storage.fs.ext2.format,
+     driver.storage.fs.fat32.core, driver.storage.fs.fat32.transfer, driver.storage.fs.fat32.vol, driver.storage.fs.fat32.labels, core.strings, test.harness;
 
 type
+    PQueuedCreate = ^TQueuedCreate;
+    TQueuedCreate = record
+        Volume : PStorage_Volume;
+        Handles : array[0..2] of pointer;
+        Created, Buffer, Count : uint32;
+        Order : array[0..2] of uint32;
+        Errors : array[0..2] of TError;
+        ReturnedPending : boolean;
+    end;
+    TCreateResult = record
+        Fixture : PQueuedCreate;
+        Index : uint32;
+    end;
+    PCreateResult = ^TCreateResult;
     PMock = ^TMock;
     TMock = record
         Data : puint8;
+        DuringWrite : PCreateResult;
         Writes, FailWrite, Callbacks, Depth, MaxDepth : uint32;
         MaxReadSectors, FailReadLBA : uint32;
         Error : TError;
         OutOfBounds, FailRead : boolean;
     end;
 
+procedure recordCreate(error : TError; data : pointer);
+var result : PCreateResult;
+    fixture : PQueuedCreate;
+begin
+    result := PCreateResult(data);
+    fixture := result^.Fixture;
+    if fixture^.Count < 3 then fixture^.Order[fixture^.Count] := result^.Index;
+    inc(fixture^.Count);
+    fixture^.Errors[result^.Index] := error;
+end;
+
+procedure overlapCreates(results : PCreateResult);
+var fixture : PQueuedCreate;
+    i : uint32;
+begin
+    fixture := results^.Fixture;
+    for i := 1 to 2 do
+        FAT32WriteFileAtOffsetAsync(fixture^.Volume, '', '', 0, @fixture^.Buffer, 0,
+            fixture^.Handles[i], nil, @recordCreate, @results[i]);
+    fixture^.ReturnedPending := fixture^.Count = 0;
+end;
+
 procedure dispatch(device : PStorage_Device; request : PIORequest);
 var m : PMock; offset, size : uint32;
+    results : PCreateResult;
 begin
     m := PMock(device^.controllerId0);
     if (request^.LBA >= device^.maxSectorCount) or
@@ -37,6 +78,11 @@ begin
     end;
     offset := request^.LBA*512; size := request^.SectorCount*512;
     if request^.RequestType = ioWrite then begin
+        if m^.DuringWrite <> nil then begin
+            results := m^.DuringWrite;
+            m^.DuringWrite := nil;
+            overlapCreates(results);
+        end;
         Inc(m^.Writes);
         if m^.Writes = m^.FailWrite then begin complete_io(request, false, eIOError); exit; end;
         memcpy(uint32(request^.Buffer), uint32(m^.Data)+offset, size);
@@ -49,8 +95,325 @@ procedure completion(error : TError; data : pointer);
 var m : PMock;
 begin m := PMock(data); Inc(m^.Callbacks); m^.Error := error; end;
 
+procedure countCreation(data : pointer);
+begin
+    inc(puint32(data)^);
+end;
+
+type
+    PWatchProbe = ^TWatchProbe;
+    TWatchProbe = record
+        Count, Unexpected : uint32;
+        Event : TVFSWatchEvent;
+        Path, Previous : pchar;
+    end;
+
+procedure ObserveWatch(event : TVFSWatchEvent; path, previous : pchar; data : pointer);
+var probe : PWatchProbe;
+begin
+    probe := PWatchProbe(data);
+    if (event <> probe^.Event) or not stringEquals(path, probe^.Path) or
+       ((previous = nil) <> (probe^.Previous = nil)) then inc(probe^.Unexpected)
+    else if previous <> nil then
+        if not stringEquals(previous, probe^.Previous) then inc(probe^.Unexpected);
+    inc(probe^.Count);
+end;
+
+procedure ExpectEvent(var probe : TWatchProbe; event : TVFSWatchEvent; path, previous : pchar);
+begin
+    probe.Event := event;
+    probe.Path := path;
+    probe.Previous := previous;
+end;
+
+function Received(var probe : TWatchProbe; count : uint32) : boolean;
+var i : uint32;
+begin
+    for i := 1 to 256 do begin
+        if puint32(@probe.Count)^ >= count then break;
+        proc_yield;
+    end;
+    Received := (probe.Count = count) and (probe.Unexpected = 0);
+end;
+
+procedure TestMountedWatches(volume : PStorage_Volume; context : PTestContext);
+const base = '/watch_ext2';
+var child, tree, parent : TWatchProbe;
+    direct, subtree, ancestor, replacement : TWatchHandle;
+    handle : TFileHandle;
+    status : TError;
+begin
+    memset(uint32(@child),0,sizeof(child));
+    memset(uint32(@tree),0,sizeof(tree));
+    memset(uint32(@parent),0,sizeof(parent));
+    mountVolume(base, volume);
+    CreateDirectory(base+'/a', nil);
+    CreateDirectory(base+'/a/w', nil);
+    direct := WatchDirectory(base+'/a/w', @ObserveWatch, @child);
+    subtree := WatchDirectory(base+'/a/w', @ObserveWatch, @tree, csSubtree);
+    ancestor := WatchDirectory(base, @ObserveWatch, @parent, csSubtree);
+    test.harness.Assert(context, (direct <> 0) and (subtree <> 0) and (ancestor <> 0),
+        'ext2 registers child and subtree watches on real directories');
+    ExpectEvent(parent,weRenamed,base+'/a/new',base+'/a/w');
+    status := RenameItem(base+'/a/w','new',nil);
+    test.harness.Assert(context,(status=eNone) and Received(parent,1),'directory rename delivers both filesystem paths once');
+    ExpectEvent(child,weCreated,base+'/a/new/deep',nil);
+    ExpectEvent(tree,weCreated,base+'/a/new/deep',nil);
+    ExpectEvent(parent,weCreated,base+'/a/new/deep',nil);
+    status := CreateDirectory(base+'/a/new/deep',nil);
+    test.harness.Assert(context,(status=eNone) and Received(child,1) and Received(tree,1) and Received(parent,2),
+        'both watches follow the renamed directory');
+    ExpectEvent(parent,weRenamed,base+'/b',base+'/a');
+    status := RenameItem(base+'/a','b',nil);
+    test.harness.Assert(context,(status=eNone) and Received(parent,3),'ancestor rename reports old and new paths');
+    ExpectEvent(tree,weCreated,base+'/b/new/deep/file',nil);
+    ExpectEvent(parent,weCreated,base+'/b/new/deep/file',nil);
+    status := driver.storage.vfs.OpenFile(base+'/b/new/deep/file',omCreate,handle);
+    if handle <> 0 then driver.storage.vfs.CloseFile(handle);
+    test.harness.Assert(context,(status=eNone) and Received(tree,2) and Received(parent,4) and (child.Count=1),
+        'subtree follows renamed ancestor and sees grandchild file creation');
+    ExpectEvent(parent,weCreated,base+'/sibling',nil);
+    CreateDirectory(base+'/sibling',nil);
+    test.harness.Assert(context,Received(parent,5) and (tree.Count=2) and (child.Count=1),
+        'unrelated sibling leaves both nested watches quiet');
+    ExpectEvent(child,weCreated,base+'/b/new/item',nil);
+    ExpectEvent(tree,weCreated,base+'/b/new/item',nil);
+    ExpectEvent(parent,weCreated,base+'/b/new/item',nil);
+    status := driver.storage.vfs.OpenFile(base+'/b/new/item',omCreate,handle);
+    if handle <> 0 then driver.storage.vfs.CloseFile(handle);
+    test.harness.Assert(context,(status=eNone) and Received(child,2) and Received(tree,3) and Received(parent,6),
+        'direct file creation after ancestor rename reaches both watches');
+    UnwatchDirectory(ancestor);
+    DeleteItem(base+'/b/new/item', itFile,nil);
+    DeleteItem(base+'/b/new/deep/file', itFile,nil);
+    DeleteItem(base+'/b/new/deep', itDirectory,nil);
+    status := DeleteItem(base+'/b/new', itDirectory,nil);
+    CreateDirectory(base+'/b/new',nil);
+    replacement := WatchDirectory(base+'/b/new', @ObserveWatch, @child);
+    test.harness.Assert(context,(status=eNone) and (replacement<>0) and
+        (UnwatchDirectory(direct)=eInvalidHandle) and (UnwatchDirectory(subtree)=eInvalidHandle),
+        'deletion retires both watch identities across recreation');
+    status := eUnknown;
+    if InvalidateMountedVolume(volume,base) then status := eNone;
+    PMock(volume^.device^.controllerId0)^.FailRead := true;
+    test.harness.Assert(context, mountVolume(base,volume) <> pvRegistered,
+        'failed provider re-identification cannot publish a broken mount');
+    PMock(volume^.device^.controllerId0)^.FailRead := false;
+    test.harness.Assert(context, mountVolume(base,volume) = pvRegistered,
+        'remount retries provider initialization after a read error');
+    direct := WatchDirectory(base+'/b/new', @ObserveWatch, @child);
+    test.harness.Assert(context,(status=eNone) and (direct<>0) and (UnwatchDirectory(replacement)=eInvalidHandle)
+        and (UnwatchDirectory(direct)=eNone),'remount preserves directory contents and rejects the old watch');
+    InvalidateVolume(volume);
+end;
+
+procedure TestWatchVolume;
+var device : PStorage_Device;
+    volume : PStorage_Volume;
+    mock : PMock;
+    params : TFSFormatParams;
+    context : TTestContext;
+begin
+    test.harness.Start(@context,'driver.storage.ext2.watches');
+    device := PStorage_Device(kalloc(sizeof(TStorage_Device)));
+    volume := PStorage_Volume(kalloc(sizeof(TStorage_Volume)));
+    mock := PMock(kalloc(sizeof(TMock)));
+    device^.maxSectorCount := 1024;
+    mock^.Data := puint8(kalloc(device^.maxSectorCount*512));
+    device^.controllerId0 := uint32(mock);
+    device^.sectorSize := 512;
+    device^.writable := true;
+    device^.maxActive := 1;
+    device^.dispatchRead := @dispatch;
+    device^.dispatchWrite := @dispatch;
+    device^.requestQueue := CFIFO_New(sizeof(pointer),8);
+    volume^.device := device;
+    volume^.sectorCount := device^.maxSectorCount;
+    volume^.sectorSize := 512;
+    volume^.filesystem := find_filesystem_by_name('EXT2');
+    memset(uint32(@params),0,sizeof(params));
+    params.Version := 1;
+    params.Flags := FS_FORMAT_PARAM_CLUSTER_SIZE;
+    params.ClusterSize := 2;
+    if (volume^.filesystem<>nil) and (FormatVolume(volume,volume^.sectorCount,0,@params)=eNone) and
+       Identify(volume) then TestMountedWatches(volume,@context)
+    else test.harness.Assert(@context,false,'format and identify ext2 watch fixture');
+    CFIFO_Free(device^.requestQueue);
+    kfree(void(mock^.Data));
+    kfree(void(mock));
+    kfree(void(volume));
+    kfree(void(device));
+    test.harness.Finish(@context);
+end;
+
+procedure TestExt2Creation(volume : PStorage_Volume; var params : TFSFormatParams; context : PTestContext);
+var handle : pointer;
+    count, size : uint32;
+begin
+    params.ClusterSize := 2;
+    if (FormatVolume(volume, volume^.sectorCount, volume^.sectorStart, @params) <> eNone) or
+       not Identify(volume) then begin
+        test.harness.Assert(context, false, 'prepare memory-backed ext2 creation fixture');
+        exit;
+    end;
+    count := 0;
+    handle := OpenFileNotify(volume, '', 'entry', true, size, @countCreation, @count);
+    test.harness.Assert(context, (handle <> nil) and (count = 1), 'ext2 reports insertion during open');
+    CloseFile(handle);
+    handle := OpenFileNotify(volume, '', 'entry', true, size, @countCreation, @count);
+    test.harness.Assert(context, (handle <> nil) and (count = 1), 'ext2 reopening an existing file emits no creation');
+    CloseFile(handle);
+    driver.storage.fs.ext2.core.ReleaseVolume(volume);
+end;
+
+procedure TestQueuedCreates(volume : PStorage_Volume; mock : PMock; context : PTestContext;
+    firstName, otherName : pchar; failFirst, syncFirst : boolean);
+var
+    fixture : TQueuedCreate;
+    results : array[0..2] of TCreateResult;
+    names : array[0..2] of pchar;
+    i, size, bytes, readBack : uint32;
+    firstError : TError;
+    reserved, slot : PFATTransferCtx;
+begin
+    memset(uint32(@fixture), 0, sizeof(fixture));
+    fixture.Volume := volume;
+    names[0] := firstName;
+    names[1] := otherName;
+    names[2] := firstName;
+    for i := 0 to 2 do begin
+        fixture.Handles[i] := FAT32OpenFileNotify(volume, '', names[i], true, size,
+            @countCreation, @fixture.Created);
+        results[i].Fixture := @fixture;
+        results[i].Index := i;
+    end;
+    reserved := nil;
+    firstError := eNone;
+    if failFirst then begin
+        { Hold every pooled transfer while the failed write and its successors run. }
+        repeat
+            slot := FAT32TransferAlloc(volume, false);
+            if slot <> nil then begin
+                slot^.Next := reserved;
+                reserved := slot;
+            end;
+        until slot = nil;
+        firstError := eIOError;
+        mock^.FailWrite := mock^.Writes + 1;
+    end;
+    mock^.DuringWrite := @results[0];
+    if syncFirst then begin
+        fixture.Buffer := $12345678;
+        bytes := FAT32WriteFileAtOffset(volume, '', firstName, 0, @fixture.Buffer,
+            sizeof(fixture.Buffer), fixture.Handles[0]);
+        test.harness.Assert(context, bytes = sizeof(fixture.Buffer), 'synchronous create returns the bytes written');
+    end else
+        FAT32WriteFileAtOffsetAsync(volume, '', firstName, 0, @fixture.Buffer, 0,
+            fixture.Handles[0], nil, @recordCreate, @results[0]);
+    mock^.DuringWrite := nil;
+    mock^.FailWrite := 0;
+    while reserved <> nil do begin
+        slot := reserved;
+        reserved := reserved^.Next;
+        FAT32TransferFree(slot);
+    end;
+    test.harness.Assert(context, fixture.ReturnedPending, 'overlapping creates return pending during directory I/O');
+    if syncFirst then
+        test.harness.Assert(context, (fixture.Count = 2) and (fixture.Order[0] = 1) and
+            (fixture.Order[1] = 2), 'async creates overlapping a synchronous write complete once in order')
+    else
+        test.harness.Assert(context, (fixture.Count = 3) and (fixture.Order[0] = 0) and
+        (fixture.Order[1] = 1) and (fixture.Order[2] = 2), 'three empty writes complete once each in FIFO order');
+    test.harness.Assert(context, (fixture.Errors[0] = firstError) and (fixture.Errors[1] = eNone) and
+        (fixture.Errors[2] = eNone), 'each queued create receives its own result');
+    test.harness.Assert(context, fixture.Created = 2, 'overlapping writes publish each created name once');
+    for i := 0 to 2 do FAT32CloseFile(fixture.Handles[i]);
+    for i := 0 to 1 do begin
+        fixture.Handles[i] := FAT32OpenFileNotify(volume, '', names[i], false, size, nil, nil);
+        test.harness.Assert(context, fixture.Handles[i] <> nil, 'queued file can be reopened without creation');
+        if syncFirst and (i = 0) and (fixture.Handles[i] <> nil) then begin
+            readBack := 0;
+            bytes := FAT32ReadFileAtOffset(volume, '', firstName, 0, @readBack, sizeof(readBack), fixture.Handles[i]);
+            test.harness.Assert(context, (bytes = sizeof(readBack)) and (readBack = fixture.Buffer),
+                'synchronous payload survives close and reopen with contending creators');
+        end;
+        FAT32CloseFile(fixture.Handles[i]);
+    end;
+end;
+
+procedure TestFATCreation(volume : PStorage_Volume; mock : PMock; context : PTestContext);
+var first, second : pointer;
+    count, size, buffer : uint32;
+begin
+    count := 0;
+    first := FAT32OpenFileNotify(volume, '', 'NEW.TXT', true, size, @countCreation, @count);
+    second := FAT32OpenFileNotify(volume, '', 'NEW.TXT', true, size, @countCreation, @count);
+    test.harness.Assert(context, (first <> nil) and (second <> nil) and (count = 0),
+        'FAT32 opening a missing name defers creation');
+    mock^.FailRead := true;
+    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
+    test.harness.Assert(context, (mock^.Error = eIOError) and (count = 0), 'failed name lookup cannot publish an insertion');
+    mock^.FailRead := false;
+    mock^.FailWrite := mock^.Writes + 1;
+    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
+    test.harness.Assert(context, (mock^.Error = eIOError) and (count = 0), 'failed directory write emits no creation');
+    mock^.FailWrite := 0;
+    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
+    test.harness.Assert(context, (mock^.Error = eNone) and (count = 1), 'retrying an empty write reports the FAT32 insertion');
+    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, second, nil, @completion, mock);
+    test.harness.Assert(context, (mock^.Error = eNone) and (count = 1), 'another pending open adopts the committed entry');
+    FAT32CloseFile(first);
+    FAT32CloseFile(second);
+    first := FAT32OpenFileNotify(volume, '', 'NEW.TXT', true, size, @countCreation, @count);
+    FAT32WriteFileAtOffsetAsync(volume, '', 'NEW.TXT', 0, @buffer, 0, first, nil, @completion, mock);
+    test.harness.Assert(context, (mock^.Error = eNone) and (count = 1), 'empty write after reopen emits no creation');
+    FAT32CloseFile(first);
+    TestQueuedCreates(volume, mock, context, 'FIRST.TXT', 'OTHER.TXT', false, false);
+    TestQueuedCreates(volume, mock, context, 'RETRY.TXT', 'LATER.TXT', true, false);
+    TestQueuedCreates(volume, mock, context, 'SYNC.TXT', 'ASYNC.TXT', false, true);
+    FAT32ReleaseVolumeCtx(volume);
+end;
+
 { Only heap-backed synthetic storage is used. Never registers a hardware device,
   never accesses a host/guest disk, and every fake request completes inline. }
+procedure TestDeviceRegistration(context : PTestContext);
+var
+    original, fixture : PDList;
+    device : TStorage_Device;
+    first, second : PStorage_Device;
+    flags, savedID, savedHD : uint32;
+    stable, failedCleanly : boolean;
+begin
+    memset(uint32(@device), 0, sizeof(device));
+    original := get_device_list();
+    fixture := DL_New(original^.ElementSize);
+    { Force the second registration to grow the isolated registry. }
+    fixture^.DataSize := fixture^.ElementSize;
+    flags := SaveAndDisableInterrupts;
+    savedID := nextDeviceId;
+    savedHD := hdCount;
+    storageDevices := fixture;
+    { A zero-byte growth allocation fails without exhausting the kernel heap. }
+    fixture^.DataSize := 0;
+    failedCleanly := register_device(@device, first) = eOutOfMemory;
+    failedCleanly := failedCleanly and (first = nil) and (get_device_count() = 0) and (nextDeviceId = savedID);
+    fixture^.DataSize := fixture^.ElementSize;
+    register_device(@device, first);
+    register_device(@device, second);
+    stable := (first <> nil) and (first = get_device(0)) and (first^.id = savedID) and
+              (second <> nil) and (second <> first);
+    first := get_device(0);
+    storageDevices := original;
+    nextDeviceId := savedID;
+    hdCount := savedHD;
+    RestoreInterrupts(flags);
+    test.harness.Assert(context,failedCleanly,'failed device registration preserves count and next ID');
+    test.harness.Assert(context,stable,'growing device registry preserves mounted device address');
+    if first <> nil then begin CFIFO_Free(first^.requestQueue); kfree(void(first)); end;
+    if second <> nil then begin CFIFO_Free(second^.requestQueue); kfree(void(second)); end;
+    DL_Free(fixture);
+end;
+
 procedure UnitTest;
 var
     device : PStorage_Device;
@@ -66,6 +429,7 @@ var
     context : TTestContext;
 begin
     test.harness.Start(@context, 'driver.storage.metatest');
+    TestDeviceRegistration(@context);
     device := PStorage_Device(kalloc(sizeof(TStorage_Device)));
     volume := PStorage_Volume(kalloc(sizeof(TStorage_Volume)));
     mock := PMock(kalloc(sizeof(TMock)));
@@ -121,6 +485,7 @@ begin
     memset(uint32(@params),0,sizeof(params)); params.Version := 1;
     params.Flags := FS_FORMAT_PARAM_CLUSTER_SIZE; params.ClusterSize := 1;
     test.harness.Assert(@context, validate_format(volume,128,64,@params) = eNone,'valid format geometry');
+    TestExt2Creation(volume, params, @context);
     params.ClusterSize := 3;
     test.harness.Assert(@context, validate_format(volume,128,64,@params) = eInvalidArgument,'reject non-power-of-two clusters');
     params.ClusterSize := 1; volume^.sectorCount := 33; writes := mock^.Writes;
@@ -139,6 +504,7 @@ begin
     test.harness.Assert(@context, FAT32ClusterLimit(br) = 97,'cluster bound excludes FAT padding');
     test.harness.Assert(@context, identify_volume(volume),'fresh format identified');
     test.harness.Assert(@context, volume^.freeSectors = 93,'free space excludes metadata and allocated directories');
+    TestFATCreation(volume, mock, @context);
     mock^.FailRead := true;
     test.harness.Assert(@context, not identify_volume(volume),'failed probe read cannot report success');
     mock^.FailRead := false;

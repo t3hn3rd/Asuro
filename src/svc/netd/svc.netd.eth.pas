@@ -22,6 +22,7 @@ unit svc.netd.eth;
 interface
 
 uses
+    driver.storage.vfs.types,
     memory.heap,
     core.util,
     arch.x86.util,

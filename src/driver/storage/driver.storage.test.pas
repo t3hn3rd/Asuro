@@ -36,6 +36,7 @@ procedure init;
 implementation
 
 uses
+    driver.storage.vfs.types,
     test.harness,
     boot.mgr,
     core.ds.hashmap,

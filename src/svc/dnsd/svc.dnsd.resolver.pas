@@ -13,6 +13,7 @@ procedure Resolve(name, nameservers : PChar; timeout, maxAttempts : uint32; var 
 implementation
 
 uses
+    driver.storage.vfs.types,
     arch.x86.bda,
     core.rand,
     core.strings,

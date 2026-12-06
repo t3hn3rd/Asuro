@@ -110,6 +110,15 @@ type
         { Per-process file descriptor table (PFDTable from driver.storage.fdtable.pas) }
         FDTable     : void;
         PendingStorageTransfers : uint32;
+        { A pending process callback resumes on its own stack after IRQ return. }
+        AwaitingChange : Boolean;
+        OpenCompletion : TProcessEntryPoint;
+        OpenHead, OpenTail : pointer;
+        OpeningFiles : uint32;
+        ResumeCallback : TProcessEntryPoint;
+        CallbackStack : void;
+        WatchQueue : void;
+        CallbackReturnESP : uint32;
 
         { Per-process working directory — heap-allocated, defaults to '/' }
         Cwd         : pchar;

@@ -159,6 +159,8 @@ type
         CleanName     : byteArray8;
         ExtPart       : pchar;
         DirLoc        : TFATDirEntryLocation;
+        CreatedCallback : TFileCreatedCallback;
+        CallbackData : pointer;
         Exists        : boolean;
         FatDirty      : boolean;
         MetaDirty     : boolean;
@@ -217,6 +219,7 @@ type
         RunHintIndex         : uint32;
         RunHintFileCluster   : uint32;
         LastError            : TError;
+        HeapAllocated        : boolean;
         Pumping, Resume, Finished : boolean;
         ReadSubmitting : boolean;
         ReadPending, ReadCount : uint32;
@@ -224,6 +227,7 @@ type
     end;
 
     TFATVolumeCtx = record
+        CreateTail : PFATTransferCtx;
         Cache             : TFATCache;
         Info              : TFATVolumeInfo;
         InfoValid         : boolean;

@@ -31,7 +31,7 @@ implementation
 
 uses
     {$IFDEF TEST_ONLY}
-    arch.x86.power,
+    arch.x86.power, proc.mgr, proc.types,
     {$ENDIF}
     core.strings,
     core.strings.helpers,
@@ -54,7 +54,7 @@ uses
     core.ds.minh,
     core.ds.maxh,
     core.ds.prio,
-    driver.storage.vfs,
+    driver.storage.vfs.tests,
     driver.storage.test,
     driver.storage.bench,
     driver.storage.bench.clock,
@@ -109,7 +109,7 @@ begin
     core.ds.minh.UnitTest;
     core.ds.maxh.UnitTest;
     core.ds.prio.UnitTest;
-    driver.storage.vfs.UnitTest;
+    driver.storage.vfs.tests.UnitTest;
     driver.storage.test.UnitTest;
     driver.storage.ctl.ahci.UnitTest;
     driver.storage.ctl.usb.UnitTest;
@@ -140,15 +140,26 @@ begin
     driver.storage.perftest.UnitTest;
 end;
 
+{$IFDEF TEST_ONLY}
+procedure finishScheduledTests(ctx : PProcessContext);
+begin
+    driver.storage.vfs.tests.TestScheduledCallbacks;
+    driver.storage.metatest.TestWatchVolume;
+    io.syslog.logln('test', 'Unit tests finished.');
+    test.harness.print;
+    arch.x86.power.powerOff;
+end;
+{$ENDIF}
+
 procedure finish();
 begin
-    { Finished }
-    io.syslog.logln('test', 'Unit tests finished.');
-
-    { Print the test harness results }
-    test.harness.print;
     {$IFDEF TEST_ONLY}
-        arch.x86.power.powerOff;
+    if proc.mgr.create('scheduled-tests', @finishScheduledTests, nil, 1) <> nil then exit;
+    io.syslog.logln('test', 'Failed to create scheduled test process.');
+    arch.x86.power.powerOff;
+    {$ELSE}
+    io.syslog.logln('test', 'Unit tests finished.');
+    test.harness.print;
     {$ENDIF}
 end;
 

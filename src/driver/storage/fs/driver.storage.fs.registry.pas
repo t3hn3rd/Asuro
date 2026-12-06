@@ -58,6 +58,7 @@ procedure UnitTest;
 implementation
 
 uses
+    driver.storage.vfs.types,
     boot.mgr,
     core.ds.lists,
     core.strings,
@@ -302,7 +303,7 @@ begin
         CloseFile(subscription);
         wakeRevision := 0;
         WaitRegistryDiscovery := AwaitChange(queue, csObject, wakeRevision, deadline) = eNone;
-        DeleteFile(subscriptionPath, nil);
+        DeleteItem(subscriptionPath, itFile, nil);
     end;
     kfree(void(subscriptionPath));
     CloseFile(queue);

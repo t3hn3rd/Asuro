@@ -7,6 +7,7 @@ procedure Launch;
 implementation
 
 uses
+    driver.storage.vfs.types,
     app.filepicker,
     arch.x86.bda,
     arch.x86.isr.tmr0,
@@ -186,7 +187,7 @@ var
     position, pathLength, nameLength, valueLength, kind : uint32;
     entry : PUInt8;
     name : PChar;
-    objectInfo : PVFSObject;
+    objectInfo : PVFSItem;
 begin
     if not CatalogContains(path) then exit(GetDirectoryListingFrom(path, '/'));
     if not SettingsDirectory(path) then exit(nil);
@@ -204,13 +205,13 @@ begin
         inc(name, pathLength + 1);
         if stringIndexOf(name, '/') >= 0 then continue;
         kind := PUInt32(entry)^;
-        objectInfo := PVFSObject(kalloc(SizeOf(TVFSObject)));
+        objectInfo := PVFSItem(kalloc(SizeOf(TVFSItem)));
         if objectInfo = nil then begin
             FreeDirectoryListing(entries);
             exit(nil);
         end;
-        if kind = 0 then objectInfo^.ObjectType := otDIRECTORY
-        else objectInfo^.ObjectType := otFILE;
+        if kind = 0 then objectInfo^.ItemType := itDirectory
+        else objectInfo^.ItemType := itFile;
         objectInfo^.FileSize := valueLength;
         core.ds.hashmap.add(entries, stringCopy(name), void(objectInfo));
     end;
@@ -297,15 +298,15 @@ procedure CollectDirectory(key : PChar; data : void; userData : void);
 var
     entry, current, previous : PEntry;
     scan : PDirectoryScan;
-    objectInfo : PVFSObject;
+    objectInfo : PVFSItem;
     bytes : PChar;
     length : uint32;
     path : PChar;
 begin
-    objectInfo := PVFSObject(data);
+    objectInfo := PVFSItem(data);
     if objectInfo = nil then exit;
-    if (objectInfo^.ObjectType <> otVDIRECTORY) and
-       (objectInfo^.ObjectType <> otDIRECTORY) then exit;
+    if (objectInfo^.ItemType <> itVirtualDirectory) and
+       (objectInfo^.ItemType <> itDirectory) then exit;
     scan := PDirectoryScan(userData);
 
     entry := PEntry(kalloc(SizeOf(TEntry)));
@@ -1524,15 +1525,13 @@ var
     width, height, screenWidth, screenHeight : sint32;
     loaded : PEntry;
     pid : uint32;
-    registry : TFileHandle;
     started, loadedAt, readyAt : uint32;
 begin
     started := Counters.c32;
-    registry := OpenDirectory('/cfg', nil);
-    if registry <> 0 then CloseFile(registry)
-    else if CreateDirectory('/dev/event/app.settings', nil) = eNone then begin
+    if (PathValid('/cfg') <> pvDirectory) and
+       (CreateDirectory('/dev/event/app.settings', nil) = eNone) then begin
         WaitRegistryDiscovery('/dev/event/app.settings', ChangeDeadlineAfter(1000));
-        DeleteDirectory('/dev/event/app.settings', nil);
+        DeleteItem('/dev/event/app.settings', itDirectory, nil);
     end;
     readyAt := Counters.c32;
     catalog := PUInt8(kalloc(REGISTRY_SNAPSHOT_CAPACITY));

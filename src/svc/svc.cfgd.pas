@@ -7,6 +7,7 @@ procedure UnitTest;
 implementation
 
 uses
+    driver.storage.vfs.types,
     boot.mgr,
     core.ds.hashmap,
     core.strings,
@@ -81,10 +82,10 @@ end;
 
 function IsDirectory(data : void) : Boolean;
 var
-    entry : PVFSObject;
+    entry : PVFSItem;
 begin
-    entry := PVFSObject(data);
-    IsDirectory := (entry <> nil) and (entry^.ObjectType in [otDIRECTORY, otVDIRECTORY]);
+    entry := PVFSItem(data);
+    IsDirectory := (entry <> nil) and (entry^.ItemType in [itDirectory, itVirtualDirectory]);
 end;
 
 procedure RegisterItem(key : PChar; data : void; context : void);
@@ -107,7 +108,7 @@ begin
     if declaration <> 0 then begin
         active := WriteText(declaration, 'transient');
         CloseFile(declaration);
-        if not active then DeleteFile(path, nil);
+        if not active then DeleteItem(path, itFile, nil);
     end;
     kfree(void(path));
     if not active then begin
@@ -165,7 +166,7 @@ begin
         CloseFile(subscription);
         revision := 0;
         WaitForRegistry := AwaitChange(queue, csObject, revision, 0) = eNone;
-        DeleteFile(DISCOVERY_SUBSCRIPTION, nil);
+        DeleteItem(DISCOVERY_SUBSCRIPTION, itFile, nil);
     end;
     CloseFile(queue);
 end;
@@ -174,7 +175,8 @@ procedure SettingsMain(context : PProcessContext);
 const
     REGISTRY_CHECK_MS = 250;
 var
-    inbox, queue, registry : TFileHandle;
+    inbox, queue : TFileHandle;
+    registry : TWatchHandle;
     entries : PHashMap;
     payload : array[0..SETTINGS_MESSAGE_SIZE - 1] of Char;
     count : uint32;
@@ -185,12 +187,12 @@ begin
     if context^.PendingMsg = smTerminate then exit;
     if CreateDirectory(EVENT_ROOT, nil) <> eNone then exit;
     if not WaitForRegistry then begin
-        DeleteDirectory(EVENT_ROOT, nil);
+        DeleteItem(EVENT_ROOT, itDirectory, nil);
         exit;
     end;
-    registry := OpenDirectory('/cfg', nil);
+    WatchDirectory('/cfg', csSubtree, registry, registryRevision);
     if registry = 0 then begin
-        DeleteDirectory(EVENT_ROOT, nil);
+        DeleteItem(EVENT_ROOT, itDirectory, nil);
         exit;
     end;
     queue := OpenFile('/dev/event/svc.cfgd/queue', omWrite, nil);
@@ -218,8 +220,8 @@ begin
             io.syslog.logln('settings', 'Could not open the Settings inbox.');
         CloseFile(queue);
     end;
-    CloseFile(registry);
-    DeleteDirectory(EVENT_ROOT, nil);
+    UnwatchDirectory(registry);
+    DeleteItem(EVENT_ROOT, itDirectory, nil);
 end;
 
 procedure Init;

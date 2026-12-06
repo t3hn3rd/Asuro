@@ -15,6 +15,7 @@ unit app.edit;
 interface
 
 uses
+    driver.storage.vfs.types,
     io.syslog,
     driver.hid.keyboard,
     memory.heap,
@@ -101,7 +102,7 @@ end;
 procedure SaveFile;
 var
     fError  : driver.storage.types.TError;
-    fHandle : driver.storage.vfs.TFileHandle;
+    fHandle : TFileHandle;
     totalLen : uint32;
     buf      : pchar;
     pos      : uint32;
@@ -169,7 +170,7 @@ end;
 procedure LoadFile;
 var
     fError   : driver.storage.types.TError;
-    fHandle  : driver.storage.vfs.TFileHandle;
+    fHandle  : TFileHandle;
     fSize    : uint32;
     buf      : pchar;
     bytesRead: uint32;

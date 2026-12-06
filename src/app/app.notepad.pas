@@ -29,6 +29,7 @@ procedure init();
 implementation
 
 uses
+    driver.storage.vfs.types,
     driver.video.desktop,
     app.filepicker,
     driver.hid.keyboard,
@@ -406,7 +407,7 @@ end;
   ============================================================ }
 procedure saveFile(state: PNotepadState);
 var
-    fHandle : driver.storage.vfs.TFileHandle;
+    fHandle : TFileHandle;
     fError  : driver.storage.types.TError;
     txt     : pchar;
     buf     : pchar;
@@ -464,7 +465,7 @@ end;
   ============================================================ }
 procedure loadFile(state: PNotepadState; path: pchar);
 var
-    fHandle : driver.storage.vfs.TFileHandle;
+    fHandle : TFileHandle;
     fError  : driver.storage.types.TError;
     buf     : pchar;
 begin

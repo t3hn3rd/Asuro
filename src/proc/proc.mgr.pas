@@ -53,6 +53,7 @@ procedure terminate(pid : uint32);
 procedure kill(pid : uint32);
 
 { Process self-management (called by the running process) }
+procedure WakeForCallback(ctx : PProcessContext);
 procedure proc_yield;
 procedure proc_sleep_ms(ms : uint32);
 procedure proc_await;
@@ -101,6 +102,8 @@ var
     SchedulerIndex : uint32;
 
 implementation
+
+uses driver.storage.vfs.watch, driver.storage.vfs.files;
 
 { ---- Internal helpers ---- }
 
@@ -391,13 +394,21 @@ begin
     if ctx <> nil then begin
         ctx^.PendingMsg := smKill;
         { A device callback can still own pointers into this process's stack. }
-        if ctx^.PendingStorageTransfers = 0 then ctx^.State := psFinished;
+        if (ctx^.PendingStorageTransfers = 0) and (ctx^.CallbackReturnESP = 0) then ctx^.State := psFinished;
         ctx^.ExitCode := $FFFFFFFF;
     end;
     asm popf end;
 end;
 
 { ---- Process self-management ---- }
+
+procedure WakeForCallback(ctx : PProcessContext);
+begin
+    { Called with interrupts disabled when a callback becomes deliverable. }
+    if ctx^.AwaitingChange and (ctx^.State = psAwaiting) and
+       (ctx^.CallbackReturnESP = 0) and (ctx^.PendingStorageTransfers = 0) then
+        ctx^.State := psReady;
+end;
 
 procedure proc_yield;
 begin
@@ -615,7 +626,7 @@ begin
         if (ctx^.State = psFinished) or (ctx^.State = psError) then begin
             { Don't reap the currently running process }
             if ctx = CurrentProcess then continue;
-            if ctx^.PendingStorageTransfers <> 0 then continue;
+            if (ctx^.OpeningFiles <> 0) or (ctx^.PendingStorageTransfers <> 0) or fd_table_has_async(PFDTable(ctx^.FDTable)) then continue;
             { Never reap the idle process }
             if ctx^.ProcessID = 0 then continue;
             { Notify parent (if it exists) that a child has exited }
@@ -624,8 +635,11 @@ begin
                 if parent <> nil then
                     sendMessage(parent^.ProcessID, smChildExited, void(ctx^.ProcessID));
             end;
+            DiscardOpenCompletions(ctx);
+            FinishProcessCallback(ctx^.WatchQueue);
             { Clean up file descriptors }
             if ctx^.FDTable <> nil then begin
+                ReleaseOwner(PFDTable(ctx^.FDTable));
                 fd_table_free(PFDTable(ctx^.FDTable));
                 ctx^.FDTable := nil;
             end;
@@ -636,6 +650,8 @@ begin
             end;
             { Clean up resources }
             unbindAllResources(ctx);
+            FreeProcessQueue(ctx^.WatchQueue);
+            if ctx^.CallbackStack <> nil then kfree(ctx^.CallbackStack);
             { Free stack }
             if ctx^.StackBase <> nil then
                 kfree(ctx^.StackBase);

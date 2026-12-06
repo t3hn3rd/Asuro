@@ -7,6 +7,7 @@ procedure Launch;
 implementation
 
 uses
+    driver.storage.vfs.types,
     core.ds.hashmap,
     core.strings,
     core.util,
@@ -71,14 +72,14 @@ procedure CollectChild(key : PChar; data : void; context : void);
 var
     parent, node : PNode;
     link : ^PNode;
-    entry : PVFSObject;
+    entry : PVFSItem;
     directory : Boolean;
 begin
     if stringEquals(key, '.') or stringEquals(key, '..') then exit;
     parent := PNode(context);
-    entry := PVFSObject(data);
+    entry := PVFSItem(data);
     if entry = nil then exit;
-    directory := entry^.ObjectType in [otDIRECTORY, otVDIRECTORY, otMOUNT];
+    directory := entry^.ItemType in [itDirectory, itVirtualDirectory, itMount];
     link := @parent^.Children;
     while link^ <> nil do begin
         node := link^;
@@ -760,16 +761,14 @@ end;
 
 procedure Main(context : PProcessContext);
 var
-    watch : TFileHandle;
+    watch : TWatchHandle;
     revision : uint64;
     width, height : sint32;
     status : TError;
 begin
     owner := context^.ProcessID;
-    watch := OpenDirectory('/cfg', nil);
-    revision := 0;
+    WatchDirectory('/cfg', csSubtree, watch, revision);
     if watch <> 0 then begin
-        GetChangeRevision(watch, csSubtree, revision);
         root := PNode(kalloc(SizeOf(TNode)));
         if root <> nil then begin
             root^.Name := stringCopy('Root');
@@ -803,7 +802,7 @@ begin
         status := AwaitChange(watch, csSubtree, revision, ChangeDeadlineAfter(250));
         if status = eIOTimeout then continue;
         if status <> eNone then begin
-            CloseFile(watch);
+            UnwatchDirectory(watch);
             watch := 0;
             continue;
         end;
@@ -815,7 +814,7 @@ begin
         end;
         lvgl_unlock;
     end;
-    if watch <> 0 then CloseFile(watch);
+    if watch <> 0 then UnwatchDirectory(watch);
     owner := 0;
 end;
 

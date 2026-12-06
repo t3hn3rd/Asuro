@@ -175,7 +175,7 @@ begin
     RemoveNode(op,path,true); if status<>nil then status^:=ord(op^.Error); EndOp(op);
 end;
 
-procedure RenameFile(volume : PStorage_Volume; path, newName : pchar; status : puint32);
+procedure RenameItem(volume : PStorage_Volume; path, newName : pchar; status : puint32);
 var op : PExt2Op;
 begin
     if status<>nil then status^:=ord(eOutOfMemory);
@@ -207,7 +207,9 @@ begin
     filesystem.validateLabelCallback:=@ValidateLabel; filesystem.setLabelCallback:=@SetLabel;
     filesystem.readDirCallback:=@ReadDirectory; filesystem.createDirCallback:=@CreateDirectory;
     filesystem.deleteFileCallback:=@DeleteFile; filesystem.deleteDirCallback:=@DeleteDirectory;
-    filesystem.renameFileCallback:=@RenameFile;
+    filesystem.reportsVFSMutations := true;
+    filesystem.renameItemCallback:=@RenameItem;
+    filesystem.openFileNotifyCallback:=@OpenFileNotify;
     filesystem.openFileModeCallback:=@OpenFile; filesystem.closeFileCallback:=@CloseFile;
     filesystem.readOffsetCallback:=@ReadOffset; filesystem.writeOffsetCallback:=@WriteOffset;
     filesystem.readOffsetAsyncCallback:=@ReadAsync; filesystem.writeOffsetAsyncCallback:=@WriteAsync;

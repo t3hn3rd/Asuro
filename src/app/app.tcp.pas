@@ -21,6 +21,7 @@ procedure Init;
 implementation
 
 uses
+    driver.storage.vfs.types,
     core.strings,
     driver.storage.types,
     driver.storage.vfs,
@@ -146,11 +147,11 @@ begin
             end;
             child[count - 1] := #0;
             DrainTCPConnection(process, @child[0], nil, true, stdout_buf, stderr_buf);
-            DeleteDirectory(@child[0], nil);
+            DeleteItem(@child[0], itDirectory, nil);
         end;
         CloseFile(acceptHandle);
     end else io.stdio.bufWriteStrLn(stderr_buf, 'Could not open the TCP accept endpoint.');
-    DeleteDirectory(@root[0], nil);
+    DeleteItem(@root[0], itDirectory, nil);
 end;
 
 procedure terminal_command_tcplisten(params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);

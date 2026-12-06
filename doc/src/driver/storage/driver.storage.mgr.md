@@ -92,10 +92,10 @@ Returns the stored BIOS drive byte (`$FF` if not yet set).
 ### register_device
 
 ```pascal
-procedure register_device(device : PStorage_Device);
+function register_device(device : PStorage_Device; var registered : PStorage_Device) : TError;
 ```
 
-Registers a storage device discovered by a controller driver. Assigns a device ID, initialises the request queue and Phase 2 fields, determines whether the device is the boot device by comparing against `bootDriveByte`, and calls `driver.storage.vol.mgr.discover_volumes` to find and register partitions.
+Returns the manager-owned device through `registered` on success. Allocation failure returns `eOutOfMemory`, clears the output, and preserves the device count and next ID. Assigns a device ID, initialises the request queue and Phase 2 fields, determines whether the device is the boot device by comparing against `bootDriveByte`, and calls `driver.storage.vol.mgr.discover_volumes` to find and register partitions.
 
 ATAPI devices are identified as the boot device if the BIOS drive byte does not correspond to any known HDD index (covers standard ISO boot). HDDs are matched by position (`$80` + HDD index).
 
@@ -105,7 +105,7 @@ ATAPI devices are identified as the boot device if the BIOS drive byte does not 
 function get_device_list() : PDList;
 ```
 
-Returns the global device list.
+Returns the list of `PStorage_Device` pointers. The manager owns a separate copy of each registered record. Growing the list during hotplug preserves the device addresses held by mounted volumes and outstanding I/O requests.
 
 ### get_device_count
 

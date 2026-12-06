@@ -51,6 +51,8 @@ uses
     debug.tracer,
     core.util, arch.x86.util;
 
+type
+    PPStorage_Device = ^PStorage_Device;
 var
     storageDevices : PDList;
     nextDeviceId   : uint32;
@@ -65,7 +67,7 @@ procedure storage_get_stats(device : PStorage_Device; var stats : TStorageStats)
 procedure init();
 procedure set_boot_drive_byte(driveByte : uint8);
 function  get_boot_drive_byte() : uint8;
-procedure register_device(device : PStorage_Device);
+function register_device(device : PStorage_Device; var registered : PStorage_Device) : TError;
 function get_device_list() : PDList;
 function get_device_count() : uint32;
 function get_device(index : uint32) : PStorage_Device;
@@ -220,7 +222,7 @@ end;
 procedure init();
 begin
     push_trace('driver.storage.mgr.init');
-    storageDevices := DL_New(sizeof(TStorage_Device));
+    storageDevices := DL_New(sizeof(PStorage_Device));
     nextDeviceId   := 0;
     bootDriveByte  := $FF;  { $FF = unknown/uninitialised }
     hdCount        := 0;
@@ -239,33 +241,45 @@ begin
     get_boot_drive_byte := bootDriveByte;
 end;
 
-procedure register_device(device : PStorage_Device);
+function register_device(device : PStorage_Device; var registered : PStorage_Device) : TError;
 var
     storedDev : PStorage_Device;
+    slot : PPStorage_Device;
+    flags : uint32;
 begin
     push_trace('driver.storage.mgr.register_device');
-    device^.id := nextDeviceId;
-    nextDeviceId := nextDeviceId + 1;
+    registered := nil;
+    if device = nil then exit(eInvalidArgument);
+    if storageDevices = nil then exit(eOutOfMemory);
+    storedDev := PStorage_Device(kalloc(sizeof(TStorage_Device)));
+    if storedDev = nil then exit(eOutOfMemory);
+    storedDev^ := device^;
+    storedDev^.requestQueue := CFIFO_New(sizeof(PIORequest), 128);
+    if storedDev^.requestQueue = nil then begin
+        kfree(void(storedDev));
+        exit(eOutOfMemory);
+    end;
+    storedDev^.removed := false;
+    memset(uint32(@storedDev^.Stats), 0, sizeof(TStorageStats));
+    storedDev^.activeCount := 0;
+    storedDev^.dispatching := false;
+    if storedDev^.maxActive = 0 then storedDev^.maxActive := 1;
+    storedDev^.cachedMBR := nil;
+    storedDev^.metadataBusy := false;
+    storedDev^.mbrWriteBusy := false;
+    storedDev^.isBootDevice := false;
 
-    { Initialise new Phase 2 fields }
-    device^.removed := false;
-    device^.requestQueue := CFIFO_New(SizeOf(PIORequest), 128);
-    memset(uint32(@device^.Stats),0,sizeof(TStorageStats));
-    device^.activeCount := 0;
-    device^.dispatching := false;
-    if device^.maxActive = 0 then device^.maxActive := 1;
-    device^.cachedMBR := nil;
-    device^.metadataBusy := false;
-    device^.mbrWriteBusy := false;
-    device^.isBootDevice := false;
-    { dispatchRead/dispatchWrite: left as-is — driver sets them before
-      calling register_device. memset(0) guarantees nil for unmigrated drivers. }
-
-    DL_Add(storageDevices);
-    DL_Set(storageDevices, DL_Size(storageDevices) - 1, puint32(device));
-
-    { Get pointer to the DList copy so volumes reference the canonical device }
-    storedDev := PStorage_Device(DL_Get(storageDevices, DL_Size(storageDevices) - 1));
+    flags := SaveAndDisableInterrupts;
+    slot := PPStorage_Device(DL_Add(storageDevices));
+    if slot = nil then begin
+        RestoreInterrupts(flags);
+        CFIFO_Free(storedDev^.requestQueue);
+        kfree(void(storedDev));
+        exit(eOutOfMemory);
+    end;
+    storedDev^.id := nextDeviceId;
+    inc(nextDeviceId);
+    slot^ := storedDev;
 
     { Identify whether this is the boot device using the BIOS drive byte.
       BIOS numbers HDDs from $80 upward; the nth HDD is $80 + (n-1).
@@ -292,6 +306,10 @@ begin
         hdCount := hdCount + 1;
     end;
 
+    RestoreInterrupts(flags);
+    registered := storedDev;
+    register_device := eNone;
+
     { Discover partitions and register volumes automatically }
     if storedDev^.maxSectorCount > 0 then
         driver.storage.vol.mgr.discover_volumes(storedDev);
@@ -310,7 +328,7 @@ end;
 function get_device(index : uint32) : PStorage_Device;
 begin
     if index < DL_Size(storageDevices) then
-        get_device := PStorage_Device(DL_Get(storageDevices, index))
+        get_device := PPStorage_Device(DL_Get(storageDevices, index))^
     else
         get_device := nil;
 end;

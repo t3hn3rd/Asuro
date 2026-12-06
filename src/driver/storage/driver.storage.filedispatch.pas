@@ -61,6 +61,7 @@ procedure init;
 implementation
 
 uses
+    driver.storage.vfs.types,
     driver.storage.vfs, driver.storage.types, memory.heap, core.strings,
     core.strings.helpers, debug.tracer, io.syslog, core.util, arch.x86.util;
 

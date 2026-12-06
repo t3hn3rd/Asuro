@@ -3,6 +3,7 @@ unit driver.net.config;
 interface
 
 uses
+    driver.storage.vfs.types,
     driver.storage.vfs;
 
 type

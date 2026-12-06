@@ -7,6 +7,7 @@ procedure Launch;
 implementation
 
 uses
+    driver.storage.vfs.types,
     arch.x86.bda,
     arch.x86.isr.tmr0,
     core.strings,
@@ -413,7 +414,7 @@ begin
         CloseFile(queue);
     end;
     while windowID <> 0 do proc_sleep_ms(250);
-    DeleteDirectory(ENDPOINT, nil);
+    DeleteItem(ENDPOINT, itDirectory, nil);
     kfree(void(history));
     history := nil;
     owner := 0;

@@ -85,6 +85,7 @@ procedure init;
 implementation
 
 uses
+    driver.storage.vfs.types,
     driver.video,
     driver.storage.vfs,
     driver.storage.types,
@@ -397,13 +398,13 @@ const
     MODE_PATH = '/cfg/asuro/driver/video/gpu';
 var
     width, height, bpp, attempt : uint32;
-    directory : TFileHandle;
+    directory : TWatchHandle;
     version, currentVersion : uint64;
     complete : boolean;
     info : TGPUModeInfo;
 begin
     if PathValid(MODE_PATH) <> pvDirectory then exit;
-    directory := OpenDirectory('/cfg', nil);
+    WatchDirectory('/cfg', csSubtree, directory, version);
     if directory = 0 then exit;
     complete := false;
     for attempt := 1 to 3 do begin
@@ -417,7 +418,7 @@ begin
            (version = currentVersion) then break;
         complete := false;
     end;
-    CloseFile(directory);
+    UnwatchDirectory(directory);
 
     if not complete then begin
         io.syslog.logln('GPU', 'Registry display mode is missing or incomplete.');

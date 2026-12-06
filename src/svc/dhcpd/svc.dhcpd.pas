@@ -10,6 +10,7 @@ procedure Main(context : PProcessContext);
 implementation
 
 uses
+    driver.storage.vfs.types,
     arch.x86.bda,
     core.strings,
     driver.net.types,
@@ -102,7 +103,7 @@ begin
     CloseFile(settings);
     if events then begin
         PublishEvent(DHCP_EVENT_ENDPOINT, 'stopped');
-        DeleteDirectory(DHCP_EVENT_ENDPOINT, nil);
+        DeleteItem(DHCP_EVENT_ENDPOINT, itDirectory, nil);
     end;
 end;
 

@@ -21,6 +21,7 @@ procedure init;
 implementation
 
 uses
+    driver.storage.vfs.types,
     driver.storage.vfs, driver.storage.types, memory.heap, core.strings, io.syslog, core.util, arch.x86.util,
     proc.mgr, proc.types, driver.storage.filedispatch,
     app.wasm.shim, app.wasm.io, app.wasm.cleanup,

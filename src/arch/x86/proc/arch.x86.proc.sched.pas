@@ -39,6 +39,94 @@ procedure init;
 
 implementation
 
+procedure dispatchProcessCallback;
+var callback : TProcessEntryPoint;
+begin
+    if Assigned(CurrentProcess^.OpenCompletion) then
+        callback := CurrentProcess^.OpenCompletion
+    else begin
+        callback := CurrentProcess^.ResumeCallback;
+        CurrentProcess^.ResumeCallback := nil;
+    end;
+    if Assigned(callback) then callback(CurrentProcess);
+end;
+
+function restoreProcessStack : uint32;
+begin
+    restoreProcessStack := CurrentProcess^.CallbackReturnESP;
+    CurrentProcess^.CallbackReturnESP := 0;
+    if CurrentProcess^.PendingMsg = smKill then CurrentProcess^.State := psFinished;
+end;
+
+procedure callbackEntry; assembler; nostackframe;
+asm
+    { Asuro enables x87, SSE and optionally AVX in XCR0. Keep their state
+      across application code just as the saved interrupt frame keeps GPRs. }
+    and esp, -64
+    sub esp, 832
+    mov eax, cr4
+    test eax, $40000
+    jz @saveLegacy
+    mov edi, esp
+    xor eax, eax
+    mov ecx, 208
+    rep stosd
+    xor ecx, ecx
+    xgetbv
+    db $0F, $AE, $24, $24  { XSAVE [ESP] }
+    jmp @dispatch
+@saveLegacy:
+    test eax, $200
+    jz @saveX87
+    fxsave [esp]
+    jmp @dispatch
+@saveX87:
+    fnsave [esp]
+@dispatch:
+    call dispatchProcessCallback
+    cli
+    mov eax, cr4
+    test eax, $40000
+    jz @restoreLegacy
+    xor ecx, ecx
+    xgetbv
+    db $0F, $AE, $2C, $24  { XRSTOR [ESP] }
+    jmp @resume
+@restoreLegacy:
+    test eax, $200
+    jz @restoreX87
+    fxrstor [esp]
+    jmp @resume
+@restoreX87:
+    frstor [esp]
+@resume:
+    call restoreProcessStack
+    mov esp, eax
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    popad
+    iretd
+end;
+
+function resumeStack(ctx : PProcessContext) : uint32;
+const
+    frameSize = 60;  { four segments, pushad, EIP, CS, EFLAGS }
+var frame : uint32;
+begin
+    resumeStack := ctx^.SavedESP;
+    if (not Assigned(ctx^.ResumeCallback) and not Assigned(ctx^.OpenCompletion)) or (ctx^.CallbackStack = nil) or
+       (ctx^.CallbackReturnESP <> 0) or (ctx^.PendingStorageTransfers <> 0) or
+       (ctx^.State <> psRunning) or (ctx^.PendingMsg in [smKill, smTerminate]) then exit;
+    frame := uint32(ctx^.CallbackStack) + PROCESS_STACK_SIZE - frameSize;
+    memcpy(ctx^.SavedESP, frame, frameSize);
+    PUInt32(frame + 48)^ := uint32(@callbackEntry);
+    PUInt32(frame + 56)^ := $202;
+    ctx^.CallbackReturnESP := ctx^.SavedESP;
+    resumeStack := frame;
+end;
+
 { -----------------------------------------------------------------------
   do_context_switch_work
   Pascal helper called from the assembly ISR.  Receives the current ESP
@@ -66,7 +154,7 @@ begin
     proc.mgr.CurrentProcess := next;
 
     { 5. Return the selected process ESP }
-    do_context_switch_work := next^.SavedESP;
+    do_context_switch_work := resumeStack(next);
 end;
 
 { -----------------------------------------------------------------------

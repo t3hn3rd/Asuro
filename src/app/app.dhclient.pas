@@ -29,6 +29,7 @@ procedure init();
 implementation
 
 uses
+    driver.storage.vfs.types,
     driver.storage.vfs;
 
 procedure run(Params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf);

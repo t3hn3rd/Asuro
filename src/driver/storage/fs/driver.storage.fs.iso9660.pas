@@ -782,7 +782,7 @@ begin
     filesystem.createDirCallback := nil;
     filesystem.deleteFileCallback := nil;
     filesystem.deleteDirCallback := nil;
-    filesystem.renameFileCallback := nil;
+    filesystem.renameItemCallback := nil;
     filesystem.readDirAsyncCallback := nil;
 
     driver.storage.fs.mgr.register_filesystem(@filesystem);

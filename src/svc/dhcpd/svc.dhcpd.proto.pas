@@ -17,6 +17,7 @@ unit svc.dhcpd.proto;
 interface
 
 uses
+    driver.storage.vfs.types,
     driver.net.types,
     driver.storage.vfs;
 

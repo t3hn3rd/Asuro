@@ -10,6 +10,7 @@ const
 implementation
 
 uses
+    driver.storage.vfs.types,
     boot.mgr,
     core.strings,
     driver.storage.types,

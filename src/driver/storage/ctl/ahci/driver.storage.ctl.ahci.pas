@@ -290,7 +290,7 @@ var
     tfd         : uint32;
     sec_count   : uint32;
     b8          : puint16;
-    storageDev  : PStorage_Device;
+    storageDev, registered : PStorage_Device;
     storageDev_sectorSize : uint32;
     ncqDepth    : uint32;
     slotCount   : uint32;
@@ -392,6 +392,7 @@ begin
       ATAPI devices (optical drives) are always registered even with 0 sectors (no media). }
     if (sec_count > 0) or isATAPI then begin
         storageDev := PStorage_Device(kalloc(sizeof(TStorage_Device)));
+        if storageDev = nil then exit;
         memset(uint32(storageDev), 0, sizeof(TStorage_Device));
 
         storageDev^.controllerId0  := uint32(device);  { store PAHCI_Device for callback wrappers }
@@ -401,6 +402,10 @@ begin
         storageDev^.start          := 0;
         storageDev^.volumes        := DL_New(sizeof(Pointer));
 
+        if storageDev^.volumes = nil then begin
+            kfree(void(storageDev));
+            exit;
+        end;
         if isATAPI then begin
             storageDev^.controller := TControllerType.ControllerAHCI_ATAPI;
             storageDev^.writable   := false;
@@ -415,7 +420,11 @@ begin
             storageDev^.maxActive          := device^.queueDepth;
         end;
 
-        driver.storage.mgr.register_device(storageDev);
+        if driver.storage.mgr.register_device(storageDev, registered) <> eNone then begin
+            DL_Free(storageDev^.volumes);
+            kfree(void(storageDev));
+            exit;
+        end;
         kfree(void(storageDev)); { manager owns a copy }
         identify_device := true;
 

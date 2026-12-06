@@ -19,6 +19,7 @@ procedure init();
 implementation
 
 uses
+    driver.storage.vfs.types,
     core.strings,
     driver.net.types,
     driver.net.util,
@@ -36,7 +37,7 @@ var
     path : array[0..MAX_HOST_LENGTH + 32] of Char;
     reply : array[0..16] of Char;
     size, first, last, index, pathLength, count : uint32;
-    lookup : TFileHandle;
+    request, lookup : TFileHandle;
     address : TIPv4Address;
     revision : uint64;
     value : Char;
@@ -78,7 +79,10 @@ begin
     end;
     path[pathLength + 1] := '@';
     path[pathLength + 2] := #0;
-    lookup := OpenFile(@path[0], omCreate, nil);
+    request := OpenFile(@path[0], omCreate, nil);
+    if request = 0 then exit;
+    lookup := OpenFile(@path[0], omRead, nil);
+    CloseFile(request);
     if lookup = 0 then exit;
     revision := 0;
     count := 0;

@@ -1,5 +1,7 @@
 # VFS Public Interface
 
+See the [VFS cleanup plan](vfs-cleanup.md) for proposed changes to this interface.
+
 The Virtual File System (`driver.storage.vfs`) provides a unified API for file I/O, directory management, path resolution, symlinks, device nodes, and directory-change notifications. All paths are UNIX-style (`/`-separated). The VFS namespace is a tree of virtual directories, mount points, symlinks, and device nodes.
 
 ---
@@ -12,7 +14,7 @@ The Virtual File System (`driver.storage.vfs`) provides a unified API for file I
 |------|--------|-------------|
 | `TOpenMode` | `omRead`, `omWrite`, `omCreate`, `omReadWrite`, `omStream` | How a file handle is opened. See `OpenFile` for details. |
 | `TIsPathValid` | `pvInvalid`, `pvFile`, `pvDirectory` | Result of path validation. |
-| `TObjectType` | `otVDIRECTORY`, `otDRIVE`, `otDEVICE`, `otVFILE`, `otMOUNT`, `otDIRECTORY`, `otFILE`, `otSYMLINK` | Node types in the VFS tree. |
+| `TVFSItemType` | `itVirtualDirectory`, `itDrive`, `itDevice`, `itVirtualFile`, `itMount`, `itDirectory`, `itFile`, `itSymlink` | Node types in the VFS tree. |
 | `TVFSWatchEvent` | `weCreated`, `weDeleted`, `weRenamed`, `weModified` | Events that fire on watched directories. |
 
 ### Handle Type
@@ -25,13 +27,13 @@ Returned by `OpenFile` / `OpenFileAsync`. Value `0` means invalid/not open. Hand
 
 ### Records
 
-#### TVFSObject
+#### TVFSItem
 
 ```pascal
-TVFSObject = record
-    Parent     : PVFSObject;
-    ObjectName : pchar;
-    ObjectType : TObjectType;
+TVFSItem = record
+    Parent     : PVFSItem;
+    ItemName : pchar;
+    ItemType : TVFSItemType;
     Reference  : void;
     FileSize   : uint32;
 end;
@@ -151,13 +153,13 @@ function SeekFile(Handle : TFileHandle; Offset : uint32) : TError;
 
 Sets the stream offset for a handle opened with `omStream`. Returns `eNotStreamMode` if the handle was not opened in stream mode.
 
-### `DeleteFile`
+### `DeleteItem`
 
 ```pascal
-function DeleteFile(Path : pchar; Error : PError) : TError;
+function DeleteItem(Path : pchar; Kind : TVFSItemType; Error : PError) : TError;
 ```
 
-Deletes a file at the given path. Returns `eNone` on success.
+Deletes a file or directory at the given path using the supplied item kind. Returns `eNone` on success.
 
 ### `CreateDirectory`
 
@@ -167,18 +169,11 @@ function CreateDirectory(Path : pchar; Error : PError) : TError;
 
 Creates a directory on the underlying filesystem.
 
-### `DeleteDirectory`
+
+### `RenameItem`
 
 ```pascal
-function DeleteDirectory(Path : pchar; Error : PError) : TError;
-```
-
-Deletes an empty directory. Returns `eDirectoryNotEmpty` if the directory has entries.
-
-### `RenameFile`
-
-```pascal
-function RenameFile(OldPath : pchar; NewName : pchar; Error : PError) : TError;
+function RenameItem(OldPath : pchar; NewName : pchar; Error : PError) : TError;
 ```
 
 Renames a file. `NewName` is just the new filename, not a full path.
@@ -240,27 +235,18 @@ Async write. Prefers the filesystem's async write hook; falls back to sync + imm
 - **Stream mode** (`omStream`) for volume FDs: Uses `writeOffsetCallback`; fires `eNotSupported` if the FS does not implement it.
 - **Non-stream volume FDs**: Standard async/sync write dispatch with 4096-byte padding.
 
-### `DeleteFileAsync`
+### `DeleteItemAsync`
 
 ```pascal
-procedure DeleteFileAsync(
+procedure DeleteItemAsync(
     Path         : pchar;
+    Kind         : TVFSItemType;
     Error        : PError;
     Callback     : TIOCallback;
     CallbackData : pointer
 );
 ```
 
-### `DeleteDirectoryAsync`
-
-```pascal
-procedure DeleteDirectoryAsync(
-    Path         : pchar;
-    Error        : PError;
-    Callback     : TIOCallback;
-    CallbackData : pointer
-);
-```
 
 ### `GetDirectoryListingAsync`
 
@@ -349,7 +335,7 @@ Returns a heap-allocated copy of the per-process CWD. Caller must `kfree()`.
 function GetDirectoryListingFrom(Path : pchar; BaseDir : pchar) : PHashMap;
 ```
 
-Returns a **deep-copied snapshot** `PHashMap` of the directory contents. Keys are entry names (`pchar`), values are `PVFSObject`. Returns `nil` if the path is invalid.
+Returns a **deep-copied snapshot** `PHashMap` of the directory contents. Keys are entry names (`pchar`), values are `PVFSItem`. Returns `nil` if the path is invalid.
 
 Multiple calls return independent snapshots — modifying or freeing one does not affect others.
 

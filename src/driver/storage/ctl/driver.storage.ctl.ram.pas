@@ -265,6 +265,7 @@ begin
     { Set up a virtual volume backed by our filesystem }
     memset(uint32(@RAMVolume), 0, sizeof(TStorage_Volume));
     RAMVolume.filesystem := @RAMFS;
+    RAMVolume.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
 
     { Mount into VFS at /disk/ram }
     driver.storage.vfs.mountVolume('/disk/ram', @RAMVolume);
