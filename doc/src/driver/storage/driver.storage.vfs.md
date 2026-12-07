@@ -77,3 +77,7 @@ When the last named unmount releases a filesystem context created during identif
 A queued disk open can deliver its callback while the owner is parked in a VFS change wait. After callback delivery the wait rechecks its original sources and deadline. A provider error during directory listing returns nil and leaves the cache empty so the next listing retries the provider.
 
 A directory-cache hit holds a reference to the snapshot while copying it. Invalidation immediately removes matching snapshots from lookup. Existing readers release them after copying. Disk listings sample the cache generation before the provider read and check it again before publishing their snapshot. An intervening invalidation still allows the caller to receive its listing, but skips caching that result. The generation is shared across volumes, so an unrelated mutation can also cause a later cache miss.
+
+### Directory watch ownership
+
+VFS owns each callback watch and its delivery queue. The first callback watch for a process creates a queue with 16 event slots. Further watches registered by that process share it. Removing a watch drops its pending events while preserving events for the owner's other watches. Removing the last watch releases the queue after any running callback returns, including a callback that unregisters itself. Process teardown releases the owner's watches through VFS.

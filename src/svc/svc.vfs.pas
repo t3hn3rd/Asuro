@@ -110,7 +110,7 @@ begin
         owner^.ResumeCallback := nil;
     RestoreInterrupts(flags);
     if job <> nil then FinishRequest(job, true)
-    else if owner^.WatchQueue <> nil then DispatchWatch(owner);
+    else DispatchWatch(owner);
 end;
 
 procedure ScheduleVFSCallback(owner : PProcessContext);

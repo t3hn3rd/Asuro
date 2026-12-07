@@ -116,7 +116,6 @@ type
         PendingIORequests       : uint32;
         ResumeCallback          : TProcessEntryPoint;
         CallbackStack           : void;
-        WatchQueue              : void;
         CallbackReturnESP       : uint32;
 
         { Per-process working directory — heap-allocated, defaults to '/' }

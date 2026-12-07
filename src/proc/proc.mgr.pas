@@ -38,16 +38,14 @@ uses
     core.strings,
     io.syslog,
     debug.tracer,
-    core.util, arch.x86.util;
+    core.util,
+    arch.x86.util;
 
 { Core API }
-function  create(name : pchar;
-                 entry : TProcessEntryPoint;
-                 localData : void;
-                 priority : uint8) : PProcessContext;
+function create(name : pchar; entry : TProcessEntryPoint; localData : void; priority : uint8): PProcessContext;
 
-function  findByID(pid : uint32) : PProcessContext;
-function  findByName(name : pchar) : PProcessContext;
+function findByID(pid : uint32): PProcessContext;
+function findByName(name : pchar): PProcessContext;
 procedure sendMessage(pid : uint32; msg : TProcessSysMsg; data : void);
 procedure terminate(pid : uint32);
 procedure kill(pid : uint32);
@@ -67,15 +65,14 @@ procedure unbindResourceNoCleanup(ctx : PProcessContext; handle : void);
 procedure unbindAllResources(ctx : PProcessContext);
 
 { Legacy command wrapper }
-function  runCommand(name : pchar; method : TCommandMethod; params : PParamList;
-                     stdin_buf, stdout_buf, stderr_buf : POutBuf) : PProcessContext;
+function runCommand(name : pchar; method : TCommandMethod; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf): PProcessContext;
 
 { Query }
-function  processCount : uint32;
-function  getProcessByIndex(idx : uint32) : PProcessContext;
+function processCount: uint32;
+function getProcessByIndex(idx : uint32): PProcessContext;
 
 { Scheduler - called from context switch ISR }
-function  scheduler_pick_next : PProcessContext;
+function scheduler_pick_next: PProcessContext;
 
 { Reap dead processes - called from scheduler }
 procedure reapFinished;
@@ -93,23 +90,26 @@ var
     CurrentProcess : PProcessContext;
 
     { The idle process — PID 0, unkillable, runs kernel.yield HLT loop }
-    IdleProcess : PProcessContext;
+    IdleProcess    : PProcessContext;
 
     { Process table }
-    Processes : PDList;
+    Processes      : PDList;
 
     { Round-robin index for scheduling }
     SchedulerIndex : uint32;
 
 implementation
 
-uses driver.storage.vfs.watch, svc.vfs;
+uses
+    driver.storage.vfs.watch,
+    svc.vfs;
 
 { ---- Internal helpers ---- }
 
 procedure copyName(dest : pchar; src : pchar; maxLen : uint32);
 var
     i : uint32;
+
 begin
     i := 0;
     while (i < maxLen - 1) and (src[i] <> #0) do begin
@@ -142,16 +142,14 @@ procedure process_trampoline; forward;
 
 { ---- Process creation ---- }
 
-function createInternal(name : pchar;
-                entry : TProcessEntryPoint;
-                localData : void;
-                priority : uint8; runnable : boolean) : PProcessContext;
+function createInternal(name : pchar; entry : TProcessEntryPoint; localData : void; priority : uint8; runnable : boolean): PProcessContext;
 var
-    ctx      : PProcessContext;
-    slotPtr  : ^uint32;
-    stack    : void;
-    sp       : uint32;
-    prio     : uint8;
+    ctx     : PProcessContext;
+    slotPtr : ^uint32;
+    stack   : void;
+    sp      : uint32;
+    prio    : uint8;
+
 begin
     push_trace('proc.mgr.create');
     createInternal := nil;
@@ -246,25 +244,40 @@ begin
     sp := ctx^.StackTop;
 
     { IRET frame }
-    sp := sp - 4; PuInt32(sp)^ := $0202;                       { EFLAGS: IF=1 }
-    sp := sp - 4; PuInt32(sp)^ := $08;                         { CS }
-    sp := sp - 4; PuInt32(sp)^ := uint32(@process_trampoline); { EIP }
+    sp := sp - 4;
+    PuInt32(sp)^ := $0202;                       { EFLAGS: IF=1 }
+    sp := sp - 4;
+    PuInt32(sp)^ := $08;                         { CS }
+    sp := sp - 4;
+    PuInt32(sp)^ := uint32(@process_trampoline); { EIP }
 
     { POPAD frame (8 registers) }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { EAX }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { ECX }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { EDX }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { EBX }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { ESP (ignored by POPAD) }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { EBP }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { ESI }
-    sp := sp - 4; PuInt32(sp)^ := 0;  { EDI }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { EAX }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { ECX }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { EDX }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { EBX }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { ESP (ignored by POPAD) }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { EBP }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { ESI }
+    sp := sp - 4;
+    PuInt32(sp)^ := 0;  { EDI }
 
     { Segment registers (pushed as 32-bit values) }
-    sp := sp - 4; PuInt32(sp)^ := $10; { DS }
-    sp := sp - 4; PuInt32(sp)^ := $10; { ES }
-    sp := sp - 4; PuInt32(sp)^ := $10; { FS }
-    sp := sp - 4; PuInt32(sp)^ := $10; { GS }
+    sp := sp - 4;
+    PuInt32(sp)^ := $10; { DS }
+    sp := sp - 4;
+    PuInt32(sp)^ := $10; { ES }
+    sp := sp - 4;
+    PuInt32(sp)^ := $10; { FS }
+    sp := sp - 4;
+    PuInt32(sp)^ := $10; { GS }
 
     ctx^.SavedESP := sp;
 
@@ -291,8 +304,7 @@ end;
 
 { Public creation retains its ready-on-return behavior. Commands need their
   arguments and streams installed before the scheduler may enter them. }
-function create(name : pchar; entry : TProcessEntryPoint;
-                localData : void; priority : uint8) : PProcessContext;
+function create(name : pchar; entry : TProcessEntryPoint; localData : void; priority : uint8): PProcessContext;
 begin
     create := createInternal(name, entry, localData, priority, true);
 end;
@@ -319,11 +331,12 @@ end;
 
 { ---- Find ---- }
 
-function findByID(pid : uint32) : PProcessContext;
+function findByID(pid : uint32): PProcessContext;
 var
-    i      : uint32;
+    i       : uint32;
     slotPtr : ^uint32;
-    ctx    : PProcessContext;
+    ctx     : PProcessContext;
+
 begin
     findByID := nil;
     if Processes = nil then exit;
@@ -339,11 +352,12 @@ begin
     end;
 end;
 
-function findByName(name : pchar) : PProcessContext;
+function findByName(name : pchar): PProcessContext;
 var
-    i      : uint32;
+    i       : uint32;
     slotPtr : ^uint32;
-    ctx    : PProcessContext;
+    ctx     : PProcessContext;
+
 begin
     findByName := nil;
     if Processes = nil then exit;
@@ -364,6 +378,7 @@ end;
 procedure sendMessage(pid : uint32; msg : TProcessSysMsg; data : void);
 var
     ctx : PProcessContext;
+
 begin
     ctx := findByID(pid);
     if (ctx <> nil) and (ctx^.PendingMsg <> smKill) then begin
@@ -387,6 +402,7 @@ end;
 procedure kill(pid : uint32);
 var
     ctx : PProcessContext;
+
 begin
     if pid = 0 then exit;  { Cannot kill idle }
     asm pushf; cli end;
@@ -406,7 +422,7 @@ procedure WakeForCallback(ctx : PProcessContext);
 begin
     { Called with interrupts disabled when a callback becomes deliverable. }
     if ctx^.AwaitingChange and (ctx^.State = psAwaiting) and
-       (ctx^.CallbackReturnESP = 0) and (ctx^.PendingStorageTransfers = 0) then
+        (ctx^.CallbackReturnESP = 0) and (ctx^.PendingStorageTransfers = 0) then
         ctx^.State := psReady;
 end;
 
@@ -425,8 +441,9 @@ end;
 
 procedure proc_sleep_ms(ms : uint32);
 var
-    ticks : uint32;
+    ticks               : uint32;
     start, now, elapsed : uint32;
+
 begin
     ticks := (ms * 1024) div 1000;
     if ticks = 0 then ticks := 1;
@@ -483,6 +500,7 @@ procedure bindResource(ctx : PProcessContext; kind : TResourceKind; handle : voi
 var
     resList : PDList;
     binding : PResourceBinding;
+
 begin
     if ctx = nil then exit;
     resList := PDList(ctx^.Resources);
@@ -498,6 +516,7 @@ var
     resList : PDList;
     binding : PResourceBinding;
     i       : uint32;
+
 begin
     if ctx = nil then exit;
     resList := PDList(ctx^.Resources);
@@ -518,6 +537,7 @@ var
     resList : PDList;
     binding : PResourceBinding;
     i       : uint32;
+
 begin
     if ctx = nil then exit;
     resList := PDList(ctx^.Resources);
@@ -536,6 +556,7 @@ var
     resList : PDList;
     binding : PResourceBinding;
     i       : sint32;
+
 begin
     if ctx = nil then exit;
     resList := PDList(ctx^.Resources);
@@ -559,6 +580,7 @@ procedure legacy_entry(ctx : PProcessContext);
 var
     method : TCommandMethod;
     params : PParamList;
+
 begin
     method := TCommandMethod(ctx^.Local);
     params := PParamList(ctx^.MsgData);
@@ -566,10 +588,10 @@ begin
     { When method returns, process_trampoline will set psFinished }
 end;
 
-function runCommand(name : pchar; method : TCommandMethod; params : PParamList;
-                    stdin_buf, stdout_buf, stderr_buf : POutBuf) : PProcessContext;
+function runCommand(name : pchar; method : TCommandMethod; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf): PProcessContext;
 var
     ctx : PProcessContext;
+
 begin
     ctx := createInternal(name, @legacy_entry, void(method), 1, false);
     if ctx <> nil then begin
@@ -588,7 +610,7 @@ end;
 
 { ---- Query ---- }
 
-function processCount : uint32;
+function processCount: uint32;
 begin
     if Processes = nil then
         processCount := 0
@@ -596,9 +618,10 @@ begin
         processCount := DL_Size(Processes);
 end;
 
-function getProcessByIndex(idx : uint32) : PProcessContext;
+function getProcessByIndex(idx : uint32): PProcessContext;
 var
     slotPtr : ^uint32;
+
 begin
     getProcessByIndex := nil;
     if Processes = nil then exit;
@@ -616,6 +639,7 @@ var
     slotPtr : ^uint32;
     ctx     : PProcessContext;
     parent  : PProcessContext;
+
 begin
     if Processes = nil then exit;
     { Iterate in reverse so index shifting from DL_Delete is safe }
@@ -637,10 +661,9 @@ begin
                 if parent <> nil then
                     sendMessage(parent^.ProcessID, smChildExited, void(ctx^.ProcessID));
             end;
-            FinishProcessCallback(ctx^.WatchQueue);
+            ReleaseOwner(ctx);
             { Clean up file descriptors }
             if ctx^.FDTable <> nil then begin
-                ReleaseOwner(PFDTable(ctx^.FDTable));
                 fd_table_free(PFDTable(ctx^.FDTable));
                 ctx^.FDTable := nil;
             end;
@@ -651,7 +674,6 @@ begin
             end;
             { Clean up resources }
             unbindAllResources(ctx);
-            FreeProcessQueue(ctx^.WatchQueue);
             if ctx^.CallbackStack <> nil then kfree(ctx^.CallbackStack);
             { Free stack }
             if ctx^.StackBase <> nil then
@@ -666,13 +688,14 @@ end;
 
 { ---- Scheduler ---- }
 
-function scheduler_pick_next : PProcessContext;
+function scheduler_pick_next: PProcessContext;
 var
     count   : uint32;
     i       : uint32;
     idx     : uint32;
     slotPtr : ^uint32;
     ctx     : PProcessContext;
+
 begin
     inc(CurrentProcess^.CpuTicks);
     { Reap dead processes first }
@@ -723,6 +746,7 @@ end;
 procedure bufWritePadded(buf : POutBuf; s : pchar; width : uint32);
 var
     len, j : uint32;
+
 begin
     len := stringSize(s);
     bufWriteStr(buf, s);
@@ -737,6 +761,7 @@ var
     slotPtr : ^uint32;
     ctx     : PProcessContext;
     stStr   : pchar;
+
 begin
     push_trace('proc.mgr.terminal_command_ps');
 
@@ -782,6 +807,7 @@ procedure terminal_command_kill(params : PParamList; stdin_buf, stdout_buf, stde
 var
     pidStr : pchar;
     pid    : uint32;
+
 begin
     push_trace('proc.mgr.terminal_command_kill');
 
@@ -810,6 +836,7 @@ procedure terminal_command_terminate(params : PParamList; stdin_buf, stdout_buf,
 var
     pidStr : pchar;
     pid    : uint32;
+
 begin
     push_trace('proc.mgr.terminal_command_terminate');
 
@@ -839,6 +866,7 @@ end;
 procedure init;
 var
     slotPtr : ^uint32;
+
 begin
     push_trace('proc.mgr.init');
     io.syslog.logln('PROCMGR', 'INIT BEGIN.');

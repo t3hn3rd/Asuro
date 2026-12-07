@@ -52,6 +52,7 @@ type
         Handle                                        : TWatchHandle;
         Hold, Entered, Finished, SelfClose            : uint32;
         CorrectOwner                                  : Boolean;
+        ExitInCallback                                : boolean;
     end;
 
 procedure ownerCallback(event : TVFSWatchEvent; path, previousPath : pchar; callbackData : pointer);
@@ -60,6 +61,10 @@ var
 
 begin
     probe := POwnerProbe(callbackData);
+    if probe^.ExitInCallback then begin
+        probe^.Entered := 1;
+        proc_exit(0);
+    end;
     if probe^.SelfClose <> 0 then begin
         if UnwatchDirectory(probe^.Handle) = eNone then probe^.SelfClose := 2;
         exit;
@@ -645,6 +650,70 @@ begin
     FreeDirectoryListing(second);
 end;
 
+procedure TestSharedWatchQueue(context : PTestContext);
+var
+    first, second : TOwnerProbe;
+    i             : uint32;
+
+begin
+    memset(uint32(@first), 0, SizeOf(first));
+    memset(uint32(@second), 0, SizeOf(second));
+    first.Process := CurrentProcess;
+    second.Process := CurrentProcess;
+    first.Handle := WatchDirectory('/vfs_callback_test', @ownerCallback, @first);
+    second.Handle := WatchDirectory('/vfs_callback_test', @ownerCallback, @second);
+    test.harness.Assert(context, (first.Handle <> 0) and (second.Handle <> 0), 'register two watches on one owner');
+    if (first.Handle <> 0) and (second.Handle <> 0) then begin
+        inc(CurrentProcess^.PendingStorageTransfers);
+        { Each publication matches both watches. The ninth overflows the
+          shared 16 slots, leaving the other watch's queued events intact. }
+        for i := 1 to 9 do Publish(weCreated, '/vfs_callback_test/entry', nil, nil);
+        dec(CurrentProcess^.PendingStorageTransfers);
+        for i := 1 to 256 do begin
+            if (first.Rescans + second.Rescans = 1) and (first.Delivered + second.Delivered = 9) then break;
+            proc_yield;
+        end;
+        test.harness.Assert(context, ((first.Rescans = 1) and (second.Delivered = 9)) or
+            ((second.Rescans = 1) and (first.Delivered = 9)), 'two watches share one delivery limit and rescan only the overflowing watch');
+        inc(CurrentProcess^.PendingStorageTransfers);
+        Publish(weCreated, '/vfs_callback_test/entry', nil, nil);
+        UnwatchDirectory(first.Handle);
+        first.Handle := 0;
+        i := second.Delivered + 1;
+        dec(CurrentProcess^.PendingStorageTransfers);
+        test.harness.Assert(context, WaitForValue(@second.Delivered, i) and second.CorrectOwner,
+            'removing one watch preserves pending delivery for its sibling');
+    end;
+    if first.Handle <> 0 then UnwatchDirectory(first.Handle);
+    if second.Handle <> 0 then UnwatchDirectory(second.Handle);
+end;
+
+procedure TestWatchOwnerExit(context : PTestContext);
+var
+    probe  : TOwnerProbe;
+    owner  : PProcessContext;
+    pid, i : uint32;
+
+begin
+    memset(uint32(@probe), 0, SizeOf(probe));
+    probe.ExitInCallback := true;
+    owner := proc.mgr.create('watch-exit', @watchOwner, void(@probe), 1);
+    if owner = nil then begin
+        test.harness.Assert(context, false, 'create watch exit fixture');
+        exit;
+    end;
+    pid := owner^.ProcessID;
+    if WaitForValue(@probe.Registered, 1) then
+        Publish(weCreated, '/vfs_callback_test/entry', nil, nil);
+    for i := 1 to 256 do begin
+        if findByID(pid) = nil then break;
+        proc_yield;
+    end;
+    test.harness.Assert(context, (probe.Entered = 1) and (findByID(pid) = nil),
+        'owner can exit from an active callback without blocking watch cleanup');
+    if findByID(pid) <> nil then proc.mgr.kill(pid);
+end;
+
 procedure TestScheduledCallbacks;
 var
     context : TTestContext;
@@ -659,6 +728,8 @@ begin
     memset(uint32(@probes), 0, SizeOf(probes));
     newVirtualDirectory('/vfs_callback_test');
     TestCallbackPriority(@context);
+    TestSharedWatchQueue(@context);
+    TestWatchOwnerExit(@context);
     for i := 0 to 1 do begin
         owners[i] := proc.mgr.create('watch-test', @watchOwner, void(@probes[i]), 1);
         test.harness.Assert(@context, (owners[i] <> nil) and WaitForValue(@probes[i].Registered, 1),

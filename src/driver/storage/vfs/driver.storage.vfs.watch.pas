@@ -30,9 +30,7 @@ function RegisterCallback(path : pchar; volume : PStorage_Volume; mount : pointe
 procedure Publish(event : TVFSWatchEvent; path, previousPath : pchar; volume : PStorage_Volume);
 function WatchCallbackPending(process : PProcessContext): boolean;
 procedure DispatchWatch(process : PProcessContext);
-procedure FinishProcessCallback(data : pointer);
-procedure FreeProcessQueue(data : pointer);
-procedure ReleaseOwner(owner : PFDTable);
+procedure ReleaseOwner(owner : PProcessContext);
 procedure ReleaseVolume(volume : PStorage_Volume; mount : pointer);
 procedure Init;
 procedure NotifyChange(source : Pointer);
@@ -65,6 +63,9 @@ type
     end;
     PDeliveryQueue = ^TDeliveryQueue;
     TDeliveryQueue = record
+        Next       : PDeliveryQueue;
+        Owner      : PProcessContext;
+        Watches    : uint32;
         Items      : array[0..15] of TDelivery;
         Count      : uint32;
         Pending    : boolean;
@@ -80,7 +81,7 @@ type
         Mount, Context : Pointer;
         Scope          : TChangeScope;
         Path           : pchar;
-        Process        : PProcessContext;
+        Queue          : PDeliveryQueue;
         Callback       : TVFSWatchCallback;
         CallbackData   : pointer;
         Active         : uint32;
@@ -94,8 +95,9 @@ type
     end;
 
 var
-    directories : PDirectoryWatch;
-    lastHandle  : TWatchHandle = FIRST_WATCH_HANDLE - 1;
+    directories    : PDirectoryWatch;
+    deliveryQueues : PDeliveryQueue;
+    lastHandle     : TWatchHandle = FIRST_WATCH_HANDLE - 1;
 
 function LockChangeWaits: uint32;
 var
@@ -247,36 +249,60 @@ begin
     memset(uint32(@item), 0, SizeOf(item));
 end;
 
-{ Also used by the reaper when a terminal process abandoned its callback stack. }
-procedure FinishProcessCallback(data : pointer);
+{ The VFS change lock protects the owner list, watch counts and running delivery. }
+function FindQueue(owner : PProcessContext): PDeliveryQueue;
 var
     queue : PDeliveryQueue;
-    flags : uint32;
 
 begin
-    queue := PDeliveryQueue(data);
-    if queue = nil then exit;
-    flags := LockChangeWaits;
+    queue := deliveryQueues;
+    while (queue <> nil) and (queue^.Owner <> owner) do queue := queue^.Next;
+    FindQueue := queue;
+end;
+
+function AcquireWatchQueue(owner : PProcessContext): PDeliveryQueue;
+var
+    queue : PDeliveryQueue;
+
+begin
+    queue := FindQueue(owner);
+    if queue = nil then begin
+        queue := PDeliveryQueue(kalloc(SizeOf(TDeliveryQueue)));
+        if queue = nil then exit(nil);
+        memset(uint32(queue), 0, SizeOf(TDeliveryQueue));
+        queue^.Owner := owner;
+        queue^.Next := deliveryQueues;
+        deliveryQueues := queue;
+    end;
+    inc(queue^.Watches);
+    AcquireWatchQueue := queue;
+end;
+
+procedure FreeUnusedQueue(queue : PDeliveryQueue);
+var
+    link : ^PDeliveryQueue;
+
+begin
+    if (queue^.Watches <> 0) or (queue^.Running.Handle <> 0) then exit;
+    link := @deliveryQueues;
+    while link^ <> queue do link := @link^^.Next;
+    link^ := queue^.Next;
+    kfree(void(queue));
+end;
+
+procedure ClearActiveWatch(queue : PDeliveryQueue);
+begin
     if queue^.ActiveFlag <> nil then begin
         queue^.ActiveFlag^ := 0;
         queue^.ActiveFlag := nil;
     end;
-    UnlockChangeWaits(flags);
 end;
 
-procedure FreeProcessQueue(data : pointer);
-var
-    queue : PDeliveryQueue;
-
+procedure FinishDelivery(queue : PDeliveryQueue);
 begin
-    queue := PDeliveryQueue(data);
-    if queue = nil then exit;
-    while queue^.Count > 0 do begin
-        dec(queue^.Count);
-        FreeDelivery(queue^.Items[queue^.Count]);
-    end;
+    ClearActiveWatch(queue);
     FreeDelivery(queue^.Running);
-    kfree(void(queue));
+    FreeUnusedQueue(queue);
 end;
 
 procedure RemoveDelivery(queue : PDeliveryQueue; index : uint32);
@@ -295,7 +321,7 @@ var
     i     : uint32;
 
 begin
-    queue := PDeliveryQueue(watch^.Process^.WatchQueue);
+    queue := watch^.Queue;
     i := 0;
     while i < queue^.Count do begin
         if queue^.Items[i].Handle = watch^.Handle then begin
@@ -306,8 +332,12 @@ begin
 end;
 
 function WatchCallbackPending(process : PProcessContext): boolean;
+var
+    queue : PDeliveryQueue;
+
 begin
-    WatchCallbackPending := (process^.WatchQueue <> nil) and PDeliveryQueue(process^.WatchQueue)^.Pending;
+    queue := FindQueue(process);
+    WatchCallbackPending := (queue <> nil) and queue^.Pending;
 end;
 
 procedure DispatchWatch(process : PProcessContext);
@@ -319,8 +349,12 @@ var
     flags    : uint32;
 
 begin
-    queue := PDeliveryQueue(process^.WatchQueue);
     flags := LockChangeWaits;
+    queue := FindQueue(process);
+    if queue = nil then begin
+        UnlockChangeWaits(flags);
+        exit;
+    end;
     queue^.Pending := false;
     if queue^.Count > 0 then begin
         queue^.Running := queue^.Items[0];
@@ -329,11 +363,12 @@ begin
         while (watch <> nil) and (watch^.Handle <> queue^.Running.Handle) do watch := watch^.Next;
     end else begin
         watch := directories;
-        while (watch <> nil) and ((watch^.Process <> process) or not watch^.Rescan) do watch := watch^.Next;
+        while (watch <> nil) and ((watch^.Queue <> queue) or not watch^.Rescan) do watch := watch^.Next;
         if watch <> nil then begin
             watch^.Rescan := false;
             queue^.Running.Path := stringCopy(watch^.Path);
             queue^.Running.Event := weRescan;
+            queue^.Running.Handle := watch^.Handle;
         end;
     end;
     if watch <> nil then begin
@@ -345,8 +380,9 @@ begin
         ScheduleVFSCallback(process);
         UnlockChangeWaits(flags);
         callback(queue^.Running.Event, queue^.Running.Path, queue^.Running.PreviousPath, data);
-        FreeDelivery(queue^.Running);
-        FinishProcessCallback(queue);
+        flags := LockChangeWaits;
+        FinishDelivery(queue);
+        UnlockChangeWaits(flags);
     end else UnlockChangeWaits(flags);
 end;
 
@@ -363,11 +399,6 @@ begin
     if not (scope in [csChildren, csSubtree]) then exit(eNotSupported);
     if owner^.CallbackStack = nil then owner^.CallbackStack := kalloc(PROCESS_STACK_SIZE);
     if owner^.CallbackStack = nil then exit(eOutOfMemory);
-    if owner^.WatchQueue = nil then begin
-        owner^.WatchQueue := kalloc(SizeOf(TDeliveryQueue));
-        if owner^.WatchQueue = nil then exit(eOutOfMemory);
-        memset(uint32(owner^.WatchQueue), 0, SizeOf(TDeliveryQueue));
-    end;
     watch := PDirectoryWatch(kalloc(SizeOf(TDirectoryWatch)));
     if watch = nil then exit(eOutOfMemory);
     memset(uint32(watch), 0, SizeOf(TDirectoryWatch));
@@ -375,23 +406,28 @@ begin
     watch^.Mount := mount;
     watch^.Volume := volume;
     watch^.Owner := PFDTable(owner^.FDTable);
-    watch^.Process := owner;
     watch^.Scope := scope;
     watch^.Callback := callback;
     watch^.CallbackData := callbackData;
     flags := LockChangeWaits;
-    if lastHandle < High(uint32) then begin
-        inc(lastHandle);
-        watch^.Handle := lastHandle;
-        handle := lastHandle;
-        watch^.Next := directories;
-        directories := watch;
+    if lastHandle = High(uint32) then RegisterCallback := eTooManyOpenFiles
+    else begin
+        watch^.Queue := AcquireWatchQueue(owner);
+        if watch^.Queue = nil then RegisterCallback := eOutOfMemory
+        else begin
+            inc(lastHandle);
+            watch^.Handle := lastHandle;
+            handle := lastHandle;
+            watch^.Next := directories;
+            directories := watch;
+            RegisterCallback := eNone;
+        end;
     end;
     UnlockChangeWaits(flags);
-    if handle <> 0 then exit(eNone);
-    kfree(void(watch^.Path));
-    kfree(void(watch));
-    RegisterCallback := eTooManyOpenFiles;
+    if handle = 0 then begin
+        kfree(void(watch^.Path));
+        kfree(void(watch));
+    end;
 end;
 
 function Below(path, directory : pchar): pchar;
@@ -427,7 +463,7 @@ var
     index : uint32;
 
 begin
-    queue := PDeliveryQueue(watch^.Process^.WatchQueue);
+    queue := watch^.Queue;
     if not watch^.Rescan then begin
         index := queue^.Count;
         if index = Length(queue^.Items) then begin
@@ -442,7 +478,7 @@ begin
         end;
     end;
     queue^.Pending := true;
-    ScheduleVFSCallback(watch^.Process);
+    ScheduleVFSCallback(queue^.Owner);
 end;
 
 procedure DetachWatch(var link : PDirectoryWatch; watch : PDirectoryWatch);
@@ -451,8 +487,11 @@ begin
     CancelWait(watch);
     if Assigned(watch^.Callback) then begin
         DiscardPending(watch);
-        if (watch^.Active <> 0) and (watch^.Process = CurrentProcess) then
-            FinishProcessCallback(watch^.Process^.WatchQueue);
+        if (watch^.Active <> 0) and (watch^.Queue^.Owner = CurrentProcess) then
+            ClearActiveWatch(watch^.Queue);
+        dec(watch^.Queue^.Watches);
+        FreeUnusedQueue(watch^.Queue);
+        watch^.Queue := nil;
     end;
 end;
 
@@ -537,9 +576,19 @@ begin
     ReleaseDirectory := eInvalidHandle;
 end;
 
-procedure ReleaseOwner(owner : PFDTable);
+procedure ReleaseOwner(owner : PProcessContext);
+var
+    queue : PDeliveryQueue;
+    flags : uint32;
+
 begin
-    if owner <> nil then while ReleaseMatching(owner, nil, nil, 0) do ;
+    { A terminal process may have exited from inside its callback. }
+    flags := LockChangeWaits;
+    queue := FindQueue(owner);
+    if queue <> nil then FinishDelivery(queue);
+    UnlockChangeWaits(flags);
+    if owner^.FDTable <> nil then
+        while ReleaseMatching(PFDTable(owner^.FDTable), nil, nil, 0) do ;
 end;
 
 procedure ReleaseVolume(volume : PStorage_Volume; mount : pointer);
