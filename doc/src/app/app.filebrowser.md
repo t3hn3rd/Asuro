@@ -6,6 +6,8 @@ Use **+** in the Bookmarks sidebar to pin the current directory. Long-press a bo
 
 The Files process loads and saves bookmarks through the registry. Persistence across boots requires a writable registry volume. [Registry storage and saving](../svc/svc.regd.md#runtime-creation-and-saving)
 
+Files sorts and filters the complete directory listing. Detail and compact views create widgets for the visible rows and a small scrolling margin. Open and Save dialogs use the same listing.
+
 ## Image previews
 
 Open the preview panel and select a PNG or an uncompressed 24- or 32-bit true-colour TGA. Files fits the complete image within 176 by 176 pixels and preserves transparency. A directory listing alone does not read any image files.

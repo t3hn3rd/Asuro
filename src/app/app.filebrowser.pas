@@ -50,7 +50,8 @@ const
     WIN_H          = 600;
     TOOLBAR_H      = 36;
     STATUSBAR_H    = 24;
-    ENTRY_MAX      = 256;
+    RowHeight = 34;
+    CompactWidth = 120;
     HIST_MAX       = 32;
     MAX_TABS       = 8;
     CRUMB_LABEL_MAX_WIDTH = 144;
@@ -83,21 +84,20 @@ type
         vmCompact
     );
 
-    { Heap-allocated name/size buffers (Lesson #11: no large stack arrays) }
-    TNameBuf = array[0..ENTRY_MAX - 1] of pchar;
-    PNameBuf = ^TNameBuf;
-    TSizeBuf = array[0..ENTRY_MAX - 1] of uint32;
-    PSizeBuf = ^TSizeBuf;
-
-    { Collect context for hashmap forEach callback }
-    PFBCollectCtx = ^TFBCollectCtx;
-    TFBCollectCtx = record
-        directory  : pchar;
-        dir_names  : PNameBuf;
-        file_names : PNameBuf;
-        file_sizes : PSizeBuf;
-        dir_count  : uint32;
-        file_count : uint32;
+    PBrowserEntry = ^TBrowserEntry;
+    TBrowserEntry = record
+        name      : pchar;
+        size      : uint32;
+        directory : boolean;
+    end;
+    { Names are borrowed from this private VFS snapshot until the GUI releases it. }
+    PBrowserListing = ^TBrowserListing;
+    TBrowserListing = record
+        map               : PHashMap;
+        path              : pchar;
+        entries           : PBrowserEntry;
+        count, sortColumn : uint32;
+        ascending         : boolean;
     end;
 
     { Per-tab state snapshot }
@@ -210,13 +210,13 @@ type
         watch_timer                                              : Plv_timer;
         { Async refresh pipeline }
         refresh_pending                                          : uint32;  { 1 = fb_entry should load data }
-        rd_dir_names                                             : PNameBuf;
-        rd_file_names                                            : PNameBuf;
-        rd_file_sizes                                            : PSizeBuf;
-        rd_dir_count                                             : uint32;
-        rd_file_count                                            : uint32;
+        pendingListing, listing                                  : PBrowserListing;
+        extent                                                   : Plv_obj;
+        listedMode                                               : TViewMode;
+        firstRow, endRow, columns                                : uint32;
+        viewportDirty                                            : boolean;
         rd_ready                                                 : uint32;  { 1 = data ready for UI build }
-        rd_failed                                                : boolean; { true = VFS returned nil }
+
         refresh_poll                                             : Plv_timer; { 50ms poll timer }
         { Worker VFS operations (mkdir, rename) }
         wop_pending                                              : uint32;  { 0=none, 1=mkdir, 2=rename, 3=create file }
@@ -251,6 +251,7 @@ procedure onResize(wid : uint32; new_w, new_h : sint32); forward;
 procedure freeState(state : PFileBrowserState); forward;
 procedure do_refresh_load(state : PFileBrowserState; path : pchar); forward;
 procedure do_refresh_build(state : PFileBrowserState); forward;
+procedure RenderViewport(state : PFileBrowserState); forward;
 procedure schedule_refresh(state : PFileBrowserState; invalidateImages : boolean); forward;
 procedure fb_refresh_poll_cb(tmr : Plv_timer); cdecl; forward;
 function fb_error_name(err : TError): pchar; forward;
@@ -441,6 +442,16 @@ begin
     FreePreviewJob(job);
 end;
 
+procedure FreeListing(listing : PBrowserListing);
+begin
+    if listing = nil then exit;
+    if listing^.map^.Table <> nil then driver.storage.vfs.FreeDirectoryListing(listing^.map)
+    else kfree(void(listing^.map));
+    kfree(void(listing^.entries));
+    kfree(void(listing^.path));
+    kfree(void(listing));
+end;
+
 procedure freeState(state : PFileBrowserState);
 var
     edit : PBookmarkEdit;
@@ -492,23 +503,9 @@ begin
         lv_timer_delete(state^.refresh_poll);
         state^.refresh_poll := nil;
     end;
-    { Free rd_* buffers }
-    if state^.rd_dir_names <> nil then begin
-        if state^.rd_dir_count > 0 then
-            for i := 0 to state^.rd_dir_count - 1 do
-                if state^.rd_dir_names^[i] <> nil then
-                    kfree(void(state^.rd_dir_names^[i]));
-        kfree(void(state^.rd_dir_names));
-    end;
-    if state^.rd_file_names <> nil then begin
-        if state^.rd_file_count > 0 then
-            for i := 0 to state^.rd_file_count - 1 do
-                if state^.rd_file_names^[i] <> nil then
-                    kfree(void(state^.rd_file_names^[i]));
-        kfree(void(state^.rd_file_names));
-    end;
-    if state^.rd_file_sizes <> nil then
-        kfree(void(state^.rd_file_sizes));
+    { The process and the GUI own separate directory snapshots. }
+    FreeListing(state^.pendingListing);
+    FreeListing(state^.listing);
     { Free worker-op paths }
     if state^.wop_path1 <> nil then kfree(void(state^.wop_path1));
     if state^.wop_path2 <> nil then kfree(void(state^.wop_path2));
@@ -942,6 +939,7 @@ begin
     if state = nil then exit;
     if puint32(@state^.pickerCheckState)^ = 2 then
         if DeliverPickerCheck(state) then exit;
+    if state^.viewportDirty then RenderViewport(state);
     if state^.previewDone <> nil then DeliverPreview(state);
     if puint32(@state^.rd_ready)^ = 1 then begin
         if puint32(@state^.refresh_pending)^ = 0 then do_refresh_build(state);
@@ -994,36 +992,31 @@ end;
   ============================================================ }
 procedure fb_collect_cb(key : pchar; data : void; ud : void);
 var
-    ctx  : PFBCollectCtx;
-    obj  : PVFSItem;
-    path : pchar;
+    listing : PBrowserListing;
+    obj     : PVFSItem;
+    entry   : PBrowserEntry;
+    path    : pchar;
 
 begin
-    ctx := PFBCollectCtx(ud);
+    listing := PBrowserListing(ud);
     obj := PVFSItem(data);
-    if (ctx = nil) or (obj = nil) then exit;
-    { Always hide '.' and '..' entries }
-    if stringEquals(key, '.') or stringEquals(key, '..') then exit;
+    if (obj = nil) or stringEquals(key, '.') or stringEquals(key, '..') then exit;
+    entry := @listing^.entries[listing^.count];
     case obj^.ItemType of
-        itVirtualDirectory, itDrive, itDirectory, itMount, itSymlink:
-            if ctx^.dir_count < ENTRY_MAX then begin
-        ctx^.dir_names^[ctx^.dir_count] := key;
-        ctx^.dir_count := ctx^.dir_count + 1;
+        itVirtualDirectory, itDrive, itDirectory, itMount, itSymlink: entry^.directory := true;
+        itFile, itVirtualFile, itDevice: entry^.directory := false;
+        else exit;
     end;
-        itFile, itVirtualFile, itDevice:
-            if ctx^.file_count < ENTRY_MAX then begin
-        ctx^.file_names^[ctx^.file_count] := key;
-        ctx^.file_sizes^[ctx^.file_count] := obj^.FileSize;
-        if obj^.ItemType = itDevice then begin
-            path := MakeAbsolutePathFrom(key, ctx^.directory);
-            if path <> nil then begin
-                ctx^.file_sizes^[ctx^.file_count] := FileSize(path, nil);
-                kfree(void(path));
-            end;
+    entry^.name := key;
+    entry^.size := obj^.FileSize;
+    if obj^.ItemType = itDevice then begin
+        path := MakeAbsolutePathFrom(key, listing^.path);
+        if path <> nil then begin
+            entry^.size := FileSize(path, nil);
+            kfree(void(path));
         end;
-        ctx^.file_count := ctx^.file_count + 1;
     end;
-    end;
+    inc(listing^.count);
 end;
 
 { ============================================================
@@ -1060,485 +1053,335 @@ end;
 
 { ============================================================
   do_refresh_load — VFS I/O + sort (runs in fb_entry process)
-  Stores results in state^.rd_* fields.
+  Transfers a sorted snapshot to the GUI through pendingListing.
   ============================================================ }
 procedure do_refresh_load(state : PFileBrowserState; path : pchar);
 var
-    Map        : PHashMap;
-    ctx        : TFBCollectCtx;
-    dir_names  : PNameBuf;
-    file_names : PNameBuf;
-    file_sizes : PSizeBuf;
-    dir_count  : uint32;
-    file_count : uint32;
-    shown      : uint32;
-    i          : uint32;
-    extStr     : pchar;
-    sep        : pchar;
-    s1         : pchar;
+    listing : PBrowserListing;
+    map     : PHashMap;
+    i       : uint32;
+    temp    : TBrowserEntry;
+
+    function Compare(const left, right : TBrowserEntry): sint32;
+    var
+        order : sint32;
+
+    begin
+        if left.directory <> right.directory then begin
+            if left.directory then exit(-1) else exit(1);
+        end;
+        order := 0;
+        if not left.directory then case listing^.sortColumn of
+            1: if left.size < right.size then order := -1 else if left.size > right.size then order := 1;
+            2: order := stringCompare(getFileExtension(left.name), getFileExtension(right.name));
+        end;
+        if order = 0 then order := stringCompareCI(left.name, right.name);
+        if listing^.ascending then Compare := order else Compare := -order;
+    end;
+
+    procedure SiftDown(root, length : uint32);
+    var
+        child : uint32;
+        entry : TBrowserEntry;
+
+    begin
+        entry := listing^.entries[root];
+        while root < length div 2 do begin
+            child := root * 2 + 1;
+            if (child + 1 < length) and (Compare(listing^.entries[child], listing^.entries[child+1]) < 0) then inc(child);
+            if Compare(entry, listing^.entries[child]) >= 0 then break;
+            listing^.entries[root] := listing^.entries[child];
+            root := child;
+        end;
+        listing^.entries[root] := entry;
+    end;
 
 begin
-    debug.tracer.push_trace('filebrowser.do_refresh_load');
-
-    { Free any previous rd_* buffers }
-    if state^.rd_dir_names <> nil then begin
-        { Free stringCopy'd entries }
-        if state^.rd_dir_count > 0 then
-            for i := 0 to state^.rd_dir_count - 1 do
-                if state^.rd_dir_names^[i] <> nil then
-                    kfree(void(state^.rd_dir_names^[i]));
-        kfree(void(state^.rd_dir_names));
-        state^.rd_dir_names := nil;
-    end;
-    if state^.rd_file_names <> nil then begin
-        if state^.rd_file_count > 0 then
-            for i := 0 to state^.rd_file_count - 1 do
-                if state^.rd_file_names^[i] <> nil then
-                    kfree(void(state^.rd_file_names^[i]));
-        kfree(void(state^.rd_file_names));
-        state^.rd_file_names := nil;
-    end;
-    if state^.rd_file_sizes <> nil then begin
-        kfree(void(state^.rd_file_sizes));
-        state^.rd_file_sizes := nil;
-    end;
-    state^.rd_dir_count := 0;
-    state^.rd_file_count := 0;
-    state^.rd_failed := false;
-
-    { Heap-alloc name/size buffers (Lesson #11) }
-    dir_names := PNameBuf(kalloc(sizeof(TNameBuf)));
-    file_names := PNameBuf(kalloc(sizeof(TNameBuf)));
-    file_sizes := PSizeBuf(kalloc(sizeof(TSizeBuf)));
-    memset(uint32(dir_names), 0, sizeof(TNameBuf));
-    memset(uint32(file_names), 0, sizeof(TNameBuf));
-    memset(uint32(file_sizes), 0, sizeof(TSizeBuf));
-
-    { Load directory from VFS — this may do disk I/O }
-    Map := driver.storage.vfs.GetDirectoryListingFrom(path, '/');
-    if Map = nil then begin
-        state^.rd_failed := true;
-        kfree(void(dir_names));
-        kfree(void(file_names));
-        kfree(void(file_sizes));
-        debug.tracer.pop_trace;
+    FreeListing(state^.pendingListing);
+    state^.pendingListing := nil;
+    map := driver.storage.vfs.GetDirectoryListingFrom(path, '/');
+    if map = nil then exit;
+    listing := PBrowserListing(kalloc(sizeof(TBrowserListing)));
+    if listing = nil then begin
+        if map^.Table <> nil then driver.storage.vfs.FreeDirectoryListing(map) else kfree(void(map));
         exit;
     end;
-
-    if Map^.Table = nil then begin
-        driver.storage.vfs.FreeDirectoryListing(Map);
-        state^.rd_failed := true;
-        kfree(void(dir_names));
-        kfree(void(file_names));
-        kfree(void(file_sizes));
-        debug.tracer.pop_trace;
+    listing^.map := map;
+    listing^.path := stringCopy(path);
+    listing^.entries := nil;
+    listing^.count := 0;
+    if (map^.Table = nil) or (listing^.path = nil) or (map^.Count > high(sint32) div sizeof(TBrowserEntry)) then begin
+        FreeListing(listing);
         exit;
     end;
-
-    { Collect entries }
-    ctx.directory := path;
-    ctx.dir_names := dir_names;
-    ctx.file_names := file_names;
-    ctx.file_sizes := file_sizes;
-    ctx.dir_count := 0;
-    ctx.file_count := 0;
-    core.ds.hashmap.forEach(Map, @fb_collect_cb, void(@ctx));
-    dir_count := ctx.dir_count;
-    file_count := ctx.file_count;
-
-    { Sort }
-    if dir_count  > 0 then sortStringArray(@dir_names^[0], dir_count);
-    if file_count > 0 then begin
-        case state^.sort_col of
-            1: begin { Sort by size — bubble sort on sizes, move names along }
-            if file_count > 1 then
-                for i := 0 to file_count - 2 do
-                    for shown := 0 to file_count - i - 2 do
-                        if file_sizes^[shown] > file_sizes^[shown + 1] then begin
-                { swap sizes }
-                dir_count := file_sizes^[shown];
-                file_sizes^[shown] := file_sizes^[shown + 1];
-                file_sizes^[shown + 1] := dir_count;
-                { swap names }
-                s1 := file_names^[shown];
-                file_names^[shown] := file_names^[shown + 1];
-                file_names^[shown + 1] := s1;
-            end;
-            dir_count := ctx.dir_count; { restore dir_count }
+    if map^.Count > 0 then begin
+        listing^.entries := PBrowserEntry(kalloc(map^.Count * sizeof(TBrowserEntry)));
+        if listing^.entries = nil then begin
+            FreeListing(listing);
+            exit;
         end;
-            2: begin { Sort by extension — sort by extension string }
-            sortStringArrayWithData(@file_names^[0], @file_sizes^[0], file_count);
-            { Re-sort by extension: bubble sort }
-            if file_count > 1 then
-                for i := 0 to file_count - 2 do
-                    for shown := 0 to file_count - i - 2 do begin
-                extStr := getFileExtension(file_names^[shown]);
-                sep := getFileExtension(file_names^[shown + 1]);
-                if extStr = nil then extStr := '';
-                if sep    = nil then sep := '';
-                if stringCompare(extStr, sep) > 0 then begin
-                    { swap names }
-                    s1 := file_names^[shown];
-                    file_names^[shown] := file_names^[shown + 1];
-                    file_names^[shown + 1] := s1;
-                    { swap sizes }
-                    dir_count := file_sizes^[shown];
-                    file_sizes^[shown] := file_sizes^[shown + 1];
-                    file_sizes^[shown + 1] := dir_count;
-                end;
-            end;
-            dir_count := ctx.dir_count;
-        end;
-        else { sort_col=0: default name sort }
-            sortStringArrayWithData(@file_names^[0], @file_sizes^[0], file_count);
+        core.ds.hashmap.forEach(map, @fb_collect_cb, void(listing));
+    end;
+    listing^.sortColumn := state^.sort_col;
+    listing^.ascending := state^.sort_asc;
+    if listing^.count > 1 then begin
+        for i := listing^.count div 2 downto 1 do SiftDown(i - 1, listing^.count);
+        for i := listing^.count - 1 downto 1 do begin
+            temp := listing^.entries[0];
+            listing^.entries[0] := listing^.entries[i];
+            listing^.entries[i] := temp;
+            SiftDown(0, i);
         end;
     end;
-
-    { Reverse if descending (dirs and files separately) }
-    if not state^.sort_asc then begin
-        if dir_count > 1 then
-            for i := 0 to (dir_count div 2) - 1 do begin
-            s1 := dir_names^[i];
-            dir_names^[i] := dir_names^[dir_count - 1 - i];
-            dir_names^[dir_count - 1 - i] := s1;
-        end;
-        if file_count > 1 then
-            for i := 0 to (file_count div 2) - 1 do begin
-            s1 := file_names^[i];
-            file_names^[i] := file_names^[file_count - 1 - i];
-            file_names^[file_count - 1 - i] := s1;
-            shown := file_sizes^[i];
-            file_sizes^[i] := file_sizes^[file_count - 1 - i];
-            file_sizes^[file_count - 1 - i] := shown;
-        end;
-    end;
-
-    { Free the VFS snapshot — we only need name copies now }
-    { But the names in dir_names/file_names point INTO the snapshot!
-      We must stringCopy them before freeing. }
-    if dir_count > 0 then
-        for i := 0 to dir_count - 1 do
-            dir_names^[i] := stringCopy(dir_names^[i]);
-    if file_count > 0 then
-        for i := 0 to file_count - 1 do
-            file_names^[i] := stringCopy(file_names^[i]);
-
-    driver.storage.vfs.FreeDirectoryListing(Map);
-
-    { Store sorted results for UI build }
-    state^.rd_dir_names := dir_names;
-    state^.rd_file_names := file_names;
-    state^.rd_file_sizes := file_sizes;
-    state^.rd_dir_count := dir_count;
-    state^.rd_file_count := file_count;
-
-    debug.tracer.pop_trace;
+    state^.pendingListing := listing;
 end;
 
-{ ============================================================
-  do_refresh_build — create LVGL widgets from rd_* data
-  (runs in LVGL poll timer — NO disk I/O!)
-  ============================================================ }
-procedure do_refresh_build(state : PFileBrowserState);
+procedure CreateListingHeader(state : PFileBrowserState);
 var
-    dir_names  : PNameBuf;
-    file_names : PNameBuf;
-    file_sizes : PSizeBuf;
-    dir_count  : uint32;
-    file_count : uint32;
-    shown      : uint32;
-    has_filter : boolean;
-    i          : uint32;
-    row        : Plv_obj;
-    icon_lbl   : Plv_obj;
-    name_lbl   : Plv_obj;
-    size_lbl   : Plv_obj;
-    type_lbl   : Plv_obj;
-    szStr      : pchar;
-    extStr     : pchar;
-    s1, s2     : pchar;
-    ico_color  : uint32;
+    row, icon_lbl, name_lbl, size_lbl, type_lbl : Plv_obj;
 
 begin
-    debug.tracer.push_trace('filebrowser.do_refresh_build');
-    if state^.content_area = nil then begin
-        debug.tracer.pop_trace;
-        exit;
-    end;
+    row := lv_obj_create(state^.content_area);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, lv_pct(100), 26);
+    lv_obj_set_style_bg_color(row, lv_color_make(28, 31, 42), 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_left(row, 8, 0);
+    lv_obj_set_style_pad_right(row, 8, 0);
+    lv_obj_set_style_layout(row, LV_LAYOUT_FLEX, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_border_color(row, lv_color_make(48, 52, 68), 0);
+    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_width(row, 1, 0);
 
-    { Release old UI entries — clear_selection BEFORE lv_obj_clean,
-      otherwise we write styles to a freed LVGL object (sel_row) }
-    clear_selection(state);
-    free_children_userdata(state^.content_area);
-    lv_obj_clean(state^.content_area);
+    { Icon column spacer }
+    icon_lbl := lv_label_create(row);
+    lv_label_set_text(icon_lbl, '');
+    lv_obj_set_size(icon_lbl, 36, LV_SIZE_CONTENT);
 
-    { Handle failure case }
-    if state^.rd_failed then begin
-        name_lbl := lv_label_create(state^.content_area);
-        lv_label_set_text(name_lbl, 'Could not read directory');
-        lv_obj_set_style_text_color(name_lbl, lv_color_make(220, 60, 60), 0);
-        lv_obj_set_style_text_font(name_lbl, @lv_font_montserrat_14, 0);
-        state^.item_count := 0;
-        update_status_bar(state);
-        debug.tracer.pop_trace;
-        exit;
-    end;
+    { Name header }
+    name_lbl := lv_label_create(row);
+    if (state^.sort_col = 0) and state^.sort_asc then
+        lv_label_set_text(name_lbl, 'Name ^')
+    else if (state^.sort_col = 0) and (not state^.sort_asc) then
+        lv_label_set_text(name_lbl, 'Name v')
+    else
+        lv_label_set_text(name_lbl, 'Name');
+    lv_obj_set_style_text_color(name_lbl, lv_color_make(170, 178, 200), 0);
+    lv_obj_set_style_text_font(name_lbl, @lv_font_montserrat_14, 0);
+    lv_obj_set_flex_grow(name_lbl, 1);
+    lv_obj_add_flag(name_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(name_lbl, @fb_header_name_cb, LV_EVENT_CLICKED, state);
 
-    dir_names := state^.rd_dir_names;
-    file_names := state^.rd_file_names;
-    file_sizes := state^.rd_file_sizes;
-    dir_count := state^.rd_dir_count;
-    file_count := state^.rd_file_count;
+    { Size header }
+    size_lbl := lv_label_create(row);
+    if (state^.sort_col = 1) and state^.sort_asc then
+        lv_label_set_text(size_lbl, 'Size ^')
+    else if (state^.sort_col = 1) and (not state^.sort_asc) then
+        lv_label_set_text(size_lbl, 'Size v')
+    else
+        lv_label_set_text(size_lbl, 'Size');
+    lv_obj_set_style_text_color(size_lbl, lv_color_make(170, 178, 200), 0);
+    lv_obj_set_style_text_font(size_lbl, @lv_font_montserrat_14, 0);
+    lv_obj_set_size(size_lbl, 70, LV_SIZE_CONTENT);
+    lv_obj_add_flag(size_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(size_lbl, @fb_header_size_cb, LV_EVENT_CLICKED, state);
 
-    if (dir_names = nil) and (file_names = nil) then begin
-        state^.item_count := 0;
-        update_status_bar(state);
-        debug.tracer.pop_trace;
-        exit;
-    end;
+    { Type header }
+    type_lbl := lv_label_create(row);
+    if (state^.sort_col = 2) and state^.sort_asc then
+        lv_label_set_text(type_lbl, 'Type ^')
+    else if (state^.sort_col = 2) and (not state^.sort_asc) then
+        lv_label_set_text(type_lbl, 'Type v')
+    else
+        lv_label_set_text(type_lbl, 'Type');
+    lv_obj_set_style_text_color(type_lbl, lv_color_make(170, 178, 200), 0);
+    lv_obj_set_style_text_font(type_lbl, @lv_font_montserrat_14, 0);
+    lv_obj_set_size(type_lbl, 60, LV_SIZE_CONTENT);
+    lv_obj_add_flag(type_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(type_lbl, @fb_header_type_cb, LV_EVENT_CLICKED, state);
+end;
 
-    has_filter := (state^.filter_text <> nil) and (stringSize(state^.filter_text) > 0);
-    shown := 0;
+procedure CreateListingRow(state : PFileBrowserState; index : uint32);
+var
+    row, icon_lbl, name_lbl, size_lbl, type_lbl : Plv_obj;
+    entry                                       : PBrowserEntry;
+    path, szStr, extStr                         : pchar;
+    ico_color                                   : uint32;
 
-    { Set layout based on view mode }
-    if state^.view_mode = vmCompact then begin
-        lv_obj_set_flex_flow(state^.content_area, LV_FLEX_FLOW_ROW_WRAP);
-        lv_obj_set_style_pad_row(state^.content_area, 4, 0);
-        lv_obj_set_style_pad_column(state^.content_area, 4, 0);
-    end else begin
-        lv_obj_set_flex_flow(state^.content_area, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_style_pad_row(state^.content_area, 2, 0);
-    end;
-
-    { --- Detail header row --- }
-    if state^.view_mode = vmDetail then begin
-        row := lv_obj_create(state^.content_area);
-        lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, lv_pct(100), 26);
-        lv_obj_set_style_bg_color(row, lv_color_make(28, 31, 42), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_pad_left(row, 8, 0);
-        lv_obj_set_style_pad_right(row, 8, 0);
-        lv_obj_set_style_layout(row, LV_LAYOUT_FLEX, 0);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                              LV_FLEX_ALIGN_CENTER);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_style_border_color(row, lv_color_make(48, 52, 68), 0);
-        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_width(row, 1, 0);
-
-        { Icon column spacer }
-        icon_lbl := lv_label_create(row);
-        lv_label_set_text(icon_lbl, '');
-        lv_obj_set_size(icon_lbl, 36, LV_SIZE_CONTENT);
-
-        { Name header }
-        name_lbl := lv_label_create(row);
-        if (state^.sort_col = 0) and state^.sort_asc then
-            lv_label_set_text(name_lbl, 'Name ^')
-        else if (state^.sort_col = 0) and (not state^.sort_asc) then
-            lv_label_set_text(name_lbl, 'Name v')
-        else
-            lv_label_set_text(name_lbl, 'Name');
-        lv_obj_set_style_text_color(name_lbl, lv_color_make(170, 178, 200), 0);
-        lv_obj_set_style_text_font(name_lbl, @lv_font_montserrat_14, 0);
-        lv_obj_set_flex_grow(name_lbl, 1);
-        lv_obj_add_flag(name_lbl, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(name_lbl, @fb_header_name_cb, LV_EVENT_CLICKED, state);
-
-        { Size header }
-        size_lbl := lv_label_create(row);
-        if (state^.sort_col = 1) and state^.sort_asc then
-            lv_label_set_text(size_lbl, 'Size ^')
-        else if (state^.sort_col = 1) and (not state^.sort_asc) then
-            lv_label_set_text(size_lbl, 'Size v')
-        else
-            lv_label_set_text(size_lbl, 'Size');
-        lv_obj_set_style_text_color(size_lbl, lv_color_make(170, 178, 200), 0);
-        lv_obj_set_style_text_font(size_lbl, @lv_font_montserrat_14, 0);
-        lv_obj_set_size(size_lbl, 70, LV_SIZE_CONTENT);
-        lv_obj_add_flag(size_lbl, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(size_lbl, @fb_header_size_cb, LV_EVENT_CLICKED, state);
-
-        { Type header }
-        type_lbl := lv_label_create(row);
-        if (state^.sort_col = 2) and state^.sort_asc then
-            lv_label_set_text(type_lbl, 'Type ^')
-        else if (state^.sort_col = 2) and (not state^.sort_asc) then
-            lv_label_set_text(type_lbl, 'Type v')
-        else
-            lv_label_set_text(type_lbl, 'Type');
-        lv_obj_set_style_text_color(type_lbl, lv_color_make(170, 178, 200), 0);
-        lv_obj_set_style_text_font(type_lbl, @lv_font_montserrat_14, 0);
-        lv_obj_set_size(type_lbl, 60, LV_SIZE_CONTENT);
-        lv_obj_add_flag(type_lbl, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(type_lbl, @fb_header_type_cb, LV_EVENT_CLICKED, state);
-    end;
-
-    { --- Build directory rows --- }
-    if (dir_names <> nil) and (dir_count > 0) then
-    for i := 0 to dir_count - 1 do begin
-        if dir_names^[i] = nil then continue;
-        if (not state^.show_hidden) and (dir_names^[i][0] = '.') then continue;
-        if has_filter then
-            if not stringContainsCI(dir_names^[i], state^.filter_text) then continue;
-        row := lv_obj_create(state^.content_area);
-        lv_obj_remove_style_all(row);
-        if state^.view_mode = vmCompact then begin
-            lv_obj_set_size(row, 120, 34);
-        end else begin
-            lv_obj_set_size(row, lv_pct(100), 34);
-        end;
+begin
+    entry := @state^.listing^.entries[index];
+    row := lv_obj_create(state^.content_area);
+    lv_obj_remove_style_all(row);
+    if state^.listedMode = vmCompact then lv_obj_set_size(row, CompactWidth, RowHeight)
+    else lv_obj_set_size(row, lv_pct(100), RowHeight);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(row, lv_color_make(50, 55, 72), LV_STATE_PRESSED);
+    lv_obj_set_style_radius(row, 4, 0);
+    lv_obj_set_style_pad_left(row, 8, 0);
+    lv_obj_set_style_pad_right(row, 8, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    icon_lbl := lv_label_create(row);
+    name_lbl := lv_label_create(row);
+    if entry^.directory then begin
+        lv_obj_add_flag(row, LV_OBJ_FLAG_USER_1);
+        lv_obj_add_event_cb(row, @fb_dir_cb, LV_EVENT_CLICKED, state);
         lv_obj_set_style_bg_color(row, lv_color_make(38, 42, 56), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(row, lv_color_make(50, 55, 72), LV_STATE_PRESSED);
-        lv_obj_set_style_radius(row, 4, 0);
-        lv_obj_set_style_pad_left(row, 8, 0);
-        lv_obj_set_style_pad_right(row, 8, 0);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_layout(row, LV_LAYOUT_FLEX, 0);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                              LV_FLEX_ALIGN_CENTER);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-
-        { Folder icon — 32px PUA glyph }
-        icon_lbl := lv_label_create(row);
         lv_label_set_text(icon_lbl, ICO_FOLDER);
         lv_obj_set_style_text_color(icon_lbl, lv_color_make(255, 210, 60), 0);
-        lv_obj_set_style_text_font(icon_lbl, @asuro_icons_32, 0);
-        lv_obj_set_size(icon_lbl, 36, 32);
-
-        { Folder name }
-        name_lbl := lv_label_create(row);
-        lv_label_set_text(name_lbl, dir_names^[i]);
         lv_obj_set_style_text_color(name_lbl, lv_color_make(255, 210, 60), 0);
-        lv_obj_set_style_text_font(name_lbl, @lv_font_montserrat_14, 0);
-        lv_obj_set_flex_grow(name_lbl, 1);
-        if state^.view_mode = vmCompact then
-            lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_CLIP);
-
-        if state^.view_mode = vmDetail then begin
-            { Size column — show DIR }
-            size_lbl := lv_label_create(row);
-            lv_label_set_text(size_lbl, 'DIR');
-            lv_obj_set_style_text_color(size_lbl, lv_color_make(140, 150, 170), 0);
-            lv_obj_set_style_text_font(size_lbl, @lv_font_montserrat_14, 0);
-            lv_obj_set_size(size_lbl, 70, LV_SIZE_CONTENT);
-        end;
-
-        { Build full path in user_data for navigation }
-        if stringEquals(state^.cur_path, '/') then begin
-            s1 := stringConcat('/', dir_names^[i]);
-        end else begin
-            s1 := stringConcat(state^.cur_path, '/');
-            s2 := stringConcat(s1, dir_names^[i]);
-            kfree(void(s1));
-            s1 := s2;
-        end;
-        lv_obj_set_user_data(row, s1);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_USER_1);  { mark as directory row }
-        lv_obj_add_event_cb(row, @fb_dir_cb, LV_EVENT_CLICKED, state);
-        lv_obj_add_event_cb(row, @fb_row_long_press_cb, LV_EVENT_LONG_PRESSED, state);
-        shown := shown + 1;
-    end;
-
-    { --- Build file rows --- }
-    if (file_names <> nil) and (file_count > 0) then
-    for i := 0 to file_count - 1 do begin
-        if file_names^[i] = nil then continue;
-        if not stringEndsWithCI(file_names^[i], state^.pickerFilter) then continue;
-        if (not state^.show_hidden) and (file_names^[i][0] = '.') then continue;
-        if has_filter then
-            if not stringContainsCI(file_names^[i], state^.filter_text) then continue;
-        row := lv_obj_create(state^.content_area);
-        lv_obj_remove_style_all(row);
-        if state^.view_mode = vmCompact then
-            lv_obj_set_size(row, 120, 34)
-        else
-            lv_obj_set_size(row, lv_pct(100), 34);
+    end else begin
+        lv_obj_add_event_cb(row, @fb_file_cb, LV_EVENT_CLICKED, state);
         lv_obj_set_style_bg_color(row, lv_color_make(32, 35, 48), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(row, lv_color_make(50, 55, 72), LV_STATE_PRESSED);
-        lv_obj_set_style_radius(row, 4, 0);
-        lv_obj_set_style_pad_left(row, 8, 0);
-        lv_obj_set_style_pad_right(row, 8, 0);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_layout(row, LV_LAYOUT_FLEX, 0);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                              LV_FLEX_ALIGN_CENTER);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-
-        { File icon — 32px PUA glyph, color by type }
-        ico_color := getFileTypeColor(file_names^[i]);
-        icon_lbl := lv_label_create(row);
-        lv_label_set_text(icon_lbl, getFileTypeIcon(file_names^[i]));
-        lv_obj_set_style_text_color(icon_lbl, lv_color_make(
-            (ico_color shr 16) and $FF,
-            (ico_color shr 8) and $FF,
-            ico_color and $FF), 0);
-        lv_obj_set_style_text_font(icon_lbl, @asuro_icons_32, 0);
-        lv_obj_set_size(icon_lbl, 36, 32);
-
-        { File name }
-        name_lbl := lv_label_create(row);
-        lv_label_set_text(name_lbl, file_names^[i]);
+        ico_color := getFileTypeColor(entry^.name);
+        lv_label_set_text(icon_lbl, getFileTypeIcon(entry^.name));
+        lv_obj_set_style_text_color(icon_lbl, lv_color_hex(ico_color), 0);
         lv_obj_set_style_text_color(name_lbl, lv_color_make(210, 218, 240), 0);
-        lv_obj_set_style_text_font(name_lbl, @lv_font_montserrat_14, 0);
-        lv_obj_set_flex_grow(name_lbl, 1);
-        if state^.view_mode = vmCompact then
-            lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_CLIP);
-
-        if state^.view_mode = vmDetail then begin
-            { Size label }
-            szStr := fmtFileSize(file_sizes^[i]);
-            size_lbl := lv_label_create(row);
+    end;
+    lv_obj_set_style_text_font(icon_lbl, @asuro_icons_32, 0);
+    lv_obj_set_size(icon_lbl, 36, 32);
+    lv_label_set_text(name_lbl, entry^.name);
+    lv_obj_set_style_text_font(name_lbl, @lv_font_montserrat_14, 0);
+    lv_obj_set_flex_grow(name_lbl, 1);
+    if state^.listedMode = vmCompact then lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_CLIP)
+    else begin
+        size_lbl := lv_label_create(row);
+        if entry^.directory then lv_label_set_text(size_lbl, 'DIR')
+        else begin
+            szStr := fmtFileSize(entry^.size);
             lv_label_set_text(size_lbl, szStr);
             kfree(void(szStr));
-            lv_obj_set_style_text_color(size_lbl, lv_color_make(140, 150, 170), 0);
-            lv_obj_set_style_text_font(size_lbl, @lv_font_montserrat_14, 0);
-            lv_obj_set_size(size_lbl, 70, LV_SIZE_CONTENT);
-
-            { Type/extension label }
-            extStr := getFileExtension(file_names^[i]);
+        end;
+        lv_obj_set_style_text_color(size_lbl, lv_color_make(140, 150, 170), 0);
+        lv_obj_set_style_text_font(size_lbl, @lv_font_montserrat_14, 0);
+        lv_obj_set_size(size_lbl, 70, LV_SIZE_CONTENT);
+        if not entry^.directory then begin
             type_lbl := lv_label_create(row);
-            if extStr <> nil then
-                lv_label_set_text(type_lbl, extStr)
-            else
-                lv_label_set_text(type_lbl, '');
+            extStr := getFileExtension(entry^.name);
+            if extStr = nil then extStr := '';
+            lv_label_set_text(type_lbl, extStr);
             lv_obj_set_style_text_color(type_lbl, lv_color_make(120, 130, 150), 0);
             lv_obj_set_style_text_font(type_lbl, @lv_font_montserrat_14, 0);
             lv_obj_set_size(type_lbl, 60, LV_SIZE_CONTENT);
         end;
-
-        { Full path in user_data }
-        if stringEquals(state^.cur_path, '/') then begin
-            s1 := stringConcat('/', file_names^[i]);
-        end else begin
-            s1 := stringConcat(state^.cur_path, '/');
-            s2 := stringConcat(s1, file_names^[i]);
-            kfree(void(s1));
-            s1 := s2;
-        end;
-        lv_obj_set_user_data(row, s1);
-        lv_obj_add_event_cb(row, @fb_file_cb, LV_EVENT_CLICKED, state);
-        lv_obj_add_event_cb(row, @fb_row_long_press_cb, LV_EVENT_LONG_PRESSED, state);
-        shown := shown + 1;
     end;
-
-    state^.item_count := shown;
-    update_status_bar(state);
-    debug.tracer.pop_trace;
+    path := MakeAbsolutePathFrom(entry^.name, state^.listing^.path);
+    lv_obj_set_user_data(row, path);
+    lv_obj_add_event_cb(row, @fb_row_long_press_cb, LV_EVENT_LONG_PRESSED, state);
+    if state^.listedMode = vmCompact then
+        lv_obj_set_pos(row, (index mod state^.columns) * (CompactWidth + 4), (index div state^.columns) * (RowHeight + 4))
+    else lv_obj_set_pos(row, 0, 28 + index * (RowHeight + 2));
+    if (state^.sel_path <> nil) and stringEquals(path, state^.sel_path) then begin
+        state^.sel_row := row;
+        lv_obj_set_style_bg_color(row, lv_color_make(55, 75, 120), 0);
+    end;
 end;
 
+procedure RenderViewport(state : PFileBrowserState);
+var
+    width, height, scroll, pitch, header, cols, first, limit, fixedChildren, i : sint32;
+    row                                                                        : Plv_obj;
 
+begin
+    state^.viewportDirty := false;
+    if (state^.extent = nil) or (state^.listing = nil) then exit;
+    width := lv_obj_get_content_width(state^.content_area);
+    height := lv_obj_get_content_height(state^.content_area);
+    if (width <= 0) or (height <= 0) then exit;
+    cols := 1;
+    pitch := RowHeight + 2;
+    header := 28;
+    fixedChildren := 2;
+    if state^.listedMode = vmCompact then begin
+        cols := (width + 4) div (CompactWidth + 4);
+        if cols < 1 then cols := 1;
+        pitch := RowHeight + 4;
+        header := 0;
+        fixedChildren := 1;
+    end;
+    if state^.columns <> uint32(cols) then begin
+        i := header + ((sint32(state^.item_count) + cols - 1) div cols) * pitch;
+        if i < 1 then i := 1;
+        lv_obj_set_y(state^.extent, i - 1);
+        lv_obj_update_layout(state^.content_area);
+    end;
+    scroll := lv_obj_get_scroll_y(state^.content_area) - header;
+    if scroll < 0 then scroll := 0;
+    { Keep a few extra lines so small scrolls reuse the same widgets. }
+    first := (scroll div pitch div 4) * 4 * cols;
+    limit := first + ((height + pitch - 1) div pitch + 5) * cols;
+    if limit > sint32(state^.item_count) then limit := state^.item_count;
+    if first > limit then first := limit;
+    if (state^.columns = uint32(cols)) and (state^.firstRow = uint32(first)) and
+        (state^.endRow = uint32(limit)) then exit;
+    state^.sel_row := nil;
+    for i := sint32(lv_obj_get_child_count(state^.content_area)) - 1 downto fixedChildren do begin
+        row := lv_obj_get_child(state^.content_area, i);
+        kfree(void(lv_obj_get_user_data(row)));
+        lv_obj_delete(row);
+    end;
+    state^.columns := cols;
+    state^.firstRow := first;
+    state^.endRow := limit;
+    for i := first to limit - 1 do CreateListingRow(state, i);
+end;
 
+procedure ListingViewportChanged(event : Plv_event); cdecl;
+begin
+    PFileBrowserState(lv_event_get_user_data(event))^.viewportDirty := true;
+end;
 
-{ ============================================================
-  Row click callbacks
-  ============================================================ }
+procedure do_refresh_build(state : PFileBrowserState);
+var
+    listing  : PBrowserListing;
+    entry    : PBrowserEntry;
+    i, count : uint32;
+    labelObj : Plv_obj;
+
+begin
+    if state^.content_area = nil then exit;
+    clear_selection(state);
+    state^.extent := nil;
+    free_children_userdata(state^.content_area);
+    lv_obj_clean(state^.content_area);
+    FreeListing(state^.listing);
+    listing := state^.pendingListing;
+    state^.listing := listing;
+    state^.pendingListing := nil;
+    state^.item_count := 0;
+    if listing = nil then begin
+        labelObj := lv_label_create(state^.content_area);
+        lv_label_set_text(labelObj, 'Could not read directory');
+    end else begin
+        count := 0;
+        if listing^.count > 0 then for i := 0 to listing^.count - 1 do begin
+            entry := @listing^.entries[i];
+            if (not state^.show_hidden) and (entry^.name[0] = '.') then continue;
+            if not entry^.directory and not stringEndsWithCI(entry^.name, state^.pickerFilter) then continue;
+            if (state^.filter_text <> nil) and not stringContainsCI(entry^.name, state^.filter_text) then continue;
+            listing^.entries[count] := entry^;
+            inc(count);
+        end;
+        state^.item_count := count;
+        state^.listedMode := state^.view_mode;
+        state^.columns := 0;
+        if state^.listedMode = vmDetail then CreateListingHeader(state);
+        state^.extent := lv_obj_create(state^.content_area);
+        lv_obj_remove_style_all(state^.extent);
+        lv_obj_set_size(state^.extent, 1, 1);
+        lv_obj_remove_flag(state^.extent, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_scroll_to_y(state^.content_area, 0, LV_ANIM_OFF);
+        RenderViewport(state);
+    end;
+    update_status_bar(state);
+end;
+
 procedure fb_dir_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
@@ -2683,18 +2526,11 @@ end;
 { fb_typeahead_key_cb — handle key presses on content area for jump-to }
 procedure fb_typeahead_key_cb(e : Plv_event); cdecl;
 var
-    state    : PFileBrowserState;
-    key      : uint32;
-    ch       : char;
-    n, i     : uint32;
-    child    : Plv_obj;
-    firstLbl : Plv_obj;
-    lblText  : pchar;
-    isDir    : boolean;
-    ud       : pchar;
-    baseName : pchar;
-    bLen     : uint32;
-    j        : sint32;
+    state : PFileBrowserState;
+    key   : uint32;
+    ch    : char;
+    n, i  : uint32;
+    child : Plv_obj;
 
 begin
     if lv_event_get_code(e) <> LV_EVENT_KEY then exit;
@@ -2717,37 +2553,18 @@ begin
         lv_timer_delete(state^.ta_timer);
     state^.ta_timer := lv_timer_create(@fb_typeahead_reset_timer, 1000, state);
 
-    { Search children of content_area for first match }
-    n := lv_obj_get_child_count(state^.content_area);
-    if n = 0 then exit;
-    for i := 0 to n - 1 do begin
-        child := lv_obj_get_child(state^.content_area, sint32(i));
-        if child = nil then continue;
-        ud := pchar(lv_obj_get_user_data(child));
-        if ud = nil then continue;
-        { Extract basename from full path in user_data }
-        bLen := stringSize(ud);
-        if bLen = 0 then continue;
-        j := sint32(bLen) - 1;
-        if ud[j] = '/' then dec(j);
-        while (j > 0) and (ud[j] <> '/') do dec(j);
-        if ud[j] = '/' then inc(j);
-        baseName := @ud[j];
-        if stringStartsWithCI(baseName, @state^.ta_buf[0]) then begin
-            lv_obj_scroll_to_view(child, LV_ANIM_ON);
-            { Dir rows have first label text starting with '[' }
-            isDir := false;
-            if lv_obj_get_child_count(child) > 0 then begin
-                firstLbl := lv_obj_get_child(child, 0);
-                if firstLbl <> nil then begin
-                    lblText := lv_label_get_text(firstLbl);
-                    if (lblText <> nil) and (lblText[0] = '[') then
-                        isDir := true;
-                end;
-            end;
-            select_item(state, child, ud, isDir);
-            exit;
-        end;
+    if (state^.listing = nil) or (state^.item_count = 0) or (state^.columns = 0) then exit;
+    for i := 0 to state^.item_count - 1 do begin
+        if not stringStartsWithCI(state^.listing^.entries[i].name, @state^.ta_buf[0]) then continue;
+        if state^.listedMode = vmDetail then n := 28 + i * (RowHeight + 2)
+        else n := (i div state^.columns) * (RowHeight + 4);
+        lv_obj_scroll_to_y(state^.content_area, n, LV_ANIM_OFF);
+        RenderViewport(state);
+        if (i < state^.firstRow) or (i >= state^.endRow) then exit;
+        n := lv_obj_get_child_count(state^.content_area) - (state^.endRow - i);
+        child := lv_obj_get_child(state^.content_area, n);
+        select_item(state, child, lv_obj_get_user_data(child), state^.listing^.entries[i].directory);
+        exit;
     end;
 end;
 
@@ -3797,11 +3614,12 @@ begin
     lv_obj_set_style_bg_color(main_area, lv_color_make(20, 22, 32), 0);
     lv_obj_set_style_bg_opa(main_area, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(main_area, 4, 0);
-    lv_obj_set_style_layout(main_area, LV_LAYOUT_FLEX, 0);
-    lv_obj_set_flex_flow(main_area, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_layout(main_area, 0, 0);
     lv_obj_set_style_pad_row(main_area, 2, 0);
     lv_obj_add_flag(main_area, LV_OBJ_FLAG_SCROLLABLE);
     state^.content_area := main_area;
+    lv_obj_add_event_cb(main_area, @ListingViewportChanged, LV_EVENT_SCROLL, state);
+    lv_obj_add_event_cb(main_area, @ListingViewportChanged, LV_EVENT_SIZE_CHANGED, state);
 
     { Type-ahead keyboard handler on content area }
     lv_obj_add_event_cb(main_area, @fb_typeahead_key_cb, LV_EVENT_KEY, state);
@@ -3907,6 +3725,82 @@ begin
     update_preview(state);
     test.harness.Assert(context, (state^.previewPending = nil) and (state^.previewStatus = nil),
         'hiding the panel cancels queued work and detaches the image');
+end;
+
+procedure TestLargeListing(parent : Plv_obj; context : PTestContext);
+const
+    testDir = '/__files_large_listing';
+    lastPath = '/__files_large_listing/z-last.txt';
+
+var
+    state      : PFileBrowserState;
+    root, item : PVFSItem;
+    name       : pchar;
+    i          : uint32;
+    row        : Plv_obj;
+
+    procedure CheckLast(mode : TBrowserMode; view : TViewMode);
+    begin
+        state^.mode := mode;
+        state^.view_mode := view;
+        do_refresh_load(state, testDir);
+        do_refresh_build(state);
+        lv_obj_update_layout(state^.content_area);
+        RenderViewport(state);
+        test.harness.Assert(context, (state^.item_count = 514) and
+            (lv_obj_get_child_count(state^.content_area) < 50), 'large listing keeps all entries with bounded widget count');
+        lv_obj_scroll_to_y(state^.content_area, lv_obj_get_scroll_bottom(state^.content_area), LV_ANIM_OFF);
+        RenderViewport(state);
+        row := lv_obj_get_child(state^.content_area, -1);
+        lv_obj_send_event(row, LV_EVENT_CLICKED, nil);
+        if mode = bmBrowse then
+            test.harness.Assert(context, (state^.sel_path <> nil) and stringEquals(state^.sel_path, lastPath),
+                'select the last file in a large detail listing')
+        else test.harness.Assert(context, (state^.sel_path <> nil) and stringEquals(state^.sel_path, lastPath),
+                'select the last file in a large compact listing');
+        if mode = bmOpen then begin
+            ConfirmPicker(state);
+            test.harness.Assert(context, (state^.pickerCheck <> nil) and stringEquals(state^.pickerCheck, lastPath),
+                'open picker submits last file from compact view');
+        end;
+    end;
+
+begin
+    if newVirtualDirectory(testDir) <> eNone then begin
+        test.harness.Assert(context, false, 'create large listing fixture');
+        exit;
+    end;
+    root := GetItemFromPath(testDir);
+    for i := 0 to 513 do begin
+        item := PVFSItem(kalloc(sizeof(TVFSItem)));
+        memset(uint32(item), 0, sizeof(TVFSItem));
+        if i < 257 then item^.ItemType := itVirtualDirectory else item^.ItemType := itVirtualFile;
+        if i = 513 then name := stringCopy('z-last.txt') else name := intToString(i);
+        item^.ItemName := name;
+        item^.Parent := root;
+        core.ds.hashmap.add(PHashMap(root^.Reference), name, void(item));
+    end;
+    state := PFileBrowserState(kalloc(sizeof(TFileBrowserState)));
+    memset(uint32(state), 0, sizeof(TFileBrowserState));
+    state^.cur_path := stringCopy(testDir);
+    state^.sort_asc := true;
+    state^.content_area := lv_obj_create(parent);
+    lv_obj_remove_style_all(state^.content_area);
+    lv_obj_set_size(state^.content_area, 270, 120);
+    lv_obj_add_flag(state^.content_area, LV_OBJ_FLAG_SCROLLABLE);
+    CheckLast(bmBrowse, vmDetail);
+    state^.pickerName := lv_textarea_create(parent);
+    CheckLast(bmOpen, vmCompact);
+    state^.filter_text := stringCopy('z-last');
+    do_refresh_load(state, testDir);
+    do_refresh_build(state);
+    test.harness.Assert(context, (state^.item_count = 1) and
+        stringEquals(state^.listing^.entries[0].name, 'z-last.txt'), 'filter finds the last file');
+    free_children_userdata(state^.content_area);
+    lv_obj_delete(state^.content_area);
+    lv_obj_delete(state^.pickerName);
+    freeState(state);
+    RemoveVirtualTree(testDir);
 end;
 
 procedure TestPickerResult(path : pchar; context : pointer); cdecl;
@@ -4024,6 +3918,7 @@ begin
         lv_obj_send_event(lv_obj_get_child(state^.breadcrumb, 0), LV_EVENT_CLICKED, nil);
         test.harness.Assert(@context, stringEquals(state^.cur_path, '/') and
             (lv_obj_get_child_count(state^.breadcrumb) = 1), 'return to root after a deep path');
+        TestLargeListing(lv_display_get_screen_active(display), @context);
         TestPicker(@context);
         TestPreviewSelection(state, toolbar, @context);
         freeState(state);
