@@ -31,7 +31,7 @@ implementation
 uses
     driver.storage.vfs.types,
     driver.video.desktop,
-    app.filepicker,
+    app.filebrowser,
     driver.hid.keyboard,
     memory.heap,
     driver.video.lvgl,
@@ -44,7 +44,8 @@ uses
     io.syslog,
     io.stdio,
     debug.tracer,
-    core.util, arch.x86.util,
+    core.util,
+    arch.x86.util,
     driver.storage.vfs,
     driver.video,
     driver.video.windows;
@@ -80,7 +81,7 @@ const
 type
     PNotepadState = ^TNotepadState;
     TNotepadState = record
-        win_id             : uint32;
+        win_id       : uint32;
         pid          : uint32;
         ta           : Plv_obj;
         status_label : Plv_obj;
@@ -104,24 +105,24 @@ var
 { ============================================================
   Forward declarations
   ============================================================ }
-procedure notepad_entry(ctx: PProcessContext); forward;
-function  launchInstance: PNotepadState; forward;
+procedure notepad_entry(ctx : PProcessContext); forward;
+function launchInstance: PNotepadState; forward;
 procedure launch; forward;
-procedure onClose(wid: uint32); forward;
-procedure updateStatusBar(state: PNotepadState); forward;
-procedure saveFile(state: PNotepadState); forward;
-procedure loadFile(state: PNotepadState; path: pchar); forward;
-procedure performNew(state: PNotepadState); forward;
-procedure freeState(state: PNotepadState); forward;
-procedure doCloseWindow(state: PNotepadState); forward;
-procedure showDiscardMsgbox(discard_cb: lv_event_cb_t; state: PNotepadState); forward;
-procedure showErrorMsgbox(title: pchar; msg: pchar); forward;
-procedure mbox_cancel_cb(e: Plv_event); cdecl; forward;
-procedure np_open_done_cb(path: pchar; userdata: pointer); cdecl; forward;
-procedure np_saveas_done_cb(path: pchar; userdata: pointer); cdecl; forward;
-function  findStateByWid(wid: uint32): PNotepadState; forward;
-procedure addInstance(state: PNotepadState); forward;
-procedure removeInstance(state: PNotepadState); forward;
+procedure onClose(wid : uint32); forward;
+procedure updateStatusBar(state : PNotepadState); forward;
+procedure saveFile(state : PNotepadState); forward;
+procedure loadFile(state : PNotepadState; path : pchar); forward;
+procedure performNew(state : PNotepadState); forward;
+procedure freeState(state : PNotepadState); forward;
+procedure doCloseWindow(state : PNotepadState); forward;
+procedure showDiscardMsgbox(discard_cb : lv_event_cb_t; state : PNotepadState); forward;
+procedure showErrorMsgbox(title : pchar; msg : pchar); forward;
+procedure mbox_cancel_cb(e : Plv_event); cdecl; forward;
+procedure np_open_done_cb(path : pchar; userdata : pointer); cdecl; forward;
+procedure np_saveas_done_cb(path : pchar; userdata : pointer); cdecl; forward;
+function findStateByWid(wid : uint32): PNotepadState; forward;
+procedure addInstance(state : PNotepadState); forward;
+procedure removeInstance(state : PNotepadState); forward;
 
 { ============================================================
   stopEvent — set LVGL's stop_processing flag in the event
@@ -129,7 +130,7 @@ procedure removeInstance(state: PNotepadState); forward;
   User callbacks fire BEFORE the widget class handler, so this
   correctly suppresses LVGL's default action.
   ============================================================ }
-procedure stopEvent(e: Plv_event);
+procedure stopEvent(e : Plv_event);
 begin
     puint8(uint32(e) + LV_EVT_STOP_OFF)^ :=
         puint8(uint32(e) + LV_EVT_STOP_OFF)^ or LV_EVT_STOP_BIT;
@@ -141,21 +142,21 @@ end;
       src[0 .. from_idx)  +  insert  +  src[to_idx .. end)
   insert may be nil (no insertion).  Caller must kfree result.
   ============================================================ }
-function buildSplicedString(src: pchar; from_idx, to_idx: uint32;
-                            insert: pchar): pchar;
+function buildSplicedString(src : pchar; from_idx, to_idx : uint32; insert : pchar): pchar;
 var
     src_len    : uint32;
     ins_len    : uint32;
     result_len : uint32;
     buf        : pchar;
     pos        : uint32;
+
 begin
     src_len := stringSize(src);
     if insert <> nil then ins_len := stringSize(insert)
     else                   ins_len := 0;
     if from_idx > src_len then from_idx := src_len;
-    if to_idx   > src_len then to_idx   := src_len;
-    if to_idx   < from_idx then to_idx  := from_idx;
+    if to_idx   > src_len then to_idx := src_len;
+    if to_idx   < from_idx then to_idx := from_idx;
     result_len := from_idx + ins_len + (src_len - to_idx);
     buf := pchar(kalloc(result_len + 1));
     memset(uint32(buf), 0, result_len + 1);
@@ -178,8 +179,7 @@ end;
   Indent (or dedent) every line that overlaps [sel_start, sel_end)
   by 4 spaces.  Returns a new kalloc'd string.  Caller must kfree.
   ============================================================ }
-function applyIndent(src: pchar; sel_start, sel_end: uint32;
-                     dedent: boolean): pchar;
+function applyIndent(src : pchar; sel_start, sel_end : uint32; dedent : boolean): pchar;
 var
     src_len  : uint32;
     out_buf  : pchar;
@@ -187,9 +187,10 @@ var
     i        : uint32;
     first_ls : uint32;
     j        : uint32;
+
 begin
     src_len := stringSize(src);
-    if sel_end   > src_len then sel_end   := src_len;
+    if sel_end   > src_len then sel_end := src_len;
     if sel_start > src_len then sel_start := src_len;
 
     { Find start of the line that contains sel_start }
@@ -224,7 +225,7 @@ begin
 
         { Apply indent / dedent at the start of this affected line }
         if not dedent then begin
-            out_buf[out_pos]     := ' ';
+            out_buf[out_pos] := ' ';
             out_buf[out_pos + 1] := ' ';
             out_buf[out_pos + 2] := ' ';
             out_buf[out_pos + 3] := ' ';
@@ -258,17 +259,17 @@ end;
   computeLineCol
   Calculate 1-based line and column numbers for a byte offset.
   ============================================================ }
-procedure computeLineCol(src: pchar; byte_pos: uint32;
-                         var line_out, col_out: uint32);
+procedure computeLineCol(src : pchar; byte_pos : uint32; var line_out, col_out : uint32);
 var
     i    : uint32;
     line : uint32;
     col  : uint32;
     len  : uint32;
+
 begin
     line := 1;
-    col  := 1;
-    len  := stringSize(src);
+    col := 1;
+    len := stringSize(src);
     if byte_pos > len then byte_pos := len;
     i := 0;
     while i < byte_pos do begin
@@ -280,13 +281,13 @@ begin
         inc(i);
     end;
     line_out := line;
-    col_out  := col;
+    col_out := col;
 end;
 
 { ============================================================
   freeState — release all kalloc'd fields and the record itself.
   ============================================================ }
-procedure freeState(state: PNotepadState);
+procedure freeState(state : PNotepadState);
 begin
     if state = nil then exit;
     if state^.ta <> nil then lv_group_remove_obj(state^.ta);
@@ -297,19 +298,21 @@ end;
 { ============================================================
   Instance management helpers
   ============================================================ }
-function findStateByWid(wid: uint32): PNotepadState;
-var i: uint32;
+function findStateByWid(wid : uint32): PNotepadState;
+var
+    i : uint32;
+
 begin
     findStateByWid := nil;
     if g_inst_count > 0 then
         for i := 0 to g_inst_count - 1 do
             if (g_instances[i] <> nil) and (g_instances[i]^.win_id = wid) then begin
-                findStateByWid := g_instances[i];
-                exit;
-            end;
+        findStateByWid := g_instances[i];
+        exit;
+    end;
 end;
 
-procedure addInstance(state: PNotepadState);
+procedure addInstance(state : PNotepadState);
 begin
     if g_inst_count < MAX_NOTEPAD_INST then begin
         g_instances[g_inst_count] := state;
@@ -317,20 +320,22 @@ begin
     end;
 end;
 
-procedure removeInstance(state: PNotepadState);
-var i, j: uint32;
+procedure removeInstance(state : PNotepadState);
+var
+    i, j : uint32;
+
 begin
     if g_inst_count > 0 then
         for i := 0 to g_inst_count - 1 do
             if g_instances[i] = state then begin
-                { Shift remaining entries down }
-                if i + 1 < g_inst_count then
+        { Shift remaining entries down }
+        if i + 1 < g_inst_count then
                     for j := i to g_inst_count - 2 do
                         g_instances[j] := g_instances[j + 1];
-                dec(g_inst_count);
-                g_instances[g_inst_count] := nil;
-                exit;
-            end;
+        dec(g_inst_count);
+        g_instances[g_inst_count] := nil;
+        exit;
+    end;
 end;
 
 { ============================================================
@@ -346,8 +351,10 @@ end;
   doCloseWindow — unconditionally destroy a specific instance.
   Called by discard-confirm dialogs and by onClose when clean.
   ============================================================ }
-procedure doCloseWindow(state: PNotepadState);
-var wid : uint32;
+procedure doCloseWindow(state : PNotepadState);
+var
+    wid : uint32;
+
 begin
     if state = nil then exit;
     wid := state^.win_id;
@@ -365,15 +372,16 @@ end;
 { ============================================================
   updateStatusBar
   ============================================================ }
-procedure updateStatusBar(state: PNotepadState);
+procedure updateStatusBar(state : PNotepadState);
 var
-    txt         : pchar;
-    cpos        : uint32;
-    line, col   : uint32;
-    s1, s2, s3  : pchar;
+    txt        : pchar;
+    cpos       : uint32;
+    line, col  : uint32;
+    s1, s2, s3 : pchar;
+
 begin
     if (state = nil) or (state^.status_label = nil) then exit;
-    txt  := lv_textarea_get_text(state^.ta);
+    txt := lv_textarea_get_text(state^.ta);
     cpos := lv_textarea_get_cursor_pos(state^.ta);
     computeLineCol(txt, cpos, line, col);
 
@@ -405,7 +413,7 @@ end;
 { ============================================================
   saveFile
   ============================================================ }
-procedure saveFile(state: PNotepadState);
+procedure saveFile(state : PNotepadState);
 var
     fHandle : TFileHandle;
     fError  : driver.storage.types.TError;
@@ -414,10 +422,11 @@ var
     len     : uint32;
     written : uint32;
     s1, s2  : pchar;
+
 begin
     debug.tracer.push_trace('notepad.saveFile');
     if state^.currentPath = nil then begin
-        app.filepicker.show_save('Save As', '/disk', nil, nil, @np_saveas_done_cb, state);
+        app.filebrowser.ShowSave(state^.win_id, 'Save As', '/disk', nil, nil, @np_saveas_done_cb, state);
         debug.tracer.pop_trace;
         exit;
     end;
@@ -463,11 +472,12 @@ end;
 { ============================================================
   loadFile
   ============================================================ }
-procedure loadFile(state: PNotepadState; path: pchar);
+procedure loadFile(state : PNotepadState; path : pchar);
 var
     fHandle : TFileHandle;
     fError  : driver.storage.types.TError;
     buf     : pchar;
+
 begin
     debug.tracer.push_trace('notepad.loadFile');
     fHandle := driver.storage.vfs.OpenFile(path, omRead, @fError);
@@ -497,7 +507,7 @@ end;
 { ============================================================
   performNew — clear buffer and reset path
   ============================================================ }
-procedure performNew(state: PNotepadState);
+procedure performNew(state : PNotepadState);
 begin
     lv_textarea_set_text(state^.ta, '');
     state^.isDirty := false;
@@ -515,10 +525,11 @@ end;
   ============================================================ }
 
 { Generic cancel: just close the msgbox (passed as user_data) }
-procedure mbox_cancel_cb(e: Plv_event); cdecl;
+procedure mbox_cancel_cb(e : Plv_event); cdecl;
 var
     code : lv_event_code_t;
     mbox : Plv_obj;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_CLICKED then exit;
@@ -527,30 +538,32 @@ begin
 end;
 
 { Discard + close window }
-procedure mbox_close_discard_cb(e: Plv_event); cdecl;
+procedure mbox_close_discard_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
     mbox  : Plv_obj;
     state : PNotepadState;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_CLICKED then exit;
-    mbox  := Plv_obj(lv_event_get_user_data(e));
+    mbox := Plv_obj(lv_event_get_user_data(e));
     state := PNotepadState(lv_obj_get_user_data(mbox));
     lv_obj_delete(mbox);
     doCloseWindow(state);
 end;
 
 { Discard + new document }
-procedure mbox_new_discard_cb(e: Plv_event); cdecl;
+procedure mbox_new_discard_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
     mbox  : Plv_obj;
     state : PNotepadState;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_CLICKED then exit;
-    mbox  := Plv_obj(lv_event_get_user_data(e));
+    mbox := Plv_obj(lv_event_get_user_data(e));
     state := PNotepadState(lv_obj_get_user_data(mbox));
     lv_obj_delete(mbox);
     if state <> nil then performNew(state);
@@ -560,32 +573,34 @@ end;
   showDiscardMsgbox — generic "Unsaved changes / Discard?" dialog.
   discard_cb receives the mbox pointer as user_data.
   ============================================================ }
-procedure showDiscardMsgbox(discard_cb: lv_event_cb_t; state: PNotepadState);
+procedure showDiscardMsgbox(discard_cb : lv_event_cb_t; state : PNotepadState);
 var
     mbox      : Plv_obj;
     scr       : Plv_obj;
     discard_b : Plv_obj;
     cancel_b  : Plv_obj;
+
 begin
-    scr       := lv_screen_active;
-    mbox      := lv_msgbox_create(scr);
+    scr := lv_screen_active;
+    mbox := lv_msgbox_create(scr);
     lv_msgbox_add_title(mbox, 'Unsaved Changes');
     lv_msgbox_add_close_button(mbox);
     { Store owner state in mbox user_data so callbacks can retrieve it }
     lv_obj_set_user_data(mbox, state);
-    cancel_b  := lv_msgbox_add_footer_button(mbox, 'Cancel');
+    cancel_b := lv_msgbox_add_footer_button(mbox, 'Cancel');
     discard_b := lv_msgbox_add_footer_button(mbox, 'Discard');
-    lv_obj_add_event_cb(discard_b, discard_cb,      LV_EVENT_CLICKED, mbox);
-    lv_obj_add_event_cb(cancel_b,  @mbox_cancel_cb, LV_EVENT_CLICKED, mbox);
+    lv_obj_add_event_cb(discard_b, discard_cb, LV_EVENT_CLICKED, mbox);
+    lv_obj_add_event_cb(cancel_b, @mbox_cancel_cb, LV_EVENT_CLICKED, mbox);
 end;
 
 { ============================================================
   showErrorMsgbox — modal error dialog with OK button
   ============================================================ }
-procedure showErrorMsgbox(title: pchar; msg: pchar);
+procedure showErrorMsgbox(title : pchar; msg : pchar);
 var
     mbox : Plv_obj;
     ok_b : Plv_obj;
+
 begin
     mbox := lv_msgbox_create(lv_screen_active);
     lv_msgbox_add_title(mbox, title);
@@ -598,9 +613,10 @@ end;
   File picker done callbacks
   ============================================================ }
 
-procedure np_open_done_cb(path: pchar; userdata: pointer); cdecl;
+procedure np_open_done_cb(path : pchar; userdata : pointer); cdecl;
 var
-    state: PNotepadState;
+    state : PNotepadState;
+
 begin
     state := PNotepadState(userdata);
     if (path = nil) or (state = nil) then begin
@@ -611,9 +627,10 @@ begin
     kfree(void(path));
 end;
 
-procedure np_saveas_done_cb(path: pchar; userdata: pointer); cdecl;
+procedure np_saveas_done_cb(path : pchar; userdata : pointer); cdecl;
 var
-    state: PNotepadState;
+    state : PNotepadState;
+
 begin
     state := PNotepadState(userdata);
     if (path = nil) or (state = nil) then begin
@@ -630,10 +647,11 @@ end;
   Toolbar callbacks
   ============================================================ }
 
-procedure new_btn_cb(e: Plv_event); cdecl;
+procedure new_btn_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
     state : PNotepadState;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_CLICKED then exit;
@@ -645,22 +663,24 @@ begin
         performNew(state);
 end;
 
-procedure open_btn_cb(e: Plv_event); cdecl;
+procedure open_btn_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
     state : PNotepadState;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_CLICKED then exit;
     state := PNotepadState(lv_event_get_user_data(e));
     if state = nil then exit;
-    app.filepicker.show_open('Open File', '/disk', nil, @np_open_done_cb, state);
+    app.filebrowser.ShowOpen(state^.win_id, 'Open File', '/disk', nil, @np_open_done_cb, state);
 end;
 
-procedure save_btn_cb(e: Plv_event); cdecl;
+procedure save_btn_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
     state : PNotepadState;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_CLICKED then exit;
@@ -669,16 +689,17 @@ begin
     saveFile(state);
 end;
 
-procedure saveas_btn_cb(e: Plv_event); cdecl;
+procedure saveas_btn_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
     state : PNotepadState;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_CLICKED then exit;
     state := PNotepadState(lv_event_get_user_data(e));
     if state = nil then exit;
-    app.filepicker.show_save('Save As', '/disk', nil, nil, @np_saveas_done_cb, state);
+    app.filebrowser.ShowSave(state^.win_id, 'Save As', '/disk', nil, nil, @np_saveas_done_cb, state);
 end;
 
 { ============================================================
@@ -687,7 +708,7 @@ end;
   We call stopEvent(e) for every key we handle ourselves so
   LVGL does not also act on it.
   ============================================================ }
-procedure ta_key_cb(e: Plv_event); cdecl;
+procedure ta_key_cb(e : Plv_event); cdecl;
 var
     code     : lv_event_code_t;
     state    : PNotepadState;
@@ -701,14 +722,15 @@ var
     sel_e    : uint32;
     src      : pchar;
     new_text : pchar;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_KEY then exit;
     state := PNotepadState(lv_event_get_user_data(e));
     if state = nil then exit;
-    ta       := state^.ta;
-    lbl      := lv_textarea_get_label(ta);
-    key      := lv_event_get_key(e);
+    ta := state^.ta;
+    lbl := lv_textarea_get_label(ta);
+    key := lv_event_get_key(e);
     curr_pos := lv_textarea_get_cursor_pos(ta);
 
     { ---- Ctrl+S: save ---- }
@@ -731,7 +753,7 @@ begin
 
     { ---- Plain arrow keys (no Shift): clear any existing selection ---- }
     if (not driver.hid.keyboard.is_shift) and
-       ((key = LV_KEY_LEFT)  or (key = LV_KEY_RIGHT) or
+        ((key = LV_KEY_LEFT)  or (key = LV_KEY_RIGHT) or
         (key = LV_KEY_UP)    or (key = LV_KEY_DOWN)) then begin
         if state^.sel_anchor <> -1 then begin
             state^.sel_anchor := -1;
@@ -750,7 +772,7 @@ begin
 
     { ---- Shift+Arrow: extend / create selection ---- }
     if driver.hid.keyboard.is_shift and
-       ((key = LV_KEY_LEFT)  or (key = LV_KEY_RIGHT) or
+        ((key = LV_KEY_LEFT)  or (key = LV_KEY_RIGHT) or
         (key = LV_KEY_UP)    or (key = LV_KEY_DOWN)) then begin
         { Initialise anchor on first Shift+Arrow }
         if state^.sel_anchor = -1 then
@@ -763,7 +785,7 @@ begin
             LV_KEY_DOWN  : lv_textarea_cursor_down(ta);
         end;
         new_pos := lv_textarea_get_cursor_pos(ta);
-        anchor  := uint32(state^.sel_anchor);
+        anchor := uint32(state^.sel_anchor);
         if new_pos < anchor then begin
             lv_label_set_text_selection_start(lbl, new_pos);
             lv_label_set_text_selection_end(lbl, anchor);
@@ -778,7 +800,7 @@ begin
 
     { ---- Backspace / Del with active selection: delete the selection ---- }
     if ((key = LV_KEY_BACKSPACE) or (key = LV_KEY_DEL)) and
-       (state^.sel_anchor <> -1) then begin
+        (state^.sel_anchor <> -1) then begin
         anchor := uint32(state^.sel_anchor);
         if anchor < curr_pos then begin
             sel_s := anchor;
@@ -787,7 +809,7 @@ begin
             sel_s := curr_pos;
             sel_e := anchor;
         end;
-        src      := lv_textarea_get_text(ta);
+        src := lv_textarea_get_text(ta);
         new_text := buildSplicedString(src, sel_s, sel_e, nil);
         lv_textarea_set_text(ta, new_text);
         kfree(void(new_text));
@@ -812,7 +834,7 @@ begin
                 sel_s := curr_pos;
                 sel_e := anchor;
             end;
-            src      := lv_textarea_get_text(ta);
+            src := lv_textarea_get_text(ta);
             new_text := applyIndent(src, sel_s, sel_e, driver.hid.keyboard.is_shift);
             lv_textarea_set_text(ta, new_text);
             kfree(void(new_text));
@@ -838,10 +860,11 @@ end;
 { ============================================================
   Main textarea — VALUE_CHANGED (dirty tracking + status bar)
   ============================================================ }
-procedure ta_changed_cb(e: Plv_event); cdecl;
+procedure ta_changed_cb(e : Plv_event); cdecl;
 var
     code  : lv_event_code_t;
     state : PNotepadState;
+
 begin
     code := lv_event_get_code(e);
     if code <> LV_EVENT_VALUE_CHANGED then exit;
@@ -854,11 +877,10 @@ end;
 { ============================================================
   makeToolBtn — compact toolbar button helper
   ============================================================ }
-function makeToolBtn(parent: Plv_obj; text: pchar; w: sint32;
-                     state_ptr: PNotepadState;
-                     cb: lv_event_cb_t): Plv_obj;
+function makeToolBtn(parent : Plv_obj; text : pchar; w : sint32; state_ptr : PNotepadState; cb : lv_event_cb_t): Plv_obj;
 var
     btn, lbl_obj : Plv_obj;
+
 begin
     btn := lv_button_create(parent);
     lv_obj_remove_style_all(btn);
@@ -882,12 +904,17 @@ end;
 { ============================================================
   onClose — called by the driver.video.windows unit when the X button is pressed
   ============================================================ }
-procedure onClose(wid: uint32);
-var state : PNotepadState;
+procedure onClose(wid : uint32);
+var
+    state : PNotepadState;
+
 begin
     debug.tracer.push_trace('notepad.onClose');
     state := findStateByWid(wid);
-    if state = nil then begin debug.tracer.pop_trace; exit; end;
+    if state = nil then begin
+        debug.tracer.pop_trace;
+        exit;
+    end;
     if state^.isDirty then begin
         showDiscardMsgbox(@mbox_close_discard_cb, state);
         debug.tracer.pop_trace;
@@ -912,40 +939,44 @@ var
     toolbar      : Plv_obj;
     statusbar    : Plv_obj;
     ta           : Plv_obj;
-    sl    : Plv_obj;
-    dl    : Plv_obj;
-    state : PNotepadState;
-    ctx   : PProcessContext;
-    wid   : uint32;
+    sl           : Plv_obj;
+    dl           : Plv_obj;
+    state        : PNotepadState;
+    ctx          : PProcessContext;
+    wid          : uint32;
+
 begin
     debug.tracer.push_trace('notepad.launchInstance');
     launchInstance := nil;
 
     if g_inst_count >= MAX_NOTEPAD_INST then begin
-        debug.tracer.pop_trace; exit;
+        debug.tracer.pop_trace;
+        exit;
     end;
 
     scr_w := sint32(driver.video.frontBufferWidth);
     scr_h := sint32(driver.video.frontBufferHeight);
-    wx    := (scr_w - WIN_W) div 2 + sint32(g_inst_count) * 30;
-    wy    := (scr_h - WIN_H) div 2 - 30 + sint32(g_inst_count) * 30;
+    wx := (scr_w - WIN_W) div 2 + sint32(g_inst_count) * 30;
+    wy := (scr_h - WIN_H) div 2 - 30 + sint32(g_inst_count) * 30;
 
     wid := driver.video.windows.createWindow('Notepad', wx, wy, WIN_W, WIN_H,
                                    @onClose, nil);
     if wid = 0 then begin
-        debug.tracer.pop_trace; exit;
+        debug.tracer.pop_trace;
+        exit;
     end;
 
     content := driver.video.windows.getWindowContent(wid);
     if content = nil then begin
         driver.video.windows.destroyWindow(wid);
-        debug.tracer.pop_trace; exit;
+        debug.tracer.pop_trace;
+        exit;
     end;
 
     { Allocate and zero-initialise state }
     state := PNotepadState(kalloc(sizeof(TNotepadState)));
     memset(uint32(state), 0, sizeof(TNotepadState));
-    state^.win_id     := wid;
+    state^.win_id := wid;
     state^.sel_anchor := -1;
     addInstance(state);
 
@@ -976,9 +1007,9 @@ begin
     lv_obj_remove_flag(toolbar, LV_OBJ_FLAG_SCROLLABLE);
 
     { File group: New, Open, Save, Save As }
-    makeToolBtn(toolbar, 'New',     58, state, @new_btn_cb);
-    makeToolBtn(toolbar, 'Open',    64, state, @open_btn_cb);
-    makeToolBtn(toolbar, 'Save',    58, state, @save_btn_cb);
+    makeToolBtn(toolbar, 'New', 58, state, @new_btn_cb);
+    makeToolBtn(toolbar, 'Open', 64, state, @open_btn_cb);
+    makeToolBtn(toolbar, 'Save', 58, state, @save_btn_cb);
     makeToolBtn(toolbar, 'Save As', 80, state, @saveas_btn_cb);
 
     { ---- Main textarea ---- }
@@ -1007,7 +1038,7 @@ begin
     { Always wrap — set before attaching callbacks }
     lv_label_set_long_mode(lv_textarea_get_label(ta), LV_LABEL_LONG_WRAP);
     { Attach event callbacks (state passed as user_data) }
-    lv_obj_add_event_cb(ta, @ta_key_cb,     LV_EVENT_KEY,          state);
+    lv_obj_add_event_cb(ta, @ta_key_cb, LV_EVENT_KEY, state);
     lv_obj_add_event_cb(ta, @ta_changed_cb, LV_EVENT_VALUE_CHANGED, state);
     state^.ta := ta;
 
@@ -1061,10 +1092,11 @@ end;
   ============================================================ }
 
 { Poll timer — runs in LVGL context, checks for deferred file opens }
-procedure notepad_dispatch_poll(tmr: Plv_timer); cdecl;
+procedure notepad_dispatch_poll(tmr : Plv_timer); cdecl;
 var
     path  : pchar;
     state : PNotepadState;
+
 begin
     if puint32(@g_dispatch_pending)^ <> 1 then exit;
     puint32(@g_dispatch_pending)^ := 0;
@@ -1085,9 +1117,7 @@ end;
   any process context (typically the file-browser worker).
   We cannot call LVGL directly (Lesson #15), so we store the path
   and let the poll timer pick it up in LVGL context. }
-function notepad_file_handler(path : pchar;
-                              params : PParamList;
-                              stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+function notepad_file_handler(path : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf): uint32;
 begin
     debug.tracer.push_trace('notepad.file_handler');
     notepad_file_handler := 0;
@@ -1114,7 +1144,7 @@ procedure init();
 begin
     debug.tracer.push_trace('notepad.init');
     g_inst_count := 0;
-    g_dispatch_path    := nil;
+    g_dispatch_path := nil;
     g_dispatch_pending := 0;
 
     driver.video.desktop.registerProgram('Notepad', @launch);

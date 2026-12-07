@@ -36,6 +36,9 @@ uses
     core.strings,
     core.strings.helpers,
     app.diskutil,
+    app.filebrowser.bookmarks,
+    app.filebrowser.preview,
+    app.filebrowser,
     driver.bus.usb.types,
     driver.bus.usb.core,
     driver.bus.usb.uhci,
@@ -91,6 +94,9 @@ begin
     core.strings.UnitTest;
     core.strings.helpers.UnitTest;
     app.diskutil.UnitTest;
+    app.filebrowser.bookmarks.UnitTest;
+    app.filebrowser.UnitTest;
+    app.filebrowser.preview.UnitTest;
     driver.bus.usb.types.UnitTest;
     driver.bus.usb.core.UnitTest;
     driver.bus.usb.uhci.UnitTest;

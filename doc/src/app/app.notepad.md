@@ -11,7 +11,7 @@ The application runs as a desktop program and creates an associated process entr
 ## Dependencies
 
 - `driver.video.desktop`, `driver.video.lvgl`, `driver.video`, `driver.video.windows`
-- `app.filepicker`
+- `app.filebrowser`
 - `driver.hid.keyboard`
 - `memory.heap`
 - `driver.storage.types`, `driver.storage.vfs`

@@ -269,7 +269,7 @@ nav:
       - Disk Utility: src/app/app.diskutil.md
       - Events: src/app/app.events.md
       - Text Editor: src/app/app.edit.md
-      - File Picker: src/app/app.filepicker.md
+      - Files: src/app/app.filebrowser.md
       - Init I/O: src/app/app.inio.md
       - MD5 Sum: src/app/app.md5sum.md
       - Memory Info: src/app/app.meminfo.md

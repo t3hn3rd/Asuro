@@ -8,7 +8,7 @@ implementation
 
 uses
     driver.storage.vfs.types,
-    app.filepicker,
+    app.filebrowser,
     arch.x86.bda,
     arch.x86.isr.tmr0,
     core.ds.hashmap,
@@ -36,22 +36,29 @@ const
     MAX_STATUS_BYTES = 256;
 
 type
-    TControl = (scUnavailable, scDropdown, scToggle, scText, scFile, scSlider);
+    TControl = (
+        scUnavailable,
+        scDropdown,
+        scToggle,
+        scText,
+        scFile,
+        scSlider
+    );
 
     PEntry = ^TEntry;
     TEntry = record
-        Next, Children : PEntry;
-        Path, ID, LabelText, Description, Current : PChar;
-        Target, Draft : PChar;
-        StatusSource, DisabledBy : PChar;
-        DisableValue : uint8;
-        DisableToggle : PEntry;
-        Length, Order : uint32;
-        Control : TControl;
-        OriginalChoice, SelectedChoice : PEntry;
+        Next, Children                                 : PEntry;
+        Path, ID, LabelText, Description, Current      : PChar;
+        Target, Draft                                  : PChar;
+        StatusSource, DisabledBy                       : PChar;
+        DisableValue                                   : uint8;
+        DisableToggle                                  : PEntry;
+        Length, Order                                  : uint32;
+        Control                                        : TControl;
+        OriginalChoice, SelectedChoice                 : PEntry;
         OriginalNumber, Number, Minimum, Maximum, Step : sint32;
-        Button, ValueLabel : Plv_obj;
-        Widget, StatusText : Plv_obj;
+        Button, ValueLabel                             : Plv_obj;
+        Widget, StatusText                             : Plv_obj;
     end;
 
     PSourceColumns = ^TSourceColumns;
@@ -59,26 +66,27 @@ type
 
     PDirectoryScan = ^TDirectoryScan;
     TDirectoryScan = record
-        Path : PChar;
+        Path    : PChar;
         Entries : PEntry;
     end;
 
     PValueLookup = ^TValueLookup;
     TValueLookup = record
         Target : PChar;
-        Name : PChar;
+        Name   : PChar;
     end;
 
 var
-    sections, selectedSection : PEntry;
-    windowID, windowOwner : uint32;
+    sections, selectedSection                               : PEntry;
+    windowID, windowOwner                                   : uint32;
     allButton, searchBox, results, applyButton, statusLabel : Plv_obj;
-    pickerItem : PEntry;
-    pickerOpen : Boolean;
+    pickerItem                                              : PEntry;
+    pickerOpen                                              : Boolean;
 
-function JoinPath(parent, name : PChar) : PChar;
+function JoinPath(parent, name : PChar): PChar;
 var
     prefix : PChar;
+
 begin
     prefix := stringConcat(parent, '/');
     JoinPath := stringConcat(prefix, name);
@@ -86,9 +94,9 @@ begin
 end;
 
 var
-    catalog : PUInt8;
-    catalogLength : uint32;
-    liveValues : PUInt8;
+    catalog          : PUInt8;
+    catalogLength    : uint32;
+    liveValues       : PUInt8;
     liveValuesLength : uint32;
 
 procedure ReleaseCatalog(handle : void);
@@ -107,9 +115,10 @@ end;
 
 procedure LoadLiveValues(context : PProcessContext);
 var
-    paths, entry : PUInt8;
-    target : PChar;
+    paths, entry                            : PUInt8;
+    target                                  : PChar;
     position, nameLength, valueLength, used : uint32;
+
 begin
     if catalogLength = 0 then exit;
     paths := PUInt8(kalloc(catalogLength));
@@ -123,14 +132,14 @@ begin
         valueLength := PUInt32(entry + 8)^;
         inc(position, 13 + nameLength + valueLength);
         if (PUInt32(entry)^ <> REGISTRY_TEXT) or (valueLength <= 5) or
-           (not stringEndsWith(PChar(entry + 12), '/target.txt') and
+            (not stringEndsWith(PChar(entry + 12), '/target.txt') and
             not stringEndsWith(PChar(entry + 12), '/source.txt')) then continue;
         target := PChar(entry + 13 + nameLength);
         memcpy(uint32(target), uint32(paths + used), valueLength);
         PChar(paths + used)[valueLength] := #0;
         target := PChar(paths + used);
         if (stringSize(target) <> valueLength) or
-           not stringStartsWith(target, '/cfg/') then continue;
+            not stringStartsWith(target, '/cfg/') then continue;
         inc(used, valueLength + 1);
     end;
     if used <> 0 then begin
@@ -145,17 +154,17 @@ begin
     unbindResource(context, void(paths));
 end;
 
-function CatalogContains(path : PChar) : Boolean;
+function CatalogContains(path : PChar): Boolean;
 begin
     CatalogContains := (catalog <> nil) and
         (stringEquals(path, SETTINGS_ROOT) or stringStartsWith(path, '/cfg/settings/'));
 end;
 
-function SnapshotValue(path : PChar; snapshot : PUInt8; snapshotLength : uint32;
-                       var length : uint32; var kind : uint32) : PUInt8;
+function SnapshotValue(path : PChar; snapshot : PUInt8; snapshotLength : uint32; var length : uint32; var kind : uint32): PUInt8;
 var
     position, nameLength : uint32;
-    entry : PUInt8;
+    entry                : PUInt8;
+
 begin
     position := 0;
     SnapshotValue := nil;
@@ -172,22 +181,24 @@ begin
     length := 0;
 end;
 
-function SettingsDirectory(path : PChar) : Boolean;
+function SettingsDirectory(path : PChar): Boolean;
 var
     length, kind : uint32;
+
 begin
     if not CatalogContains(path) then exit(PathValid(path) = pvDirectory);
     if stringEquals(path, SETTINGS_ROOT) then exit(true);
     SettingsDirectory := (SnapshotValue(path, catalog, catalogLength, length, kind) <> nil) and (kind = 0);
 end;
 
-function ListSettingsDirectory(path : PChar) : PHashMap;
+function ListSettingsDirectory(path : PChar): PHashMap;
 var
-    entries : PHashMap;
+    entries                                             : PHashMap;
     position, pathLength, nameLength, valueLength, kind : uint32;
-    entry : PUInt8;
-    name : PChar;
-    objectInfo : PVFSItem;
+    entry                                               : PUInt8;
+    name                                                : PChar;
+    objectInfo                                          : PVFSItem;
+
 begin
     if not CatalogContains(path) then exit(GetDirectoryListingFrom(path, '/'));
     if not SettingsDirectory(path) then exit(nil);
@@ -201,7 +212,7 @@ begin
         inc(position, 13 + nameLength + valueLength);
         name := PChar(entry + 12);
         if (nameLength <= pathLength + 1) or not stringStartsWith(name, path) or
-           (name[pathLength] <> '/') then continue;
+            (name[pathLength] <> '/') then continue;
         inc(name, pathLength + 1);
         if stringIndexOf(name, '/') >= 0 then continue;
         kind := PUInt32(entry)^;
@@ -218,14 +229,14 @@ begin
     ListSettingsDirectory := entries;
 end;
 
-function ReadLimitedValue(path : PChar; limit : uint32;
-                         var length : uint32) : PChar;
+function ReadLimitedValue(path : PChar; limit : uint32; var length : uint32): PChar;
 var
     handle : TFileHandle;
-    error : TError;
+    error  : TError;
     buffer : PChar;
     cached : PUInt8;
-    kind : uint32;
+    kind   : uint32;
+
 begin
     ReadLimitedValue := nil;
     length := 0;
@@ -250,7 +261,7 @@ begin
     if length <= limit then begin
         buffer := stringNew(length);
         if (length = 0) or
-           (ReadFile(handle, 0, PUInt8(buffer), length) = length) then
+            (ReadFile(handle, 0, PUInt8(buffer), length) = length) then
             ReadLimitedValue := buffer
         else
             kfree(void(buffer));
@@ -258,15 +269,16 @@ begin
     CloseFile(handle);
 end;
 
-function ReadValue(path : PChar; var length : uint32) : PChar;
+function ReadValue(path : PChar; var length : uint32): PChar;
 begin
     ReadValue := ReadLimitedValue(path, MAX_FIELD_BYTES, length);
 end;
 
-function ReadField(parent, name : PChar) : PChar;
+function ReadField(parent, name : PChar): PChar;
 var
-    path : PChar;
+    path   : PChar;
     length : uint32;
+
 begin
     path := JoinPath(parent, name);
     ReadField := ReadValue(path, length);
@@ -276,6 +288,7 @@ end;
 procedure FreeEntries(entry : PEntry);
 var
     next : PEntry;
+
 begin
     while entry <> nil do begin
         next := entry^.Next;
@@ -297,16 +310,17 @@ end;
 procedure CollectDirectory(key : PChar; data : void; userData : void);
 var
     entry, current, previous : PEntry;
-    scan : PDirectoryScan;
-    objectInfo : PVFSItem;
-    bytes : PChar;
-    length : uint32;
-    path : PChar;
+    scan                     : PDirectoryScan;
+    objectInfo               : PVFSItem;
+    bytes                    : PChar;
+    length                   : uint32;
+    path                     : PChar;
+
 begin
     objectInfo := PVFSItem(data);
     if objectInfo = nil then exit;
     if (objectInfo^.ItemType <> itVirtualDirectory) and
-       (objectInfo^.ItemType <> itDirectory) then exit;
+        (objectInfo^.ItemType <> itDirectory) then exit;
     scan := PDirectoryScan(userData);
 
     entry := PEntry(kalloc(SizeOf(TEntry)));
@@ -329,7 +343,7 @@ begin
     while current <> nil do begin
         if entry^.Order < current^.Order then break;
         if (entry^.Order = current^.Order) and
-           (stringCompare(entry^.ID, current^.ID) < 0) then break;
+            (stringCompare(entry^.ID, current^.ID) < 0) then break;
         previous := current;
         current := current^.Next;
     end;
@@ -338,10 +352,11 @@ begin
     else previous^.Next := entry;
 end;
 
-function ListDirectories(path : PChar) : PEntry;
+function ListDirectories(path : PChar): PEntry;
 var
-    scan : TDirectoryScan;
+    scan    : TDirectoryScan;
     listing : PHashMap;
+
 begin
     scan.Path := path;
     scan.Entries := nil;
@@ -353,7 +368,7 @@ begin
     ListDirectories := scan.Entries;
 end;
 
-function EntryLabel(entry : PEntry) : PChar;
+function EntryLabel(entry : PEntry): PChar;
 begin
     EntryLabel := entry^.LabelText;
     if EntryLabel = nil then EntryLabel := entry^.ID;
@@ -362,6 +377,7 @@ end;
 procedure FindValueName(key : PChar; data : void; userData : void);
 var
     lookup : PValueLookup;
+
 begin
     lookup := PValueLookup(userData);
     if (lookup^.Name = nil) and stringStartsWith(key, 'value.') then
@@ -369,11 +385,12 @@ begin
             lookup^.Name := stringCopy(key);
 end;
 
-function ReadChange(change : PEntry) : Boolean;
+function ReadChange(change : PEntry): Boolean;
 var
-    lookup : TValueLookup;
+    lookup  : TValueLookup;
     listing : PHashMap;
-    path : PChar;
+    path    : PChar;
+
 begin
     ReadChange := false;
     if not stringStartsWith(change^.Target, '/cfg/') then exit;
@@ -391,12 +408,13 @@ begin
     ReadChange := change^.Current <> nil;
 end;
 
-function MatchesChoice(choice : PEntry) : Boolean;
+function MatchesChoice(choice : PEntry): Boolean;
 var
-    change : PEntry;
-    actual : PChar;
+    change    : PEntry;
+    actual    : PChar;
     length, i : uint32;
-    matches : Boolean;
+    matches   : Boolean;
+
 begin
     MatchesChoice := false;
     change := choice^.Children;
@@ -417,10 +435,11 @@ begin
     MatchesChoice := true;
 end;
 
-function ReadChoice(choice : PEntry; target : PChar) : Boolean;
+function ReadChoice(choice : PEntry; target : PChar): Boolean;
 var
-    path : PChar;
+    path   : PChar;
     change : PEntry;
+
 begin
     if target <> nil then begin
         change := PEntry(kalloc(SizeOf(TEntry)));
@@ -445,10 +464,11 @@ begin
     ReadChoice := true;
 end;
 
-function ReadColumnType(column : PEntry) : Boolean;
+function ReadColumnType(column : PEntry): Boolean;
 var
     target, current : PChar;
-    length : uint32;
+    length          : uint32;
+
 begin
     ReadColumnType := false;
     target := column^.Target;
@@ -473,12 +493,12 @@ begin
     kfree(void(current));
 end;
 
-function IndexColumns(list : PEntry; index : PSourceColumns;
-                      count : uint32) : Boolean;
+function IndexColumns(list : PEntry; index : PSourceColumns; count : uint32): Boolean;
 var
-    entry : PEntry;
-    path, bytes : PChar;
+    entry               : PEntry;
+    path, bytes         : PChar;
     length, position, i : uint32;
+
 begin
     IndexColumns := false;
     entry := list;
@@ -503,12 +523,12 @@ begin
     IndexColumns := true;
 end;
 
-function EncodeInteger(token : PChar; width : uint32; signed : Boolean;
-                       bytes : PChar) : Boolean;
+function EncodeInteger(token : PChar; width : uint32; signed : Boolean; bytes : PChar): Boolean;
 var
-    negative : Boolean;
+    negative     : Boolean;
     limit, value : uint64;
-    digit, i : uint32;
+    digit, i     : uint32;
+
 begin
     EncodeInteger := false;
     negative := token^ = '-';
@@ -540,11 +560,12 @@ begin
     EncodeInteger := true;
 end;
 
-function SourceLabel(template : PChar; change : PEntry) : PChar;
+function SourceLabel(template : PChar; change : PEntry): PChar;
 var
     output, cursor, name, close : PChar;
-    field : PEntry;
-    used, length, i : uint32;
+    field                       : PEntry;
+    used, length, i             : uint32;
+
 begin
     SourceLabel := nil;
     output := stringNew(MAX_FIELD_BYTES);
@@ -580,13 +601,13 @@ begin
     kfree(void(output));
 end;
 
-function ParseSourceRow(row, template : PChar; columns : PSourceColumns;
-                        count : uint32) : PEntry;
+function ParseSourceRow(row, template : PChar; columns : PSourceColumns; count : uint32): PEntry;
 var
     choice, change, column : PEntry;
-    token : PChar;
-    i : uint32;
-    valid : Boolean;
+    token                  : PChar;
+    i                      : uint32;
+    valid                  : Boolean;
+
 begin
     ParseSourceRow := nil;
     choice := PEntry(kalloc(SizeOf(TEntry)));
@@ -624,10 +645,11 @@ begin
     else FreeEntries(choice);
 end;
 
-function ParseStringChoice(row, target : PChar) : PEntry;
+function ParseStringChoice(row, target : PChar): PEntry;
 var
     labelText, value : PChar;
-    choice, change : PEntry;
+    choice, change   : PEntry;
+
 begin
     ParseStringChoice := nil;
     while row^ in [' ', #9] do Inc(row);
@@ -640,7 +662,7 @@ begin
     value := row;
     while not (row^ in [#0, ' ', #9, #13]) do Inc(row);
     if (row = value) or (uint32(row) - uint32(value) > MAX_FIELD_BYTES) or
-       (stringSize(labelText) > MAX_FIELD_BYTES) then exit;
+        (stringSize(labelText) > MAX_FIELD_BYTES) then exit;
     if row^ <> #0 then begin
         row^ := #0;
         Inc(row);
@@ -657,7 +679,7 @@ begin
         change^.Current := stringCopy(value);
         change^.Length := stringSize(value);
         if (choice^.LabelText <> nil) and (change^.Target <> nil) and
-           (change^.Current <> nil) then begin
+            (change^.Current <> nil) then begin
             ParseStringChoice := choice;
             exit;
         end;
@@ -665,11 +687,11 @@ begin
     FreeEntries(choice);
 end;
 
-procedure LoadSourceRows(item : PEntry; data, template : PChar;
-                         columns : PSourceColumns; count : uint32);
+procedure LoadSourceRows(item : PEntry; data, template : PChar; columns : PSourceColumns; count : uint32);
 var
-    row, cursor : PChar;
+    row, cursor  : PChar;
     choice, last : PEntry;
+
 begin
     cursor := data;
     last := nil;
@@ -697,10 +719,11 @@ end;
 procedure ReadSourcedChoices(item : PEntry; base : PChar);
 var
     path, format, template, data : PChar;
-    list, column : PEntry;
-    columns : PSourceColumns;
-    count, length : uint32;
-    stringRows : Boolean;
+    list, column                 : PEntry;
+    columns                      : PSourceColumns;
+    count, length                : uint32;
+    stringRows                   : Boolean;
+
 begin
     format := ReadField(base, 'format.txt');
     stringRows := stringEquals(format, 'string-rows-v1');
@@ -719,7 +742,7 @@ begin
 
     if stringRows then begin
         if stringStartsWith(item^.Target, '/cfg/') and
-           stringEndsWith(item^.Target, '.txt') and (stringSize(data) = length) then begin
+            stringEndsWith(item^.Target, '.txt') and (stringSize(data) = length) then begin
             path := ReadValue(item^.Target, length);
             if path <> nil then LoadSourceRows(item, data, nil, nil, 0);
             kfree(void(path));
@@ -752,8 +775,9 @@ end;
 
 procedure ReadDropdown(item : PEntry);
 var
-    path : PChar;
+    path               : PChar;
     choice, next, last : PEntry;
+
 begin
     path := JoinPath(item^.Path, 'choices-source');
     if SettingsDirectory(path) then begin
@@ -785,10 +809,11 @@ begin
     if item^.Children <> nil then item^.Control := scDropdown;
 end;
 
-function ReadSliderField(item : PEntry; name : PChar; var value : sint32) : Boolean;
+function ReadSliderField(item : PEntry; name : PChar; var value : sint32): Boolean;
 var
     path, bytes : PChar;
-    length : uint32;
+    length      : uint32;
+
 begin
     ReadSliderField := false;
     path := JoinPath(item^.Path, name);
@@ -805,7 +830,8 @@ end;
 procedure ReadItem(item : PEntry);
 var
     control, condition, bytes : PChar;
-    length : uint32;
+    length                    : uint32;
+
 begin
     item^.StatusSource := ReadField(item^.Path, 'status-source.txt');
     condition := ReadField(item^.Path, 'disabled-when/item.txt');
@@ -828,7 +854,7 @@ begin
         item^.Current := ReadValue(item^.Target, item^.Length);
         if item^.Current <> nil then begin
             if stringEndsWith(item^.Target, '.txt') and
-               (stringSize(item^.Current) = item^.Length) then begin
+                (stringSize(item^.Current) = item^.Length) then begin
                 if stringEquals(control, 'text') then item^.Control := scText;
                 if stringEquals(control, 'file') then item^.Control := scFile;
             end;
@@ -855,10 +881,11 @@ begin
     if control <> nil then kfree(void(control));
 end;
 
-function LoadSections : PEntry;
+function LoadSections: PEntry;
 var
     section, item, toggle : PEntry;
-    path : PChar;
+    path                  : PChar;
+
 begin
     LoadSections := ListDirectories(SETTINGS_ROOT);
     section := LoadSections;
@@ -877,7 +904,7 @@ begin
                 toggle := section^.Children;
                 while toggle <> nil do begin
                     if (toggle <> item) and (toggle^.Control = scToggle) and
-                       stringEquals(toggle^.ID, item^.DisabledBy) then begin
+                        stringEquals(toggle^.ID, item^.DisabledBy) then begin
                         item^.DisableToggle := toggle;
                         break;
                     end;
@@ -890,9 +917,10 @@ begin
     end;
 end;
 
-function AddLabel(parent : Plv_obj; caption : PChar; colour : uint32) : Plv_obj;
+function AddLabel(parent : Plv_obj; caption : PChar; colour : uint32): Plv_obj;
 var
     labelObject : Plv_obj;
+
 begin
     labelObject := lv_label_create(parent);
     lv_obj_set_width(labelObject, lv_pct(100));
@@ -902,9 +930,10 @@ begin
     AddLabel := labelObject;
 end;
 
-function CreateColumn(parent : Plv_obj) : Plv_obj;
+function CreateColumn(parent : Plv_obj): Plv_obj;
 var
     column : Plv_obj;
+
 begin
     column := lv_obj_create(parent);
     lv_obj_remove_style_all(column);
@@ -913,24 +942,25 @@ begin
     CreateColumn := column;
 end;
 
-function ItemMatches(section, item : PEntry; query : PChar) : Boolean;
+function ItemMatches(section, item : PEntry; query : PChar): Boolean;
 begin
     ItemMatches := (query = nil) or (query[0] = #0) or
-                   stringContainsCI(EntryLabel(section), query) or
-                   stringContainsCI(EntryLabel(item), query);
+                    stringContainsCI(EntryLabel(section), query) or
+                    stringContainsCI(EntryLabel(item), query);
     if not ItemMatches and (item^.Description <> nil) then
         ItemMatches := stringContainsCI(item^.Description, query);
 end;
 
-function IsDisabled(item : PEntry) : Boolean;
+function IsDisabled(item : PEntry): Boolean;
 begin
     IsDisabled := (item^.DisableToggle <> nil) and
-                  (item^.DisableToggle^.Number = item^.DisableValue);
+                    (item^.DisableToggle^.Number = item^.DisableValue);
 end;
 
 procedure UpdateDisabledControls;
 var
     section, item : PEntry;
+
 begin
     section := sections;
     while section <> nil do begin
@@ -946,7 +976,7 @@ begin
     end;
 end;
 
-function IsDirty(item : PEntry) : Boolean;
+function IsDirty(item : PEntry): Boolean;
 begin
     IsDirty := false;
     case item^.Control of
@@ -959,6 +989,7 @@ end;
 procedure UpdateApply;
 var
     section, item : PEntry;
+
 begin
     section := sections;
     while section <> nil do begin
@@ -977,7 +1008,7 @@ begin
     lv_label_set_text(statusLabel, 'Changes are saved automatically when a writable volume is available.');
 end;
 
-function EditText(item : PEntry) : PChar;
+function EditText(item : PEntry): PChar;
 begin
     EditText := item^.Current;
     if item^.Draft <> nil then EditText := item^.Draft;
@@ -994,6 +1025,7 @@ end;
 procedure UpdateNumberLabel(item : PEntry);
 var
     caption : PChar;
+
 begin
     caption := intToString(uint32(item^.Number));
     lv_label_set_text(item^.ValueLabel, caption);
@@ -1002,46 +1034,47 @@ end;
 
 procedure ControlChanged(event : Plv_event); cdecl;
 var
-    item, choice : PEntry;
-    widget : Plv_obj;
-    index : uint32;
+    item, choice   : PEntry;
+    widget         : Plv_obj;
+    index          : uint32;
     value, snapped : sint32;
+
 begin
     item := PEntry(lv_event_get_user_data(event));
     widget := lv_event_get_target_obj(event);
     case item^.Control of
         scDropdown:
-            begin
-                index := lv_dropdown_get_selected(widget);
-                choice := item^.Children;
-                if item^.OriginalChoice = nil then begin
-                    if index = 0 then choice := nil
+    begin
+        index := lv_dropdown_get_selected(widget);
+        choice := item^.Children;
+        if item^.OriginalChoice = nil then begin
+            if index = 0 then choice := nil
                     else Dec(index);
-                end;
-                while (choice <> nil) and (index <> 0) do begin
-                    choice := choice^.Next;
-                    Dec(index);
-                end;
-                item^.SelectedChoice := choice;
-            end;
+        end;
+        while (choice <> nil) and (index <> 0) do begin
+            choice := choice^.Next;
+            Dec(index);
+        end;
+        item^.SelectedChoice := choice;
+    end;
         scText:
-            begin
-                SetDraft(item, lv_textarea_get_text(widget));
-                exit;
-            end;
+    begin
+        SetDraft(item, lv_textarea_get_text(widget));
+        exit;
+    end;
         scToggle:
-            begin
-                item^.Number := Ord(lv_obj_has_state(widget, LV_STATE_CHECKED));
-                UpdateDisabledControls;
-            end;
+    begin
+        item^.Number := Ord(lv_obj_has_state(widget, LV_STATE_CHECKED));
+        UpdateDisabledControls;
+    end;
         scSlider:
-            begin
-                value := lv_slider_get_value(widget);
-                snapped := item^.Minimum + ((value - item^.Minimum) div item^.Step) * item^.Step;
-                if value = item^.Maximum then snapped := value;
-                item^.Number := snapped;
-                UpdateNumberLabel(item);
-            end;
+    begin
+        value := lv_slider_get_value(widget);
+        snapped := item^.Minimum + ((value - item^.Minimum) div item^.Step) * item^.Step;
+        if value = item^.Maximum then snapped := value;
+        item^.Number := snapped;
+        UpdateNumberLabel(item);
+    end;
     end;
     UpdateApply;
 end;
@@ -1049,6 +1082,7 @@ end;
 procedure FinishSliderEdit(event : Plv_event); cdecl;
 var
     item : PEntry;
+
 begin
     item := PEntry(lv_event_get_user_data(event));
     lv_slider_set_value(lv_event_get_target_obj(event), item^.Number, LV_ANIM_OFF);
@@ -1074,12 +1108,13 @@ begin
     if pickerOpen then exit;
     pickerItem := PEntry(lv_event_get_user_data(event));
     pickerOpen := true;
-    app.filepicker.show_open(EntryLabel(pickerItem), '/', FP_FILTER_ALL, @FileSelected, nil);
+    app.filebrowser.ShowOpen(windowID, EntryLabel(pickerItem), '/', nil, @FileSelected, nil);
 end;
 
-function AddButton(parent : Plv_obj; caption : PChar) : Plv_obj;
+function AddButton(parent : Plv_obj; caption : PChar): Plv_obj;
 var
     button, labelObject : Plv_obj;
+
 begin
     button := lv_button_create(parent);
     labelObject := lv_label_create(button);
@@ -1091,9 +1126,10 @@ end;
 
 procedure SetDropdownOptions(widget : Plv_obj; item : PEntry);
 var
-    choice : PEntry;
+    choice                   : PEntry;
     options, prefix, caption : PChar;
-    index, selected : uint32;
+    index, selected          : uint32;
+
 begin
     options := nil;
     index := 0;
@@ -1125,6 +1161,7 @@ end;
 procedure ShowItem(item : PEntry);
 var
     card, widget, header, title : Plv_obj;
+
 begin
     card := CreateColumn(results);
     lv_obj_set_size(card, lv_pct(100), LV_SIZE_CONTENT);
@@ -1155,42 +1192,42 @@ begin
 
     case item^.Control of
         scDropdown:
-            begin
-                widget := lv_dropdown_create(card);
-                lv_obj_set_width(widget, lv_pct(100));
-                SetDropdownOptions(widget, item);
-            end;
+    begin
+        widget := lv_dropdown_create(card);
+        lv_obj_set_width(widget, lv_pct(100));
+        SetDropdownOptions(widget, item);
+    end;
         scToggle:
-            begin
-                widget := lv_switch_create(card);
-                if item^.Number <> 0 then lv_obj_add_state(widget, LV_STATE_CHECKED);
-            end;
+    begin
+        widget := lv_switch_create(card);
+        if item^.Number <> 0 then lv_obj_add_state(widget, LV_STATE_CHECKED);
+    end;
         scText:
-            begin
-                widget := lv_textarea_create(card);
-                lv_obj_set_width(widget, lv_pct(100));
-                lv_textarea_set_one_line(widget, true);
-                lv_textarea_set_max_length(widget, MAX_FIELD_BYTES);
-                lv_textarea_set_text(widget, EditText(item));
-            end;
+    begin
+        widget := lv_textarea_create(card);
+        lv_obj_set_width(widget, lv_pct(100));
+        lv_textarea_set_one_line(widget, true);
+        lv_textarea_set_max_length(widget, MAX_FIELD_BYTES);
+        lv_textarea_set_text(widget, EditText(item));
+    end;
         scFile:
-            begin
-                AddLabel(card, EditText(item), $BCCBE7);
-                widget := AddButton(card, 'Browse');
-                item^.Widget := widget;
-                lv_obj_add_event_cb(widget, @BrowseFile, LV_EVENT_CLICKED, item);
-                exit;
-            end;
+    begin
+        AddLabel(card, EditText(item), $BCCBE7);
+        widget := AddButton(card, 'Browse');
+        item^.Widget := widget;
+        lv_obj_add_event_cb(widget, @BrowseFile, LV_EVENT_CLICKED, item);
+        exit;
+    end;
         scSlider:
-            begin
-                item^.ValueLabel := lv_label_create(card);
-                UpdateNumberLabel(item);
-                widget := lv_slider_create(card);
-                lv_obj_set_width(widget, lv_pct(96));
-                lv_slider_set_range(widget, item^.Minimum, item^.Maximum);
-                lv_slider_set_value(widget, item^.Number, LV_ANIM_OFF);
-                lv_obj_add_event_cb(widget, @FinishSliderEdit, LV_EVENT_RELEASED, item);
-            end;
+    begin
+        item^.ValueLabel := lv_label_create(card);
+        UpdateNumberLabel(item);
+        widget := lv_slider_create(card);
+        lv_obj_set_width(widget, lv_pct(96));
+        lv_slider_set_range(widget, item^.Minimum, item^.Maximum);
+        lv_slider_set_value(widget, item^.Number, LV_ANIM_OFF);
+        lv_obj_add_event_cb(widget, @FinishSliderEdit, LV_EVENT_RELEASED, item);
+    end;
     else
         AddLabel(card, 'Unavailable', $BCCBE7);
         exit;
@@ -1200,10 +1237,10 @@ begin
     lv_obj_add_event_cb(widget, @ControlChanged, LV_EVENT_VALUE_CHANGED, item);
 end;
 
-procedure AddChange(var changes : PRegistryFileChange; target, bytes : PChar;
-                    length : uint32);
+procedure AddChange(var changes : PRegistryFileChange; target, bytes : PChar; length : uint32);
 var
     change : PRegistryFileChange;
+
 begin
     change := PRegistryFileChange(kalloc(SizeOf(TRegistryFileChange)));
     change^.Next := changes;
@@ -1216,16 +1253,17 @@ end;
 procedure CollectChanges(item : PEntry; var changes : PRegistryFileChange);
 var
     change : PEntry;
+
 begin
     case item^.Control of
         scDropdown:
-            begin
-                change := item^.SelectedChoice^.Children;
-                while change <> nil do begin
-                    AddChange(changes, change^.Target, change^.Current, change^.Length);
-                    change := change^.Next;
-                end;
-            end;
+    begin
+        change := item^.SelectedChoice^.Children;
+        while change <> nil do begin
+            AddChange(changes, change^.Target, change^.Current, change^.Length);
+            change := change^.Next;
+        end;
+    end;
         scText, scFile:
             AddChange(changes, item^.Target, item^.Draft, stringSize(item^.Draft));
         scToggle:
@@ -1237,9 +1275,10 @@ end;
 
 procedure PostApplied(sectionID, itemID : PChar);
 var
-    handle : TFileHandle;
-    payload : array[0..SETTINGS_MESSAGE_SIZE - 1] of Char;
+    handle                                   : TFileHandle;
+    payload                                  : array[0..SETTINGS_MESSAGE_SIZE - 1] of Char;
     sectionLength, itemLength, length, index : uint32;
+
 begin
     sectionLength := stringSize(sectionID);
     itemLength := stringSize(itemID);
@@ -1260,9 +1299,10 @@ end;
 
 procedure ApplyClicked(event : Plv_event); cdecl;
 var
-    section, item : PEntry;
-    changes, next : PRegistryFileChange;
+    section, item    : PEntry;
+    changes, next    : PRegistryFileChange;
     applied, tooLong : Boolean;
+
 begin
     changes := nil;
     tooLong := false;
@@ -1318,10 +1358,11 @@ end;
 
 procedure RefreshResults;
 var
-    section, item : PEntry;
-    query : PChar;
+    section, item  : PEntry;
+    query          : PChar;
     shown, heading : Boolean;
-    sectionTitle : Plv_obj;
+    sectionTitle   : Plv_obj;
+
 begin
     lv_obj_clean(results);
     query := lv_textarea_get_text(searchBox);
@@ -1364,6 +1405,7 @@ end;
 procedure SelectSection(event : Plv_event); cdecl;
 var
     section : PEntry;
+
 begin
     selectedSection := PEntry(lv_event_get_user_data(event));
     if selectedSection = nil then lv_obj_add_state(allButton, LV_STATE_CHECKED)
@@ -1385,6 +1427,7 @@ end;
 procedure CloseSettings(id : uint32);
 begin
     pickerItem := nil;
+    pickerOpen := false;
     destroyWindow(id);
     FreeEntries(sections);
     sections := nil;
@@ -1393,9 +1436,10 @@ begin
     windowOwner := 0;
 end;
 
-function AddCategory(list : Plv_obj; caption : PChar; section : PEntry) : Plv_obj;
+function AddCategory(list : Plv_obj; caption : PChar; section : PEntry): Plv_obj;
 var
     button : Plv_obj;
+
 begin
     button := lv_list_add_button(list, nil, caption);
     lv_obj_set_width(button, lv_pct(100));
@@ -1409,7 +1453,8 @@ end;
 procedure OpenSettings;
 var
     content, toolbar, body, sidebar : Plv_obj;
-    section : PEntry;
+    section                         : PEntry;
+
 begin
     content := getWindowContent(windowID);
     lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
@@ -1471,10 +1516,11 @@ end;
 procedure RefreshStatus(owner : uint32);
 var
     section, item : PEntry;
-    path : PChar;
-    handle : TFileHandle;
-    bytes : array[0..MAX_STATUS_BYTES] of Char;
-    length : uint32;
+    path          : PChar;
+    handle        : TFileHandle;
+    bytes         : array[0..MAX_STATUS_BYTES] of Char;
+    length        : uint32;
+
 begin
     lvgl_lock;
     section := sections;
@@ -1505,7 +1551,7 @@ begin
                     exit;
                 end;
                 if (item^.StatusText <> nil) and
-                   not stringEquals(lv_label_get_text(item^.StatusText), @bytes[0]) then
+                    not stringEquals(lv_label_get_text(item^.StatusText), @bytes[0]) then
                     lv_label_set_text(item^.StatusText, @bytes[0]);
             end;
             item := item^.Next;
@@ -1515,7 +1561,7 @@ begin
     lvgl_unlock;
 end;
 
-function SettingsMilliseconds(ticks : uint32) : uint32;
+function SettingsMilliseconds(ticks : uint32): uint32;
 begin
     SettingsMilliseconds := uint32(uint64(ticks) * PIT_DIVISOR * 1000 div PIT_INPUT_HZ);
 end;
@@ -1523,13 +1569,14 @@ end;
 procedure SettingsMain(context : PProcessContext);
 var
     width, height, screenWidth, screenHeight : sint32;
-    loaded : PEntry;
-    pid : uint32;
-    started, loadedAt, readyAt : uint32;
+    loaded                                   : PEntry;
+    pid                                      : uint32;
+    started, loadedAt, readyAt               : uint32;
+
 begin
     started := Counters.c32;
     if (PathValid('/cfg') <> pvDirectory) and
-       (CreateDirectory('/dev/event/app.settings', nil) = eNone) then begin
+        (CreateDirectory('/dev/event/app.settings', nil) = eNone) then begin
         WaitRegistryDiscovery('/dev/event/app.settings', ChangeDeadlineAfter(1000));
         DeleteItem('/dev/event/app.settings', itDirectory, nil);
     end;
