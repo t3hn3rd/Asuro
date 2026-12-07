@@ -105,6 +105,8 @@ writable base keys. Writable data is restored into the existing
 override budget. If the primary can be read only as a streamed source,
 the service keeps it intact and disables disk saves for that session.
 
+Files stores sidebar bookmarks in order at `/cfg/asuro/files/bookmarks`. The raw value contains NUL-terminated absolute paths. A single NUL represents an empty sidebar. New installations start with `/`, `/sys` and `/boot`. Edits made in one Files window update other open Files windows and follow the registry save policy above.
+
 ## Storage and VFS gaps
 
 - Registry deletion and truncation are pending.
