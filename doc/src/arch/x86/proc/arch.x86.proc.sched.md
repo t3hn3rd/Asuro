@@ -42,7 +42,9 @@ Pascal helper called from the naked assembly ISR using the register calling conv
 3. Sends EOI to the master 8259 PIC (port `$20`, value `$20`).
 4. Calls `proc.mgr.scheduler_pick_next` to select the next process.
 5. Updates `proc.mgr.CurrentProcess` to the selected process.
-6. Returns the selected process's `SavedESP`.
+6. Returns the selected process's `SavedESP`, or a frame on its callback stack when `ResumeCallback` is armed and delivery is safe. The callback runs in the selected process and returns to its saved interrupt frame. Active storage transfers, an already running callback, and pending termination defer entry.
+
+VFS arms one dispatcher for both I/O and watch delivery. It takes one queued I/O completion first and keeps the dispatcher armed for any remaining work. A watch callback runs when the completion queue is empty.
 
 ### context_switch_isr (internal, naked)
 

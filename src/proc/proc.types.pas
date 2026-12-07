@@ -73,58 +73,57 @@ type
     { Process context - the core data structure for each process }
     TProcessContext = record
         { Identity }
-        ProcessID   : uint32;
-        Name        : array[0..31] of char;
-        ParentID    : uint32;
+        ProcessID               : uint32;
+        Name                    : array[0..31] of char;
+        ParentID                : uint32;
 
         { State }
-        State       : TProcessState;
-        ExitCode    : uint32;
+        State                   : TProcessState;
+        ExitCode                : uint32;
 
         { StdIO - per-process I/O buffers }
-        StdIn       : POutBuf;
-        StdOut      : POutBuf;
-        StdErr      : POutBuf;
+        StdIn                   : POutBuf;
+        StdOut                  : POutBuf;
+        StdErr                  : POutBuf;
 
         { Entry point }
-        EntryPoint  : TProcessEntryPoint;
+        EntryPoint              : TProcessEntryPoint;
 
         { Context switch state }
-        SavedESP    : uint32;
-        StackBase   : void;
-        StackTop    : uint32;
+        SavedESP                : uint32;
+        StackBase               : void;
+        StackTop                : uint32;
 
         { Scheduling }
-        Priority    : uint8;
-        Quantum     : uint16;
-        TicksUsed   : uint16;
-        CpuTicks    : uint32; { Total PIT ticks charged to this process }
+        Priority                : uint8;
+        Quantum                 : uint16;
+        TicksUsed               : uint16;
+        CpuTicks                : uint32; { Total PIT ticks charged to this process }
 
         { System messages }
-        PendingMsg  : TProcessSysMsg;
-        MsgData     : void;
+        PendingMsg              : TProcessSysMsg;
+        MsgData                 : void;
 
         { Resource bindings (PDList of TResourceBinding) }
-        Resources   : void;
+        Resources               : void;
 
         { Per-process file descriptor table (PFDTable from driver.storage.fdtable.pas) }
-        FDTable     : void;
+        FDTable                 : void;
         PendingStorageTransfers : uint32;
         { A pending process callback resumes on its own stack after IRQ return. }
-        AwaitingChange : Boolean;
-        IOCompletion : TProcessEntryPoint;
-        IOHead, IOTail : pointer;
-        PendingIORequests : uint32;
-        ResumeCallback : TProcessEntryPoint;
-        CallbackStack : void;
-        WatchQueue : void;
-        CallbackReturnESP : uint32;
+        AwaitingChange          : Boolean;
+        IOHead, IOTail          : pointer;
+        PendingIORequests       : uint32;
+        ResumeCallback          : TProcessEntryPoint;
+        CallbackStack           : void;
+        WatchQueue              : void;
+        CallbackReturnESP       : uint32;
 
         { Per-process working directory — heap-allocated, defaults to '/' }
-        Cwd         : pchar;
+        Cwd                     : pchar;
 
         { User-defined state }
-        Local       : void;
+        Local                   : void;
     end;
 
 implementation

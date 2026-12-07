@@ -17,53 +17,62 @@ unit svc.vfs;
 
 interface
 
-uses proc.types, driver.storage.types;
+uses
+    proc.types,
+    driver.storage.types;
 
 type
     PVFSRequest = ^TVFSRequest;
     TVFSRequest = record
-        Next : PVFSRequest;
-        Owner : PProcessContext;
-        Run : function(request : PVFSRequest) : TError;
-        Finish : procedure(request : PVFSRequest; deliver : boolean);
-        Status : TError;
+        Next     : PVFSRequest;
+        Owner    : PProcessContext;
+        Run      : function(request : PVFSRequest) : TError;
+        Finish   : procedure(request : PVFSRequest; deliver : boolean);
+        Status   : TError;
         ErrorOut : PError;
         Callback : TIOCallback;
-        Data : pointer;
+        Data     : pointer;
     end;
 
 { The request is the first field of its operation record. On success the
   service owns that allocation through delivery or process teardown. }
-function QueueIO(request : PVFSRequest) : TError;
+function QueueIO(request : PVFSRequest): TError;
+{ Called with interrupts disabled after making owner work deliverable. }
+procedure ScheduleVFSCallback(owner : PProcessContext);
 procedure DiscardIOCompletions(owner : PProcessContext);
 
 implementation
 
-uses proc.mgr, arch.x86.util, memory.heap, boot.mgr;
+uses
+    proc.mgr,
+    driver.storage.vfs.watch,
+    arch.x86.util,
+    memory.heap,
+    boot.mgr;
 
-var worker : PProcessContext;
+var
+    worker     : PProcessContext;
     head, tail : PVFSRequest;
     workerIdle : boolean;
 
-function PopCompletion(owner : PProcessContext) : PVFSRequest;
-var flags : uint32;
+{ Caller holds the interrupt guard for the completion queue. }
+function PopCompletion(owner : PProcessContext): PVFSRequest;
+var
     job : PVFSRequest;
+
 begin
-    flags := SaveAndDisableInterrupts;
     job := PVFSRequest(owner^.IOHead);
     if job <> nil then owner^.IOHead := job^.Next;
-    if owner^.IOHead = nil then begin
-        owner^.IOTail := nil;
-        owner^.IOCompletion := nil;
-    end;
-    RestoreInterrupts(flags);
+    if owner^.IOHead = nil then owner^.IOTail := nil;
     PopCompletion := job;
 end;
 
 procedure FinishRequest(job : PVFSRequest; deliver : boolean);
-var callback : TIOCallback;
-    data : pointer;
-    status : TError;
+var
+    callback : TIOCallback;
+    data     : pointer;
+    status   : TError;
+
 begin
     status := job^.Status;
     callback := job^.Callback;
@@ -75,26 +84,47 @@ begin
 end;
 
 procedure DiscardIOCompletions(owner : PProcessContext);
-var job : PVFSRequest;
+var
+    job   : PVFSRequest;
+    flags : uint32;
+
 begin
     repeat
+        flags := SaveAndDisableInterrupts;
         job := PopCompletion(owner);
+        RestoreInterrupts(flags);
         if job = nil then exit;
         FinishRequest(job, false);
     until false;
 end;
 
-procedure DeliverIO(owner : PProcessContext);
-var job : PVFSRequest;
+procedure DispatchVFSCallback(owner : PProcessContext);
+var
+    job   : PVFSRequest;
+    flags : uint32;
+
 begin
+    flags := SaveAndDisableInterrupts;
     job := PopCompletion(owner);
-    if job <> nil then FinishRequest(job, true);
+    if (job = nil) or ((owner^.IOHead = nil) and not WatchCallbackPending(owner)) then
+        owner^.ResumeCallback := nil;
+    RestoreInterrupts(flags);
+    if job <> nil then FinishRequest(job, true)
+    else if owner^.WatchQueue <> nil then DispatchWatch(owner);
+end;
+
+procedure ScheduleVFSCallback(owner : PProcessContext);
+begin
+    owner^.ResumeCallback := @DispatchVFSCallback;
+    WakeForCallback(owner);
 end;
 
 procedure ServiceLoop(self : PProcessContext);
-var flags : uint32;
-    job : PVFSRequest;
+var
+    flags : uint32;
+    job   : PVFSRequest;
     owner : PProcessContext;
+
 begin
     while true do begin
         flags := SaveAndDisableInterrupts;
@@ -119,9 +149,8 @@ begin
         if owner^.IOTail = nil then owner^.IOHead := job
         else PVFSRequest(owner^.IOTail)^.Next := job;
         owner^.IOTail := job;
-        owner^.IOCompletion := @DeliverIO;
         dec(owner^.PendingIORequests);
-        WakeForCallback(owner);
+        ScheduleVFSCallback(owner);
         RestoreInterrupts(flags);
     end;
 end;
@@ -131,9 +160,11 @@ begin
     worker := proc.mgr.create('vfs.io', @ServiceLoop, nil, 1);
 end;
 
-function QueueIO(request : PVFSRequest) : TError;
-var owner : PProcessContext;
+function QueueIO(request : PVFSRequest): TError;
+var
+    owner : PProcessContext;
     flags : uint32;
+
 begin
     owner := CurrentProcess;
     if (worker = nil) or (owner = nil) then exit(eDeviceNotReady);

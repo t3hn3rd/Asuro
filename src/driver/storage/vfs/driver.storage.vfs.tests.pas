@@ -22,23 +22,42 @@ procedure TestScheduledCallbacks;
 
 implementation
 
-uses driver.storage.vfs.types, driver.storage.vfs.cache, driver.storage.vfs.waitqueue, arch.x86.util, driver.storage.fdtable, driver.storage.vfs.namespace, driver.storage.vfs.files,
-    driver.storage.vfs.directory, driver.storage.vfs.watch, driver.storage.vfs,
-    driver.storage.types, driver.storage.vol.mgr, memory.heap, core.ds.hashmap, core.ds.lists,
-    core.util, core.strings, proc.types, proc.mgr, test.harness;
+uses
+    driver.storage.vfs.types,
+    driver.storage.vfs.cache,
+    driver.storage.vfs.waitqueue,
+    arch.x86.util,
+    driver.storage.fdtable,
+    driver.storage.vfs.namespace,
+    driver.storage.vfs.files,
+    driver.storage.vfs.directory,
+    driver.storage.vfs.watch,
+    driver.storage.vfs,
+    driver.storage.types,
+    driver.storage.vol.mgr,
+    memory.heap,
+    core.ds.hashmap,
+    core.ds.lists,
+    core.util,
+    core.strings,
+    proc.types,
+    proc.mgr,
+    test.harness;
 
 type
     POwnerProbe = ^TOwnerProbe;
     TOwnerProbe = record
-        Process : PProcessContext;
+        Process                                       : PProcessContext;
         Registered, Delivered, Rescans, Renames, Done : uint32;
-        Handle : TWatchHandle;
-        Hold, Entered, Finished, SelfClose : uint32;
-        CorrectOwner : Boolean;
+        Handle                                        : TWatchHandle;
+        Hold, Entered, Finished, SelfClose            : uint32;
+        CorrectOwner                                  : Boolean;
     end;
 
 procedure ownerCallback(event : TVFSWatchEvent; path, previousPath : pchar; callbackData : pointer);
-var probe : POwnerProbe;
+var
+    probe : POwnerProbe;
+
 begin
     probe := POwnerProbe(callbackData);
     if probe^.SelfClose <> 0 then begin
@@ -57,7 +76,7 @@ begin
     end;
     if event = weRenamed then begin
         if stringEquals(previousPath, '/vfs_callback_test/old') and
-           stringEquals(path, '/vfs_callback_test/new') then inc(probe^.Renames);
+            stringEquals(path, '/vfs_callback_test/new') then inc(probe^.Renames);
         exit;
     end;
     probe^.CorrectOwner := (CurrentProcess = probe^.Process) and
@@ -67,8 +86,10 @@ begin
 end;
 
 procedure watchOwner(ctx : PProcessContext);
-var probe : POwnerProbe;
+var
+    probe  : POwnerProbe;
     handle : TWatchHandle;
+
 begin
     probe := POwnerProbe(ctx^.Local);
     probe^.Process := ctx;
@@ -80,8 +101,10 @@ begin
     probe^.Done := 2;
 end;
 
-function WaitForValue(value : PUInt32; expected : uint32) : Boolean;
-var passes : uint32;
+function WaitForValue(value : PUInt32; expected : uint32): Boolean;
+var
+    passes : uint32;
+
 begin
     for passes := 1 to 256 do begin
         if value^ = expected then exit(true);
@@ -91,7 +114,9 @@ begin
 end;
 
 procedure releaseHeldCallback(ctx : PProcessContext);
-var probe : POwnerProbe;
+var
+    probe : POwnerProbe;
+
 begin
     probe := POwnerProbe(ctx^.Local);
     proc_yield;
@@ -101,20 +126,21 @@ end;
 type
     POpenProbe = ^TOpenProbe;
     TOpenProbe = record
-        Owner, Worker : PProcessContext;
+        Owner, Worker                      : PProcessContext;
         Entered, Release, Completed, Calls : uint32;
-        FailedHandle : TFileHandle;
-        Failed : uint32;
-        Handle : TFileHandle;
-        Error : TError;
-        Closed, DeliveredBeforeSignal : boolean;
-        Revision, Listings : uint32;
-        ServiceCalls, OwnerCompletions : uint32;
+        FailedHandle                       : TFileHandle;
+        Failed                             : uint32;
+        Handle                             : TFileHandle;
+        Error                              : TError;
+        Closed, DeliveredBeforeSignal      : boolean;
+        Revision, Listings                 : uint32;
+        ServiceCalls, OwnerCompletions     : uint32;
     end;
 
-function HeldOpen(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean;
-                  var size : uint32) : pointer;
-var probe : POpenProbe;
+function HeldOpen(volume : PStorage_Volume; directory, name : pchar; allowCreate : boolean; var size : uint32): pointer;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(volume^.fsPrivate);
     if stringEquals(name, 'signal') then exit(probe);
@@ -128,7 +154,9 @@ begin
 end;
 
 procedure OpenDelivered(status : TError; data : pointer);
-var probe : POpenProbe;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(data);
     probe^.Closed := (CurrentProcess = probe^.Owner) and (status = eNone) and
@@ -137,15 +165,19 @@ begin
 end;
 
 procedure FailedOpenDelivered(status : TError; data : pointer);
-var probe : POpenProbe;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(data);
     if (status = eFileDoesNotExist) and (probe^.FailedHandle = 0) and
-       (CurrentProcess = probe^.Owner) and (probe^.Completed = 1) then inc(probe^.Failed);
+        (CurrentProcess = probe^.Owner) and (probe^.Completed = 1) then inc(probe^.Failed);
 end;
 
-function HeldFileSize(volume : PStorage_Volume; directory, name : pchar) : uint32;
-var probe : POpenProbe;
+function HeldFileSize(volume : PStorage_Volume; directory, name : pchar): uint32;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(volume^.fsPrivate);
     probe^.Worker := CurrentProcess;
@@ -155,8 +187,10 @@ begin
 end;
 
 procedure SizeOpenDelivered(status : TError; data : pointer);
-var probe : POpenProbe;
-    size : uint32;
+var
+    probe : POpenProbe;
+    size  : uint32;
+
 begin
     probe := POpenProbe(data);
     probe^.Closed := (status = eNone) and (CurrentProcess = probe^.Owner) and
@@ -165,8 +199,7 @@ begin
     inc(probe^.Completed);
 end;
 
-function OpenSignalQuery(volume : PStorage_Volume; directory : boolean; data : pointer; scope : TChangeScope;
-                         var source : pointer; var revision : uint64; var readable : boolean) : TError;
+function OpenSignalQuery(volume : PStorage_Volume; directory : boolean; data : pointer; scope : TChangeScope; var source : pointer; var revision : uint64; var readable : boolean): TError;
 begin
     source := data;
     revision := POpenProbe(data)^.Revision;
@@ -175,7 +208,9 @@ begin
 end;
 
 procedure SignalAfterOpen(ctx : PProcessContext);
-var probe : POpenProbe;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(ctx^.Local);
     while not probe^.Owner^.AwaitingChange do proc_yield;
@@ -185,10 +220,12 @@ begin
     NotifyChange(probe);
 end;
 
-function RetryListing(volume : PStorage_Volume; path : pchar; status : puint32) : PLinkedListBase;
-var probe : POpenProbe;
-    list : PLinkedListBase;
+function RetryListing(volume : PStorage_Volume; path : pchar; status : puint32): PLinkedListBase;
+var
+    probe : POpenProbe;
+    list  : PLinkedListBase;
     entry : PDirectory_Entry;
+
 begin
     probe := POpenProbe(volume^.fsPrivate);
     inc(probe^.Listings);
@@ -201,10 +238,12 @@ begin
     RetryListing := list;
 end;
 
-function ListingDuringMutation(volume : PStorage_Volume; path : pchar; status : puint32) : PLinkedListBase;
-var probe : POpenProbe;
-    list : PLinkedListBase;
+function ListingDuringMutation(volume : PStorage_Volume; path : pchar; status : puint32): PLinkedListBase;
+var
+    probe : POpenProbe;
+    list  : PLinkedListBase;
     entry : PDirectory_Entry;
+
 begin
     probe := POpenProbe(volume^.fsPrivate);
     inc(probe^.Listings);
@@ -219,8 +258,10 @@ begin
     ListingDuringMutation := list;
 end;
 
-function ServiceListing(volume : PStorage_Volume; path : pchar; status : puint32) : PLinkedListBase;
-var probe : POpenProbe;
+function ServiceListing(volume : PStorage_Volume; path : pchar; status : puint32): PLinkedListBase;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(volume^.fsPrivate);
     if CurrentProcess = probe^.Worker then inc(probe^.ServiceCalls);
@@ -229,16 +270,19 @@ begin
 end;
 
 procedure ServiceDelete(volume : PStorage_Volume; name : pchar; status : puint32);
-var probe : POpenProbe;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(volume^.fsPrivate);
     if CurrentProcess = probe^.Worker then inc(probe^.ServiceCalls);
     status^ := ord(eReadOnly);
 end;
 
-function ServiceTransfer(volume : PStorage_Volume; directory, name : pchar;
-    offset : uint32; buffer : puint32; count : uint32; ctx : pointer) : uint32;
-var probe : POpenProbe;
+function ServiceTransfer(volume : PStorage_Volume; directory, name : pchar; offset : uint32; buffer : puint32; count : uint32; ctx : pointer): uint32;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(ctx);
     if CurrentProcess = probe^.Worker then inc(probe^.ServiceCalls);
@@ -246,7 +290,9 @@ begin
 end;
 
 procedure ServiceCompleted(status : TError; data : pointer);
-var probe : POpenProbe;
+var
+    probe : POpenProbe;
+
 begin
     probe := POpenProbe(data);
     if (CurrentProcess = probe^.Owner) and (status in [eNone, eReadOnly]) then
@@ -254,10 +300,12 @@ begin
 end;
 
 procedure TestSharedService(context : PTestContext; volume : PStorage_Volume; var probe : TOpenProbe);
-var handle : TFileHandle;
-    listing : PHashMap;
-    status : TError;
+var
+    handle                     : TFileHandle;
+    listing                    : PHashMap;
+    status                     : TError;
     buffer, written, bytesRead : uint32;
+
 begin
     volume^.filesystem^.readDirCallback := @ServiceListing;
     volume^.filesystem^.deleteFileCallback := @ServiceDelete;
@@ -280,12 +328,14 @@ begin
 end;
 
 procedure TestDiskOpen(context : PTestContext);
-var volume : PStorage_Volume;
-    fs : PFilesystem;
-    probe : TOpenProbe;
-    signal : TFileHandle;
+var
+    volume   : PStorage_Volume;
+    fs       : PFilesystem;
+    probe    : TOpenProbe;
+    signal   : TFileHandle;
     revision : uint64;
-    listing : PHashMap;
+    listing  : PHashMap;
+
 begin
     volume := PStorage_Volume(kalloc(sizeof(TStorage_Volume)));
     fs := PFilesystem(kalloc(sizeof(TFilesystem)));
@@ -373,32 +423,30 @@ type
     end;
     PMixedReader = ^TMixedReader;
     TMixedReader = record
-        FileHandle : TFileHandle;
-        Stage : uint32;
-        Error : TError;
+        FileHandle        : TFileHandle;
+        Stage             : uint32;
+        Error             : TError;
         Index, FirstIndex : sint32;
-        StaleStatus : TError;
-        Revision : uint64;
-        Bytes : uint32;
+        StaleStatus       : TError;
+        Revision          : uint64;
+        Bytes             : uint32;
     end;
 
-function MixedOpen(volume : PStorage_Volume; directory, name : pchar; createFile : boolean;
-                   var size : uint32) : pointer;
+function MixedOpen(volume : PStorage_Volume; directory, name : pchar; createFile : boolean; var size : uint32): pointer;
 begin
     inc(PMixedProbe(volume^.fsPrivate)^.Opens);
     size := 0;
     MixedOpen := volume^.fsPrivate;
 end;
 
-function MixedDirectory(volume : PStorage_Volume; path : pchar; var data : pointer) : TError;
+function MixedDirectory(volume : PStorage_Volume; path : pchar; var data : pointer): TError;
 begin
     inc(PMixedProbe(volume^.fsPrivate)^.DirOpens);
     data := volume;
     MixedDirectory := eNone;
 end;
 
-function MixedQuery(volume : PStorage_Volume; directory : boolean; data : pointer; scope : TChangeScope;
-                    var source : pointer; var revision : uint64; var readable : boolean) : TError;
+function MixedQuery(volume : PStorage_Volume; directory : boolean; data : pointer; scope : TChangeScope; var source : pointer; var revision : uint64; var readable : boolean): TError;
 begin
     readable := false;
     source := data;
@@ -413,14 +461,13 @@ begin
     MixedQuery := eNone;
 end;
 
-function MixedSize(volume : PStorage_Volume; directory, name : pchar) : uint32;
+function MixedSize(volume : PStorage_Volume; directory, name : pchar): uint32;
 begin
     inc(PMixedProbe(volume^.fsPrivate)^.SizeCalls);
     MixedSize := 1;
 end;
 
-function MixedRead(volume : PStorage_Volume; directory, name : pchar; offset : uint32;
-                   buffer : puint32; count : uint32; data : pointer) : uint32;
+function MixedRead(volume : PStorage_Volume; directory, name : pchar; offset : uint32; buffer : puint32; count : uint32; data : pointer): uint32;
 begin
     if (data <> volume^.fsPrivate) or (count = 0) then exit(0);
     inc(PMixedProbe(data)^.Reads);
@@ -429,10 +476,12 @@ begin
 end;
 
 procedure MixedReader(ctx : PProcessContext);
-var reader : PMixedReader;
-    entries : array[0..1] of TChangeWatch;
-    watch : TWatchHandle;
+var
+    reader               : PMixedReader;
+    entries              : array[0..1] of TChangeWatch;
+    watch                : TWatchHandle;
     round, buffer, bytes : uint32;
+
 begin
     reader := PMixedReader(ctx^.Local);
     memset(uint32(@entries), 0, sizeof(entries));
@@ -456,8 +505,10 @@ begin
     reader^.Stage := 3;
 end;
 
-function WaitUntilParked(reader : PMixedReader; owner : PProcessContext; stage : uint32) : boolean;
-var i : uint32;
+function WaitUntilParked(reader : PMixedReader; owner : PProcessContext; stage : uint32): boolean;
+var
+    i : uint32;
+
 begin
     for i := 1 to 256 do begin
         if (reader^.Stage = stage) and (owner^.State = psAwaiting) then exit(true);
@@ -467,9 +518,11 @@ begin
 end;
 
 procedure DirectoryWaiter(ctx : PProcessContext);
-var reader : PMixedReader;
-    watch : TWatchHandle;
+var
+    reader  : PMixedReader;
+    watch   : TWatchHandle;
     entries : array[0..0] of TChangeWatch;
+
 begin
     reader := PMixedReader(ctx^.Local);
     entries[0].Scope := csSubtree;
@@ -488,31 +541,35 @@ begin
 end;
 
 procedure TestDirectoryCancellation(context : PTestContext; volume : PStorage_Volume);
-var reader : TMixedReader;
-    owner : PProcessContext;
-    pass : uint32;
+var
+    reader : TMixedReader;
+    owner  : PProcessContext;
+    pass   : uint32;
+
 begin
     for pass := 1 to 2 do begin
-        memset(uint32(@reader),0,sizeof(reader));
+        memset(uint32(@reader), 0, sizeof(reader));
         owner := proc.mgr.create('directory-wait-test', @DirectoryWaiter, void(@reader), 1);
-        test.harness.Assert(context,WaitUntilParked(@reader,owner,1),'directory waiter is parked before invalidation');
+        test.harness.Assert(context, WaitUntilParked(@reader, owner, 1), 'directory waiter is parked before invalidation');
         if pass = 1 then
-            test.harness.Assert(context,DeleteItem('/vfs_ipc_test/item', itDirectory,nil)=eNone,'remove observed directory')
+            test.harness.Assert(context, DeleteItem('/vfs_ipc_test/item', itDirectory, nil)=eNone, 'remove observed directory')
         else
-            test.harness.Assert(context,InvalidateMountedVolume(volume,'/vfs_ipc_test'),'detach observed mount');
-        test.harness.Assert(context,WaitForValue(@reader.Stage,3) and (reader.Error=eIOCancelled) and
+            test.harness.Assert(context, InvalidateMountedVolume(volume, '/vfs_ipc_test'), 'detach observed mount');
+        test.harness.Assert(context, WaitForValue(@reader.Stage, 3) and (reader.Error=eIOCancelled) and
             (reader.Index=0) and (reader.StaleStatus=eInvalidHandle),
             'directory invalidation cancels the parked wait and retires its handle');
     end;
 end;
 
 procedure TestMixedIPC(context : PTestContext);
-var volume : PStorage_Volume;
-    fs : PFilesystem;
-    probe : TMixedProbe;
+var
+    volume  : PStorage_Volume;
+    fs      : PFilesystem;
+    probe   : TMixedProbe;
     readers : array[0..1] of TMixedReader;
-    owners : array[0..1] of PProcessContext;
-    i : uint32;
+    owners  : array[0..1] of PProcessContext;
+    i       : uint32;
+
 begin
     volume := PStorage_Volume(kalloc(sizeof(TStorage_Volume)));
     fs := PFilesystem(kalloc(sizeof(TFilesystem)));
@@ -547,22 +604,61 @@ begin
     test.harness.Assert(context, (probe.Opens = 2) and (probe.DirOpens = 2) and (probe.SizeCalls = 0)
         and (probe.Queries >= 4) and (probe.Reads = 3), 'repeated IPC waits and reads reuse their open contexts');
     fs^.deleteDirCallback := @RemoveTestDirectory;
-    TestDirectoryCancellation(context,volume);
+    TestDirectoryCancellation(context, volume);
     kfree(void(fs));
     kfree(void(volume));
 end;
 
+procedure CountPriorityIO(status : TError; data : pointer);
+begin
+    if status = eNone then inc(PUInt32(data)^);
+end;
+
+procedure RecordPriorityWatch(event : TVFSWatchEvent; path, previousPath : pchar; data : pointer);
+begin
+    { A value of 21 requires both completions to have run first. }
+    PUInt32(data)^ := PUInt32(data)^ * 10 + 1;
+end;
+
+procedure TestCallbackPriority(context : PTestContext);
+var
+    handle        : TWatchHandle;
+    first, second : PHashMap;
+    sequence      : uint32;
+
+begin
+    sequence := 0;
+    handle := WatchDirectory('/vfs_callback_test', @RecordPriorityWatch, @sequence);
+    test.harness.Assert(context, handle <> 0, 'register priority test watch');
+    if handle = 0 then exit;
+    inc(CurrentProcess^.PendingStorageTransfers);
+    Publish(weCreated, '/vfs_callback_test/entry', nil, nil);
+    GetDirectoryListingAsync('/vfs_callback_test', @first, @CountPriorityIO, @sequence);
+    GetDirectoryListingAsync('/vfs_callback_test', @second, @CountPriorityIO, @sequence);
+    test.harness.Assert(context, WaitForValue(@CurrentProcess^.PendingIORequests, 0) and
+        (sequence = 0), 'pending transfer holds queued completions and watch');
+    dec(CurrentProcess^.PendingStorageTransfers);
+    test.harness.Assert(context, WaitForValue(@sequence, 21) and (first <> nil) and (second <> nil),
+        'both completions run before an earlier watch notification');
+    UnwatchDirectory(handle);
+    FreeDirectoryListing(first);
+    FreeDirectoryListing(second);
+end;
+
 procedure TestScheduledCallbacks;
-var context : TTestContext;
-    probes : array[0..1] of TOwnerProbe;
-    owners : array[0..1] of PProcessContext;
-    i : uint32;
+var
+    context : TTestContext;
+    probes  : array[0..1] of TOwnerProbe;
+    owners  : array[0..1] of PProcessContext;
+    i       : uint32;
+
 begin
     test.harness.Start(@context, 'driver.storage.vfs.scheduled');
     TestDiskOpen(@context);
     TestMixedIPC(@context);
     memset(uint32(@probes), 0, SizeOf(probes));
     newVirtualDirectory('/vfs_callback_test');
+    TestCallbackPriority(@context);
     for i := 0 to 1 do begin
         owners[i] := proc.mgr.create('watch-test', @watchOwner, void(@probes[i]), 1);
         test.harness.Assert(@context, (owners[i] <> nil) and WaitForValue(@probes[i].Registered, 1),
@@ -620,13 +716,15 @@ type
     PDeleteTest = ^TDeleteTest;
     TDeleteTest = record
         Files, Directories, Completions : uint32;
-        ExpectedPath : pchar;
-        ResultCode, CompletedError : TError;
-        PathMatches : boolean;
+        ExpectedPath                    : pchar;
+        ResultCode, CompletedError      : TError;
+        PathMatches                     : boolean;
     end;
 
 procedure UTestDeleteFile(vol : PStorage_Volume; path : pchar; status : puint32);
-var state : PDeleteTest;
+var
+    state : PDeleteTest;
+
 begin
     state := PDeleteTest(vol^.fsPrivate);
     inc(state^.Files);
@@ -650,12 +748,14 @@ end;
 type
     PCloseProbe = ^TCloseProbe;
     TCloseProbe = record
-        Table : PFDTable;
+        Table                                       : PFDTable;
         Hidden, RejectedIO, Reserved, RejectedClose : Boolean;
     end;
 
 procedure TestProviderClose(data : Pointer);
-var probe : PCloseProbe;
+var
+    probe : PCloseProbe;
+
 begin
     probe := PCloseProbe(data);
     probe^.Hidden := fd_get(probe^.Table, 1) = nil;
@@ -664,9 +764,7 @@ begin
     probe^.RejectedClose := not fd_close(probe^.Table, 1);
 end;
 
-function TestDirectoryRevision(volume : PStorage_Volume; directory : Boolean; data : Pointer;
-                               scope : TChangeScope; var source : Pointer; var revision : uint64;
-                               var readable : Boolean) : TError;
+function TestDirectoryRevision(volume : PStorage_Volume; directory : Boolean; data : Pointer; scope : TChangeScope; var source : Pointer; var revision : uint64; var readable : Boolean): TError;
 begin
     if not directory or (scope <> csSubtree) then exit(eNotSupported);
     source := volume;
@@ -676,8 +774,10 @@ begin
 end;
 
 procedure TestCacheReader(context : PTestContext; map : PHashMap);
-var reader : PDirCacheEntry;
-    copy : PHashMap;
+var
+    reader : PDirCacheEntry;
+    copy   : PHashMap;
+
 begin
     DirCache_Store(nil, '/pinned', map, DirCache_Generation);
     reader := AcquireCacheEntry(nil, '/pinned');
@@ -697,10 +797,11 @@ end;
 
 procedure TestWaitQueue(context : PTestContext);
 var
-    queueWait, timedWait : TChangeWait;
-    queueProcess, timedProcess : TProcessContext;
-    flags : uint32;
+    queueWait, timedWait                                 : TChangeWait;
+    queueProcess, timedProcess                           : TProcessContext;
+    flags                                                : uint32;
     wokeQueue, waitedUntilDeadline, wokeTimed, cancelled : Boolean;
+
 begin
     memset(uint32(@queueWait), 0, SizeOf(queueWait));
     memset(uint32(@timedWait), 0, SizeOf(timedWait));
@@ -739,14 +840,15 @@ end;
 procedure TestChangeWaits(context : PTestContext);
 var
     handle, replacement : TWatchHandle;
-    revision : uint64;
-    watches : array[0..1] of TChangeWatch;
-    selected : sint32;
-    error : TError;
-    volume : TStorage_Volume;
-    filesystem : TFilesystem;
-    owner, other : PFDTable;
-    probe : TCloseProbe;
+    revision            : uint64;
+    watches             : array[0..1] of TChangeWatch;
+    selected            : sint32;
+    error               : TError;
+    volume              : TStorage_Volume;
+    filesystem          : TFilesystem;
+    owner, other        : PFDTable;
+    probe               : TCloseProbe;
+
 begin
     TestWaitQueue(context);
     error := WatchDirectory('/dev', csChildren, handle, revision);
@@ -795,18 +897,19 @@ begin
     end;
 end;
 
-procedure PartialTransfer(volume : PStorage_Volume; directory, name : pchar; offset : uint32;
-    buffer : puint32; count : uint32; ctx : pointer; transferred : puint32; callback : TIOCallback; data : pointer);
+procedure PartialTransfer(volume : PStorage_Volume; directory, name : pchar; offset : uint32; buffer : puint32; count : uint32; ctx : pointer; transferred : puint32; callback : TIOCallback; data : pointer);
 begin
     transferred^ := count div 2;
     callback(eIOError, data);
 end;
 
 procedure TestPartialTransfers(context : PTestContext; fs : PFilesystem);
-var handle : TFileHandle;
-    status : TError;
+var
+    handle        : TFileHandle;
+    status        : TError;
     bytes, buffer : uint32;
-    result : TDeleteTest;
+    result        : TDeleteTest;
+
 begin
     fs^.readOffsetAsyncCallback := @PartialTransfer;
     fs^.writeOffsetAsyncCallback := @PartialTransfer;
@@ -831,31 +934,31 @@ end;
 
 procedure UnitTest;
 var
-    mountVolA, mountVolB : PStorage_Volume;
-    mountFS : PFilesystem;
-    mountDevice : PStorage_Device;
-    deleteState : TDeleteTest;
-    context : TTestContext;
-    result         : TIsPathValid;
-    errCode        : TError;
-    absPath        : pchar;
-    map            : PHashMap;
-    map2           : PHashMap;
-    obj            : PVFSItem;
-    watchId        : uint32;
-    watchFired     : uint32;
-    watchEvt       : TVFSWatchEvent;
-    i              : uint32;
-    tmpKey         : pchar;
-    devHandle      : TFileHandle;
-    devErr         : TError;
-    devBuf         : puint8;
-    devRead        : uint32;
-    devBytesRead   : uint32;
-    devCallbackOk  : boolean;
-    aliasFile, originalFile : TFileHandle;
+    mountVolA, mountVolB      : PStorage_Volume;
+    mountFS                   : PFilesystem;
+    mountDevice               : PStorage_Device;
+    deleteState               : TDeleteTest;
+    context                   : TTestContext;
+    result                    : TIsPathValid;
+    errCode                   : TError;
+    absPath                   : pchar;
+    map                       : PHashMap;
+    map2                      : PHashMap;
+    obj                       : PVFSItem;
+    watchId                   : uint32;
+    watchFired                : uint32;
+    watchEvt                  : TVFSWatchEvent;
+    i                         : uint32;
+    tmpKey                    : pchar;
+    devHandle                 : TFileHandle;
+    devErr                    : TError;
+    devBuf                    : puint8;
+    devRead                   : uint32;
+    devBytesRead              : uint32;
+    devCallbackOk             : boolean;
+    aliasFile, originalFile   : TFileHandle;
     aliasWatch, originalWatch : TWatchHandle;
-    devOps         : TVFSDeviceOps;
+    devOps                    : TVFSDeviceOps;
 
 begin
     test.harness.Start(@context, 'driver.storage.vfs');
@@ -865,32 +968,38 @@ begin
     mountVolB := PStorage_Volume(kalloc(sizeof(TStorage_Volume)));
     mountFS := PFilesystem(kalloc(sizeof(TFilesystem)));
     mountFS^.sName := 'MOUNTTEST';
-    mountVolA^.filesystem := mountFS; mountVolB^.filesystem := mountFS;
+    mountVolA^.filesystem := mountFS;
+    mountVolB^.filesystem := mountFS;
     test.harness.Assert(@context, not VolumeCanDispatch(mountVolA), 'A volume with a missing device requires explicit opt-in');
     mountVolA^.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
     test.harness.Assert(@context, VolumeCanDispatch(mountVolA), 'An intentionally device-less volume can dispatch');
     mountVolA^.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS or STORAGE_VOLUME_FLAG_REMOVED;
     test.harness.Assert(@context, not VolumeCanDispatch(mountVolA), 'A removed device-less volume cannot dispatch');
     mountVolA^.lifecycleFlags := 0;
-    mountVolA^.id := $FFFFFFFE; mountVolB^.id := $FFFFFFFD;
+    mountVolA^.id := $FFFFFFFE;
+    mountVolB^.id := $FFFFFFFD;
     tmpKey := defaultVolumeName(mountVolA);
-    test.harness.Assert(@context, stringEquals(tmpKey,'vol4294967294'),'unlabelled default mount name'); kfree(void(tmpKey));
-    memcpy(uint32(pchar('MY DATA')),uint32(@mountVolA^.labelText[0]),8);
+    test.harness.Assert(@context, stringEquals(tmpKey, 'vol4294967294'), 'unlabelled default mount name');
+    kfree(void(tmpKey));
+    memcpy(uint32(pchar('MY DATA')), uint32(@mountVolA^.labelText[0]), 8);
     tmpKey := defaultVolumeName(mountVolA);
-    test.harness.Assert(@context, stringEquals(tmpKey,'MY DATA'),'label spaces preserved'); kfree(void(tmpKey));
-    memset(uint32(@mountVolA^.labelText[0]),0,sizeof(mountVolA^.labelText));
-    memcpy(uint32(pchar('A/B')),uint32(@mountVolA^.labelText[0]),4);
+    test.harness.Assert(@context, stringEquals(tmpKey, 'MY DATA'), 'label spaces preserved');
+    kfree(void(tmpKey));
+    memset(uint32(@mountVolA^.labelText[0]), 0, sizeof(mountVolA^.labelText));
+    memcpy(uint32(pchar('A/B')), uint32(@mountVolA^.labelText[0]), 4);
     tmpKey := defaultVolumeName(mountVolA);
-    test.harness.Assert(@context, stringEquals(tmpKey,'A_B'),'label cannot create nested mount paths'); kfree(void(tmpKey));
-    memset(uint32(@mountVolA^.labelText[0]),0,sizeof(mountVolA^.labelText));
-    memcpy(uint32(pchar('..')),uint32(@mountVolA^.labelText[0]),3);
+    test.harness.Assert(@context, stringEquals(tmpKey, 'A_B'), 'label cannot create nested mount paths');
+    kfree(void(tmpKey));
+    memset(uint32(@mountVolA^.labelText[0]), 0, sizeof(mountVolA^.labelText));
+    memcpy(uint32(pchar('..')), uint32(@mountVolA^.labelText[0]), 3);
     tmpKey := defaultVolumeName(mountVolA);
-    test.harness.Assert(@context, stringEquals(tmpKey,'vol4294967294'),'dot-dot label falls back safely'); kfree(void(tmpKey));
-    memcpy(uint32(pchar('__MOUNT_TEST__')),uint32(@mountVolA^.labelText[0]),15);
+    test.harness.Assert(@context, stringEquals(tmpKey, 'vol4294967294'), 'dot-dot label falls back safely');
+    kfree(void(tmpKey));
+    memcpy(uint32(pchar('__MOUNT_TEST__')), uint32(@mountVolA^.labelText[0]), 15);
     mountVolB^.labelText := mountVolA^.labelText;
-    test.harness.Assert(@context, mountDefaultVolume(mountVolA) = eNone,'label mount succeeds');
+    test.harness.Assert(@context, mountDefaultVolume(mountVolA) = eNone, 'label mount succeeds');
     obj := GetItemFromPath('/disk/__MOUNT_TEST__');
-    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolA)),'label mount points to correct volume');
+    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolA)), 'label mount points to correct volume');
     { Exercise shared deletion against a memory-only filesystem. }
     mountDevice := PStorage_Device(kalloc(sizeof(TStorage_Device)));
     memset(uint32(mountDevice), 0, sizeof(TStorage_Device));
@@ -935,37 +1044,40 @@ begin
     mountVolA^.fsPrivate := nil;
     mountVolA^.device := nil;
     kfree(void(mountDevice));
-    test.harness.Assert(@context, mountDefaultVolume(mountVolB) = eNone,'duplicate labels both mount');
+    test.harness.Assert(@context, mountDefaultVolume(mountVolB) = eNone, 'duplicate labels both mount');
     obj := GetItemFromPath('/disk/__MOUNT_TEST__-vol4294967293');
-    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolB)),'duplicate label gets ID suffix');
-    test.harness.Assert(@context, mountDefaultVolume(mountVolB) = eNone,'duplicate mount is idempotent');
-    test.harness.Assert(@context, InvalidateVolume(mountVolA),'remove old label mount');
-    memset(uint32(@mountVolA^.labelText[0]),0,sizeof(mountVolA^.labelText));
-    memcpy(uint32(pchar('__RENAMED_TEST__')),uint32(@mountVolA^.labelText[0]),17);
-    test.harness.Assert(@context, mountDefaultVolume(mountVolA) = eNone,'renamed volume remounts');
-    test.harness.Assert(@context, GetItemFromPath('/disk/__MOUNT_TEST__') = nil,'old label mount removed');
+    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolB)), 'duplicate label gets ID suffix');
+    test.harness.Assert(@context, mountDefaultVolume(mountVolB) = eNone, 'duplicate mount is idempotent');
+    test.harness.Assert(@context, InvalidateVolume(mountVolA), 'remove old label mount');
+    memset(uint32(@mountVolA^.labelText[0]), 0, sizeof(mountVolA^.labelText));
+    memcpy(uint32(pchar('__RENAMED_TEST__')), uint32(@mountVolA^.labelText[0]), 17);
+    test.harness.Assert(@context, mountDefaultVolume(mountVolA) = eNone, 'renamed volume remounts');
+    test.harness.Assert(@context, GetItemFromPath('/disk/__MOUNT_TEST__') = nil, 'old label mount removed');
     obj := GetItemFromPath('/disk/__RENAMED_TEST__');
-    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolA)),'renamed mount points to same volume');
-    InvalidateVolume(mountVolA); InvalidateVolume(mountVolB);
+    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolA)), 'renamed mount points to same volume');
+    InvalidateVolume(mountVolA);
+    InvalidateVolume(mountVolB);
     { Exercise real registration notifications after the boot mount pass. }
     mountDevice := PStorage_Device(kalloc(sizeof(TStorage_Device)));
-    memset(uint32(mountDevice),0,sizeof(TStorage_Device));
+    memset(uint32(mountDevice), 0, sizeof(TStorage_Device));
     mountDevice^.writable := true;
-    mountVolA^.device := mountDevice; mountVolB^.device := mountDevice;
-    memcpy(uint32(pchar('__HOTPLUG_TEST__')),uint32(@mountVolA^.labelText[0]),17);
+    mountVolA^.device := mountDevice;
+    mountVolB^.device := mountDevice;
+    memcpy(uint32(pchar('__HOTPLUG_TEST__')), uint32(@mountVolA^.labelText[0]), 17);
     mountVolB^.labelText := mountVolA^.labelText;
     mountVolA^.filesystem := nil;
-    driver.storage.vol.mgr.register_volume(mountDevice,mountVolA);
-    test.harness.Assert(@context, GetItemFromPath('/disk/__HOTPLUG_TEST__') = nil,'unrecognized hotplug volume is not mounted');
+    driver.storage.vol.mgr.register_volume(mountDevice, mountVolA);
+    test.harness.Assert(@context, GetItemFromPath('/disk/__HOTPLUG_TEST__') = nil, 'unrecognized hotplug volume is not mounted');
     mountVolB^.filesystem := mountFS;
-    driver.storage.vol.mgr.register_volume(mountDevice,mountVolB);
+    driver.storage.vol.mgr.register_volume(mountDevice, mountVolB);
     obj := GetItemFromPath('/disk/__HOTPLUG_TEST__');
-    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolB)),'registration automatically mounts recognized volume');
-    test.harness.Assert(@context, (mountVolB^.lifecycleFlags and STORAGE_VOLUME_FLAG_MOUNTED) <> 0,'hotplug mount publishes mounted state');
+    test.harness.Assert(@context, (obj <> nil) and (obj^.Reference = void(mountVolB)), 'registration automatically mounts recognized volume');
+    test.harness.Assert(@context, (mountVolB^.lifecycleFlags and STORAGE_VOLUME_FLAG_MOUNTED) <> 0, 'hotplug mount publishes mounted state');
     driver.storage.vol.mgr.delete_volume(mountVolA);
     driver.storage.vol.mgr.delete_volume(mountVolB);
-    test.harness.Assert(@context, GetItemFromPath('/disk/__HOTPLUG_TEST__') = nil,'hotplug removal clears mount');
-    kfree(void(mountDevice)); kfree(void(mountFS));
+    test.harness.Assert(@context, GetItemFromPath('/disk/__HOTPLUG_TEST__') = nil, 'hotplug removal clears mount');
+    kfree(void(mountDevice));
+    kfree(void(mountFS));
 
     watchFired := 0;
 
@@ -1028,7 +1140,7 @@ begin
     FreeDirectoryListing(map);
 
     { Snapshot independence: two listings don't alias }
-    map  := GetDirectoryListingFrom('/utest_vfs', '/');
+    map := GetDirectoryListingFrom('/utest_vfs', '/');
     map2 := GetDirectoryListingFrom('/utest_vfs', '/');
     test.harness.Assert(@context, map <> map2, 'two snapshots are distinct pointers');
     FreeDirectoryListing(map);

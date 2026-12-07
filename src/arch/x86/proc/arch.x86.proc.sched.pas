@@ -29,7 +29,14 @@ unit arch.x86.proc.sched;
 interface
 
 uses
-    arch.x86.idt, arch.x86.isr.mgr, proc.mgr, proc.types, core.util, arch.x86.util, io.syslog, debug.tracer;
+    arch.x86.idt,
+    arch.x86.isr.mgr,
+    proc.mgr,
+    proc.types,
+    core.util,
+    arch.x86.util,
+    io.syslog,
+    debug.tracer;
 
 { Initialise: overwrite IDT gate 32 with our custom ISR. }
 procedure init;
@@ -40,18 +47,15 @@ procedure init;
 implementation
 
 procedure dispatchProcessCallback;
-var callback : TProcessEntryPoint;
+var
+    callback : TProcessEntryPoint;
+
 begin
-    if Assigned(CurrentProcess^.IOCompletion) then
-        callback := CurrentProcess^.IOCompletion
-    else begin
-        callback := CurrentProcess^.ResumeCallback;
-        CurrentProcess^.ResumeCallback := nil;
-    end;
+    callback := CurrentProcess^.ResumeCallback;
     if Assigned(callback) then callback(CurrentProcess);
 end;
 
-function restoreProcessStack : uint32;
+function restoreProcessStack: uint32;
 begin
     restoreProcessStack := CurrentProcess^.CallbackReturnESP;
     CurrentProcess^.CallbackReturnESP := 0;
@@ -110,15 +114,17 @@ asm
     iretd
 end;
 
-function resumeStack(ctx : PProcessContext) : uint32;
+function resumeStack(ctx : PProcessContext): uint32;
 const
     frameSize = 60;  { four segments, pushad, EIP, CS, EFLAGS }
-var frame : uint32;
+var
+    frame : uint32;
+
 begin
     resumeStack := ctx^.SavedESP;
-    if (not Assigned(ctx^.ResumeCallback) and not Assigned(ctx^.IOCompletion)) or (ctx^.CallbackStack = nil) or
-       (ctx^.CallbackReturnESP <> 0) or (ctx^.PendingStorageTransfers <> 0) or
-       (ctx^.State <> psRunning) or (ctx^.PendingMsg in [smKill, smTerminate]) then exit;
+    if not Assigned(ctx^.ResumeCallback) or (ctx^.CallbackStack = nil) or
+        (ctx^.CallbackReturnESP <> 0) or (ctx^.PendingStorageTransfers <> 0) or
+        (ctx^.State <> psRunning) or (ctx^.PendingMsg in [smKill, smTerminate]) then exit;
     frame := uint32(ctx^.CallbackStack) + PROCESS_STACK_SIZE - frameSize;
     memcpy(ctx^.SavedESP, frame, frameSize);
     PUInt32(frame + 48)^ := uint32(@callbackEntry);
@@ -134,9 +140,10 @@ end;
   EOI, runs the scheduler and returns the ESP for the next context.
   Uses register calling convention: saved_esp in EAX, result in EAX.
   ----------------------------------------------------------------------- }
-function do_context_switch_work(saved_esp : uint32) : uint32;
+function do_context_switch_work(saved_esp : uint32): uint32;
 var
     next : PProcessContext;
+
 begin
     { 1. Save ESP into the current process }
     proc.mgr.CurrentProcess^.SavedESP := saved_esp;

@@ -17,75 +17,90 @@ unit driver.storage.vfs.watch;
 
 interface
 
-uses driver.storage.types, driver.storage.vfs.types, driver.storage.fdtable;
+uses
+    proc.types,
+    driver.storage.types,
+    driver.storage.vfs.types,
+    driver.storage.fdtable;
 
-function SampleDirectory(volume : PStorage_Volume; context : Pointer; scope : TChangeScope; var revision : uint64) : TError;
-function RegisterDirectory(owner : PFDTable; volume : PStorage_Volume; mount, context : Pointer; path : pchar;
-                           scope : TChangeScope; var revision : uint64; var handle : TWatchHandle) : TError;
-function ReleaseDirectory(owner : PFDTable; handle : TWatchHandle) : TError;
-function RegisterCallback(path : pchar; volume : PStorage_Volume; mount : pointer; scope : TChangeScope;
-    callback : TVFSWatchCallback; callbackData : pointer; var handle : TWatchHandle) : TError;
+function SampleDirectory(volume : PStorage_Volume; context : Pointer; scope : TChangeScope; var revision : uint64): TError;
+function RegisterDirectory(owner : PFDTable; volume : PStorage_Volume; mount, context : Pointer; path : pchar; scope : TChangeScope; var revision : uint64; var handle : TWatchHandle): TError;
+function ReleaseDirectory(owner : PFDTable; handle : TWatchHandle): TError;
+function RegisterCallback(path : pchar; volume : PStorage_Volume; mount : pointer; scope : TChangeScope; callback : TVFSWatchCallback; callbackData : pointer; var handle : TWatchHandle): TError;
 procedure Publish(event : TVFSWatchEvent; path, previousPath : pchar; volume : PStorage_Volume);
+function WatchCallbackPending(process : PProcessContext): boolean;
+procedure DispatchWatch(process : PProcessContext);
 procedure FinishProcessCallback(data : pointer);
 procedure FreeProcessQueue(data : pointer);
 procedure ReleaseOwner(owner : PFDTable);
 procedure ReleaseVolume(volume : PStorage_Volume; mount : pointer);
 procedure Init;
 procedure NotifyChange(source : Pointer);
-function ChangeDeadlineAfter(milliseconds : uint32) : uint64;
-function GetChangeRevision(table : PFDTable; handle : TFileHandle; scope : TChangeScope; var revision : uint64) : TError;
-function AwaitChanges(table : PFDTable; var watches : array of TChangeWatch; deadlineTicks : uint64; var selected : sint32) : TError;
+function ChangeDeadlineAfter(milliseconds : uint32): uint64;
+function GetChangeRevision(table : PFDTable; handle : TFileHandle; scope : TChangeScope; var revision : uint64): TError;
+function AwaitChanges(table : PFDTable; var watches : array of TChangeWatch; deadlineTicks : uint64; var selected : sint32): TError;
 
-function DirectoryRevision(path : PChar; scope : TChangeScope; registerWatch : Boolean; var handle : TWatchHandle; var revision : uint64) : TError;
-function WatchPath(path : pchar; scope : TChangeScope; callback : TVFSWatchCallback;
-                        callbackData : pointer; var handle : TWatchHandle) : TError; overload;
+function DirectoryRevision(path : PChar; scope : TChangeScope; registerWatch : Boolean; var handle : TWatchHandle; var revision : uint64): TError;
+function WatchPath(path : pchar; scope : TChangeScope; callback : TVFSWatchCallback; callbackData : pointer; var handle : TWatchHandle): TError; overload;
 
 implementation
 
-uses driver.storage.vfs.waitqueue, driver.storage.vfs.namespace, core.strings, memory.heap, proc.types, proc.mgr, core.util, arch.x86.util, arch.x86.bda, arch.x86.isr.tmr0;
+uses
+    driver.storage.vfs.waitqueue,
+    driver.storage.vfs.namespace,
+    core.strings,
+    memory.heap,
+    svc.vfs,
+    proc.mgr,
+    core.util,
+    arch.x86.util,
+    arch.x86.bda,
+    arch.x86.isr.tmr0;
 
 type
     TDelivery = record
-        Handle : TWatchHandle;
-        Event : TVFSWatchEvent;
+        Handle             : TWatchHandle;
+        Event              : TVFSWatchEvent;
         Path, PreviousPath : pchar;
     end;
     PDeliveryQueue = ^TDeliveryQueue;
     TDeliveryQueue = record
-        Items : array[0..15] of TDelivery;
-        Count : uint32;
-        Running : TDelivery;
+        Items      : array[0..15] of TDelivery;
+        Count      : uint32;
+        Pending    : boolean;
+        Running    : TDelivery;
         ActiveFlag : PUInt32;
     end;
     PDirectoryWatch = ^TDirectoryWatch;
     TDirectoryWatch = record
-        Next : PDirectoryWatch;
-        Owner : PFDTable;
-        Handle : TWatchHandle;
-        Volume : PStorage_Volume;
+        Next           : PDirectoryWatch;
+        Owner          : PFDTable;
+        Handle         : TWatchHandle;
+        Volume         : PStorage_Volume;
         Mount, Context : Pointer;
-        Scope : TChangeScope;
-        Path : pchar;
-        Process : PProcessContext;
-        Callback : TVFSWatchCallback;
-        CallbackData : pointer;
-        Active : uint32;
-        Rescan : Boolean;
+        Scope          : TChangeScope;
+        Path           : pchar;
+        Process        : PProcessContext;
+        Callback       : TVFSWatchCallback;
+        CallbackData   : pointer;
+        Active         : uint32;
+        Rescan         : Boolean;
     end;
     TChangeTarget = record
         Identity, Context : Pointer;
-        Volume : PStorage_Volume;
-        Directory : Boolean;
-        Scope : TChangeScope;
+        Volume            : PStorage_Volume;
+        Directory         : Boolean;
+        Scope             : TChangeScope;
     end;
 
 var
     directories : PDirectoryWatch;
-    lastHandle : TWatchHandle = FIRST_WATCH_HANDLE - 1;
+    lastHandle  : TWatchHandle = FIRST_WATCH_HANDLE - 1;
 
-function LockChangeWaits : uint32;
+function LockChangeWaits: uint32;
 var
     flags : uint32;
+
 begin
     asm
         pushfd
@@ -103,9 +118,10 @@ begin
     end;
 end;
 
-function ChangeDeadlineAfter(milliseconds : uint32) : uint64;
+function ChangeDeadlineAfter(milliseconds : uint32): uint64;
 var
     flags : uint32;
+
 begin
     flags := LockChangeWaits;
     ChangeDeadlineAfter := Counters.c64;
@@ -129,13 +145,12 @@ begin
     ExpireChangeWaits(Counters.c64);
 end;
 
-function QueryHandleChange(const target : TChangeTarget; scope : TChangeScope;
-                           var source : Pointer; var revision : uint64; var readable : Boolean) : TError;
+function QueryHandleChange(const target : TChangeTarget; scope : TChangeScope; var source : Pointer; var revision : uint64; var readable : Boolean): TError;
 begin
     if target.Identity = nil then exit(eInvalidHandle);
     if target.Directory and (target.Scope <> scope) then exit(eNotSupported);
     if (target.Volume = nil) or (target.Volume^.filesystem = nil) or
-       (target.Volume^.filesystem^.queryChangeCallback = nil) then exit(eNotSupported);
+        (target.Volume^.filesystem^.queryChangeCallback = nil) then exit(eNotSupported);
     if not VolumeCanDispatch(target.Volume) then exit(eDeviceRemoved);
     source := nil;
     revision := 0;
@@ -146,8 +161,10 @@ begin
 end;
 
 procedure ResolveTarget(owner : PFDTable; handle : uint32; var target : TChangeTarget);
-var fd : PFileDescriptor;
+var
+    fd    : PFileDescriptor;
     watch : PDirectoryWatch;
+
 begin
     target.Identity := nil;
     target.Directory := handle >= FIRST_WATCH_HANDLE;
@@ -172,12 +189,13 @@ begin
     end;
 end;
 
-function SampleDirectory(volume : PStorage_Volume; context : Pointer; scope : TChangeScope; var revision : uint64) : TError;
+function SampleDirectory(volume : PStorage_Volume; context : Pointer; scope : TChangeScope; var revision : uint64): TError;
 var
-    flags : uint32;
-    target : TChangeTarget;
-    source : Pointer;
+    flags    : uint32;
+    target   : TChangeTarget;
+    source   : Pointer;
     readable : Boolean;
+
 begin
     target.Identity := volume;
     target.Directory := true;
@@ -189,10 +207,11 @@ begin
     RestoreInterrupts(flags);
 end;
 
-function RegisterDirectory(owner : PFDTable; volume : PStorage_Volume; mount, context : Pointer; path : pchar;
-                           scope : TChangeScope; var revision : uint64; var handle : TWatchHandle) : TError;
-var watch : PDirectoryWatch;
+function RegisterDirectory(owner : PFDTable; volume : PStorage_Volume; mount, context : Pointer; path : pchar; scope : TChangeScope; var revision : uint64; var handle : TWatchHandle): TError;
+var
+    watch : PDirectoryWatch;
     flags : uint32;
+
 begin
     handle := 0;
     revision := 0;
@@ -209,7 +228,7 @@ begin
         watch^.Handle := lastHandle;
         watch^.Owner := owner;
         watch^.Mount := mount;
-    watch^.Volume := volume;
+        watch^.Volume := volume;
         watch^.Context := context;
         watch^.Scope := scope;
         watch^.Path := stringCopy(path);
@@ -230,8 +249,10 @@ end;
 
 { Also used by the reaper when a terminal process abandoned its callback stack. }
 procedure FinishProcessCallback(data : pointer);
-var queue : PDeliveryQueue;
+var
+    queue : PDeliveryQueue;
     flags : uint32;
+
 begin
     queue := PDeliveryQueue(data);
     if queue = nil then exit;
@@ -244,7 +265,9 @@ begin
 end;
 
 procedure FreeProcessQueue(data : pointer);
-var queue : PDeliveryQueue;
+var
+    queue : PDeliveryQueue;
+
 begin
     queue := PDeliveryQueue(data);
     if queue = nil then exit;
@@ -267,8 +290,10 @@ begin
 end;
 
 procedure DiscardPending(watch : PDirectoryWatch);
-var queue : PDeliveryQueue;
-    i : uint32;
+var
+    queue : PDeliveryQueue;
+    i     : uint32;
+
 begin
     queue := PDeliveryQueue(watch^.Process^.WatchQueue);
     i := 0;
@@ -280,15 +305,23 @@ begin
     end;
 end;
 
-procedure Dispatch(process : PProcessContext);
-var queue : PDeliveryQueue;
-    watch : PDirectoryWatch;
+function WatchCallbackPending(process : PProcessContext): boolean;
+begin
+    WatchCallbackPending := (process^.WatchQueue <> nil) and PDeliveryQueue(process^.WatchQueue)^.Pending;
+end;
+
+procedure DispatchWatch(process : PProcessContext);
+var
+    queue    : PDeliveryQueue;
+    watch    : PDirectoryWatch;
     callback : TVFSWatchCallback;
-    data : pointer;
-    flags : uint32;
+    data     : pointer;
+    flags    : uint32;
+
 begin
     queue := PDeliveryQueue(process^.WatchQueue);
     flags := LockChangeWaits;
+    queue^.Pending := false;
     if queue^.Count > 0 then begin
         queue^.Running := queue^.Items[0];
         RemoveDelivery(queue, 0);
@@ -308,7 +341,8 @@ begin
         queue^.ActiveFlag := @watch^.Active;
         callback := watch^.Callback;
         data := watch^.CallbackData;
-        process^.ResumeCallback := @Dispatch;
+        queue^.Pending := true;
+        ScheduleVFSCallback(process);
         UnlockChangeWaits(flags);
         callback(queue^.Running.Event, queue^.Running.Path, queue^.Running.PreviousPath, data);
         FreeDelivery(queue^.Running);
@@ -316,11 +350,12 @@ begin
     end else UnlockChangeWaits(flags);
 end;
 
-function RegisterCallback(path : pchar; volume : PStorage_Volume; mount : pointer; scope : TChangeScope;
-    callback : TVFSWatchCallback; callbackData : pointer; var handle : TWatchHandle) : TError;
-var watch : PDirectoryWatch;
+function RegisterCallback(path : pchar; volume : PStorage_Volume; mount : pointer; scope : TChangeScope; callback : TVFSWatchCallback; callbackData : pointer; var handle : TWatchHandle): TError;
+var
+    watch : PDirectoryWatch;
     owner : PProcessContext;
     flags : uint32;
+
 begin
     handle := 0;
     owner := CurrentProcess;
@@ -359,8 +394,10 @@ begin
     RegisterCallback := eTooManyOpenFiles;
 end;
 
-function Below(path, directory : pchar) : pchar;
-var length : uint32;
+function Below(path, directory : pchar): pchar;
+var
+    length : uint32;
+
 begin
     Below := nil;
     if (path = nil) or not stringStartsWith(path, directory) then exit;
@@ -372,8 +409,10 @@ begin
     if path[length] <> #0 then Below := @path[length];
 end;
 
-function Matches(watch : PDirectoryWatch; path : pchar) : Boolean;
-var relative : pchar;
+function Matches(watch : PDirectoryWatch; path : pchar): Boolean;
+var
+    relative : pchar;
+
 begin
     relative := Below(path, watch^.Path);
     if relative = nil then exit(false);
@@ -383,8 +422,10 @@ begin
 end;
 
 procedure QueueEvent(watch : PDirectoryWatch; event : TVFSWatchEvent; path, previousPath : pchar);
-var queue : PDeliveryQueue;
+var
+    queue : PDeliveryQueue;
     index : uint32;
+
 begin
     queue := PDeliveryQueue(watch^.Process^.WatchQueue);
     if not watch^.Rescan then begin
@@ -400,8 +441,8 @@ begin
             inc(queue^.Count);
         end;
     end;
-    watch^.Process^.ResumeCallback := @Dispatch;
-    WakeForCallback(watch^.Process);
+    queue^.Pending := true;
+    ScheduleVFSCallback(watch^.Process);
 end;
 
 procedure DetachWatch(var link : PDirectoryWatch; watch : PDirectoryWatch);
@@ -425,10 +466,12 @@ begin
 end;
 
 procedure Publish(event : TVFSWatchEvent; path, previousPath : pchar; volume : PStorage_Volume);
-var watch, removed : PDirectoryWatch;
-    link : ^PDirectoryWatch;
+var
+    watch, removed  : PDirectoryWatch;
+    link            : ^PDirectoryWatch;
     suffix, updated : pchar;
-    flags : uint32;
+    flags           : uint32;
+
 begin
     removed := nil;
     flags := LockChangeWaits;
@@ -436,7 +479,7 @@ begin
     while link^ <> nil do begin
         watch := link^;
         if (event = weDeleted) and (watch^.Volume = volume) and
-           (stringEquals(watch^.Path, path) or (Below(watch^.Path, path) <> nil)) then begin
+            (stringEquals(watch^.Path, path) or (Below(watch^.Path, path) <> nil)) then begin
             DetachWatch(link^, watch);
             watch^.Next := removed;
             removed := watch;
@@ -463,19 +506,21 @@ begin
     end;
 end;
 
-function ReleaseMatching(owner : PFDTable; volume : PStorage_Volume; mount : pointer; handle : TWatchHandle) : Boolean;
-var link : ^PDirectoryWatch;
+function ReleaseMatching(owner : PFDTable; volume : PStorage_Volume; mount : pointer; handle : TWatchHandle): Boolean;
+var
+    link  : ^PDirectoryWatch;
     watch : PDirectoryWatch;
     flags : uint32;
+
 begin
     flags := LockChangeWaits;
     link := @directories;
     while link^ <> nil do begin
         watch := link^;
         if ((owner = nil) or (watch^.Owner = owner)) and
-           ((handle = 0) or (watch^.Handle = handle)) and
-           ((volume = nil) or (watch^.Volume = volume)) and
-           ((mount = nil) or (watch^.Mount = mount)) then break;
+            ((handle = 0) or (watch^.Handle = handle)) and
+            ((volume = nil) or (watch^.Volume = volume)) and
+            ((mount = nil) or (watch^.Mount = mount)) then break;
         link := @watch^.Next;
     end;
     watch := link^;
@@ -485,7 +530,7 @@ begin
     if watch <> nil then FreeWatch(watch);
 end;
 
-function ReleaseDirectory(owner : PFDTable; handle : TWatchHandle) : TError;
+function ReleaseDirectory(owner : PFDTable; handle : TWatchHandle): TError;
 begin
     if (owner = nil) or (handle < FIRST_WATCH_HANDLE) then exit(eInvalidHandle);
     if ReleaseMatching(owner, nil, nil, handle) then exit(eNone);
@@ -502,13 +547,14 @@ begin
     if volume <> nil then while ReleaseMatching(nil, volume, mount, 0) do ;
 end;
 
-function GetChangeRevision(table : PFDTable; handle : TFileHandle; scope : TChangeScope; var revision : uint64) : TError;
+function GetChangeRevision(table : PFDTable; handle : TFileHandle; scope : TChangeScope; var revision : uint64): TError;
 var
-    flags : uint32;
-    source : Pointer;
-    current : uint64;
+    flags    : uint32;
+    source   : Pointer;
+    current  : uint64;
     readable : Boolean;
-    target : TChangeTarget;
+    target   : TChangeTarget;
+
 begin
     flags := LockChangeWaits;
     ResolveTarget(table, handle, target);
@@ -517,18 +563,19 @@ begin
     UnlockChangeWaits(flags);
 end;
 
-function AwaitChanges(table : PFDTable; var watches : array of TChangeWatch; deadlineTicks : uint64;
-                      var selected : sint32) : TError;
+function AwaitChanges(table : PFDTable; var watches : array of TChangeWatch; deadlineTicks : uint64; var selected : sint32): TError;
 const
     MAX_CHANGE_WATCHES = 16;
+
 var
     flags, i, bound : uint32;
-    targets : array[0..MAX_CHANGE_WATCHES - 1] of TChangeTarget;
-    waits : array[0..MAX_CHANGE_WATCHES - 1] of TChangeWait;
-    process : proc.types.PProcessContext;
-    current : uint64;
-    readable : Boolean;
-    status : TError;
+    targets         : array[0..MAX_CHANGE_WATCHES - 1] of TChangeTarget;
+    waits           : array[0..MAX_CHANGE_WATCHES - 1] of TChangeWait;
+    process         : proc.types.PProcessContext;
+    current         : uint64;
+    readable        : Boolean;
+    status          : TError;
+
 begin
     selected := -1;
     if (Length(watches) = 0) or (Length(watches) > MAX_CHANGE_WATCHES) then exit(eInvalidArgument);
@@ -554,53 +601,53 @@ begin
     if status = eNone then begin
         repeat
             for i := 0 to bound - 1 do begin
-                RemoveChangeWait(@waits[i]);
-                if waits[i].Closed and (status = eNone) then begin
-                    status := eIOCancelled;
-                    selected := sint32(i);
-                end;
+            RemoveChangeWait(@waits[i]);
+            if waits[i].Closed and (status = eNone) then begin
+                status := eIOCancelled;
+                selected := sint32(i);
             end;
+        end;
             if status <> eNone then break;
             if waits[0].TimedOut then begin
-                status := eIOTimeout;
+            status := eIOTimeout;
+            break;
+        end;
+            for i := 0 to bound - 1 do begin
+            status := QueryHandleChange(targets[i], watches[i].Scope, waits[i].Source, current, readable);
+            if status <> eNone then begin
+                selected := sint32(i);
                 break;
             end;
-            for i := 0 to bound - 1 do begin
-                status := QueryHandleChange(targets[i], watches[i].Scope, waits[i].Source, current, readable);
-                if status <> eNone then begin
-                    selected := sint32(i);
-                    break;
-                end;
-                if readable or (current <> watches[i].Revision) then begin
-                    watches[i].Revision := current;
-                    selected := sint32(i);
-                    break;
-                end;
+            if readable or (current <> watches[i].Revision) then begin
+                watches[i].Revision := current;
+                selected := sint32(i);
+                break;
             end;
+        end;
             if selected >= 0 then break;
             if (deadlineTicks <> 0) and (Counters.c64 >= deadlineTicks) then begin
-                status := eIOTimeout;
-                break;
-            end;
+            status := eIOTimeout;
+            break;
+        end;
             if (process = nil) or (process^.ProcessID = 0) or ((flags and $200) = 0) then begin
-                status := eNotSupported;
-                break;
-            end;
+            status := eNotSupported;
+            break;
+        end;
             if process^.PendingMsg in [smTerminate, smKill] then begin
-                status := eIOCancelled;
-                break;
-            end;
+            status := eIOCancelled;
+            break;
+        end;
             for i := 0 to bound - 1 do InsertChangeWait(@waits[i]);
             if process^.CallbackReturnESP = 0 then process^.AwaitingChange := true;
-            if (Assigned(process^.IOCompletion) or Assigned(process^.ResumeCallback)) and
-               (process^.CallbackReturnESP = 0) and (process^.PendingStorageTransfers = 0) then begin
-                UnlockChangeWaits(flags);
-                proc_yield;
-            end else begin
-                process^.State := psAwaiting;
-                UnlockChangeWaits(flags);
-                proc_await;
-            end;
+            if Assigned(process^.ResumeCallback) and
+                (process^.CallbackReturnESP = 0) and (process^.PendingStorageTransfers = 0) then begin
+            UnlockChangeWaits(flags);
+            proc_yield;
+        end else begin
+            process^.State := psAwaiting;
+            UnlockChangeWaits(flags);
+            proc_await;
+        end;
             flags := LockChangeWaits;
             if process^.CallbackReturnESP = 0 then process^.AwaitingChange := false;
         until false;
@@ -620,14 +667,15 @@ begin
     arch.x86.isr.tmr0.hook(uint32(@ChangeWaitTick));
 end;
 
-function DirectoryRevision(path : PChar; scope : TChangeScope; registerWatch : Boolean; var handle : TWatchHandle; var revision : uint64) : TError;
+function DirectoryRevision(path : PChar; scope : TChangeScope; registerWatch : Boolean; var handle : TWatchHandle; var revision : uint64): TError;
 var
-    flags : uint32;
+    flags                        : uint32;
     absolute, resolved, relative : PChar;
-    obj : PVFSItem;
-    volume : PStorage_Volume;
-    context : Pointer;
-    status : TError;
+    obj                          : PVFSItem;
+    volume                       : PStorage_Volume;
+    context                      : Pointer;
+    status                       : TError;
+
 begin
     handle := 0;
     revision := 0;
@@ -675,12 +723,13 @@ begin
     kfree(void(resolved));
     DirectoryRevision := status;
 end;
-function WatchPath(path : pchar; scope : TChangeScope; callback : TVFSWatchCallback;
-                        callbackData : pointer; var handle : TWatchHandle) : TError; overload;
-var absolute, normalized, relative : pchar;
-    obj : PVFSItem;
-    flags : uint32;
-    volume : PStorage_Volume;
+function WatchPath(path : pchar; scope : TChangeScope; callback : TVFSWatchCallback; callbackData : pointer; var handle : TWatchHandle): TError; overload;
+var
+    absolute, normalized, relative : pchar;
+    obj                            : PVFSItem;
+    flags                          : uint32;
+    volume                         : PStorage_Volume;
+
 begin
     handle := 0;
     if (path = nil) or not Assigned(callback) then exit(eInvalidArgument);
