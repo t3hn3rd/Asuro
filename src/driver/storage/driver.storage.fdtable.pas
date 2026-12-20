@@ -39,6 +39,8 @@ type
     PFileDescriptor = ^TFileDescriptor;
     TFileDescriptor = record
         InUse       : boolean;
+        PrimaryClosed : Boolean;
+        HandleRefs  : uint32;
         AsyncRefs   : uint32;      { in-flight async ops using this descriptor }
         Volume      : PStorage_Volume;
         Directory   : pchar;       { directory path within the volume }
@@ -46,6 +48,17 @@ type
         VFSDir      : pchar;       { full VFS parent directory path, e.g. '/sys' }
         OpenMode    : uint8;       { TOpenMode ordinal — avoids VFS type dependency }
         DataSize    : uint32;      { cached file size in bytes (from fileSizeCallback) }
+        Position    : uint64;
+        PositionBusy : Boolean;
+        PublicHandle : Boolean;
+        PublicAccess : uint32;
+        ObjectDeleted : Boolean;
+        IsSymbolicLink : Boolean;
+        LinkPending : Boolean;
+        LinkIdentity : uint64;
+        LinkParentIdentity : uint64;
+        DirectorySnapshot : Pointer;
+        DirectorySnapshotClose : Pointer;
         DeviceOps   : pointer;     { PVFSDeviceOps — non-nil for device FDs }
         DeviceData  : pointer;     { opaque data passed to device callbacks }
         FSPrivate   : pointer;     { opaque FS-level per-file metadata (from openFileCallback) }
@@ -59,6 +72,7 @@ type
     PFDTable = ^TFDTable;
     TFDTable = record
         Entries : array[0..MAX_FDS-1] of TFileDescriptor;
+        Aliases : array[0..MAX_FDS-1] of uint32;
     end;
 
 { Allocate and zero-initialise a new FD table on the heap.
@@ -77,6 +91,7 @@ function  fd_alloc(table : PFDTable) : uint32;
 { Get a pointer to the descriptor for a 1-based handle.
   Returns nil if handle is out of range or the slot is not in use. }
 function  fd_get(table : PFDTable; handle : uint32) : PFileDescriptor;
+function fd_duplicate(table : PFDTable; handle : uint32; var duplicateHandle : uint32) : TError;
 function  fd_begin_async(entry : PFileDescriptor) : boolean;
 procedure fd_end_async(entry : PFileDescriptor);
 function  fd_has_async(entry : PFileDescriptor) : boolean;
@@ -139,6 +154,11 @@ begin
     entry^.FSPrivate := nil;
     entry^.FSCloseHook := nil;
 
+    if (entry^.DirectorySnapshot <> nil) and (entry^.DirectorySnapshotClose <> nil) then
+        TFSPrivateClose(entry^.DirectorySnapshotClose)(entry^.DirectorySnapshot);
+    entry^.DirectorySnapshot := nil;
+    entry^.DirectorySnapshotClose := nil;
+
     if entry^.Directory <> nil then begin
         kfree(void(entry^.Directory));
         entry^.Directory := nil;
@@ -154,6 +174,17 @@ begin
 
     entry^.AsyncRefs := 0;
     entry^.DataSize := 0;
+    entry^.Position := 0;
+    entry^.PositionBusy := false;
+    entry^.PublicHandle := false;
+    entry^.PublicAccess := 0;
+    entry^.ObjectDeleted := false;
+    entry^.IsSymbolicLink := false;
+    entry^.LinkPending := false;
+    entry^.LinkIdentity := 0;
+    entry^.LinkParentIdentity := 0;
+    entry^.PrimaryClosed := false;
+    entry^.HandleRefs := 0;
     entry^.DeviceOps := nil;
     entry^.DeviceData := nil;
     entry^.IsDirectory := false;
@@ -184,7 +215,7 @@ begin
     fd_alloc := 0;
     if table = nil then exit;
     for i := 0 to MAX_FDS - 1 do begin
-        if not table^.Entries[i].InUse then begin
+        if not table^.Entries[i].InUse and (table^.Aliases[i] = 0) then begin
             fd_alloc := i + 1;  { 1-based }
             exit;
         end;
@@ -192,33 +223,77 @@ begin
 end;
 
 function fd_get(table : PFDTable; handle : uint32) : PFileDescriptor;
+var
+    primary : uint32;
+
 begin
     fd_get := nil;
     if table = nil then exit;
     if (handle = 0) or (handle > MAX_FDS) then exit;
-    if not table^.Entries[handle - 1].InUse or table^.Entries[handle - 1].Closing then exit;
-    fd_get := @table^.Entries[handle - 1];
+    primary := table^.Aliases[handle - 1];
+    if primary = 0 then begin
+        primary := handle;
+        if table^.Entries[primary - 1].PrimaryClosed then exit;
+    end;
+    if not table^.Entries[primary - 1].InUse or table^.Entries[primary - 1].Closing then exit;
+    fd_get := @table^.Entries[primary - 1];
+end;
+
+function fd_duplicate(table : PFDTable; handle : uint32; var duplicateHandle : uint32) : TError;
+var
+    flags   : uint32;
+    entry   : PFileDescriptor;
+    primary : uint32;
+    slot    : uint32;
+    status  : TError;
+
+begin
+    duplicateHandle := 0;
+    status := eNone;
+    asm pushfd; cli; pop flags end;
+    entry := fd_get(table, handle);
+    if (entry = nil) or entry^.ObjectDeleted then status := eInvalidHandle
+    else begin
+        slot := fd_alloc(table);
+        if slot = 0 then status := eTooManyOpenFiles
+        else begin
+            primary := table^.Aliases[handle - 1];
+            if primary = 0 then primary := handle;
+            if entry^.HandleRefs = 0 then entry^.HandleRefs := 1;
+            inc(entry^.HandleRefs);
+            table^.Aliases[slot - 1] := primary;
+            duplicateHandle := slot;
+        end;
+    end;
+    asm push flags; popfd end;
+    fd_duplicate := status;
 end;
 
 function fd_begin_async(entry : PFileDescriptor) : boolean;
+var
+    flags : uint32;
+
 begin
     fd_begin_async := false;
     if entry = nil then exit;
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     if entry^.InUse and not entry^.Closing then begin
         entry^.AsyncRefs := entry^.AsyncRefs + 1;
         fd_begin_async := true;
     end;
-    asm popf end;
+    asm push flags; popfd end;
 end;
 
 procedure fd_end_async(entry : PFileDescriptor);
+var
+    flags : uint32;
+
 begin
     if entry = nil then exit;
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     if entry^.AsyncRefs > 0 then
         entry^.AsyncRefs := entry^.AsyncRefs - 1;
-    asm popf end;
+    asm push flags; popfd end;
 end;
 
 function fd_has_async(entry : PFileDescriptor) : boolean;
@@ -229,12 +304,27 @@ begin
 end;
 
 function fd_close(table : PFDTable; handle : uint32) : boolean;
+var
+    flags   : uint32;
+    entry   : PFileDescriptor;
+    primary : uint32;
+    release : Boolean;
+
 begin
     fd_close := false;
-    if table = nil then exit;
-    if (handle = 0) or (handle > MAX_FDS) then exit;
-    if not table^.Entries[handle - 1].InUse or table^.Entries[handle - 1].Closing then exit;
-    fd_free_entry(@table^.Entries[handle - 1]);
+    asm pushfd; cli; pop flags end;
+    entry := fd_get(table, handle);
+    if entry = nil then begin
+        asm push flags; popfd end;
+        exit;
+    end;
+    primary := table^.Aliases[handle - 1];
+    if primary <> 0 then table^.Aliases[handle - 1] := 0
+    else entry^.PrimaryClosed := true;
+    if entry^.HandleRefs > 0 then dec(entry^.HandleRefs);
+    release := entry^.HandleRefs = 0;
+    asm push flags; popfd end;
+    if release then fd_free_entry(entry);
     fd_close := true;
 end;
 
@@ -243,6 +333,8 @@ var
     i : uint32;
 begin
     if table = nil then exit;
+    for i := 0 to MAX_FDS - 1 do
+        if table^.Aliases[i] <> 0 then fd_close(table, i + 1);
     for i := 0 to MAX_FDS - 1 do begin
         if table^.Entries[i].InUse then
             fd_free_entry(@table^.Entries[i]);
@@ -252,12 +344,16 @@ end;
 procedure fd_close_for_volume(table : PFDTable; vol : PStorage_Volume);
 var
     i : uint32;
+    aliasIndex : uint32;
 begin
     if table = nil then exit;
     if vol = nil then exit;
     for i := 0 to MAX_FDS - 1 do begin
-        if table^.Entries[i].InUse and (table^.Entries[i].Volume = vol) then
+        if table^.Entries[i].InUse and (table^.Entries[i].Volume = vol) then begin
+            for aliasIndex := 0 to MAX_FDS - 1 do
+                if table^.Aliases[aliasIndex] = i + 1 then table^.Aliases[aliasIndex] := 0;
             fd_free_entry(@table^.Entries[i]);
+        end;
     end;
 end;
 

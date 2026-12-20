@@ -54,3 +54,11 @@ followed by the NUL-terminated absolute VFS path and raw value bytes.
 A directory has type zero and no value. Missing paths are omitted from
 batch-read replies. An oversized result returns an error so the caller
 can use individual VFS operations.
+## Registry namespace and status operations
+
+The registry filesystem exposes status-preserving reads, writes and size queries through the optional VFS provider callbacks. A rejected write carries the registry service error, including when the requested payload is empty. Byte-position support is advertised for registry values. Legacy byte-count callbacks remain available.
+
+The registry driver forwards typed-file deletion, empty-directory deletion and renaming within the registry volume to the registry service using control requests `REGISTRY_DELETE` and `REGISTRY_RENAME`. The driver validates the destination suffix for a typed rename, and the service validates the logical namespace mutation before committing it. Successful mutations advance the registry revision. The service persists deletion markers and replacement directories in the writable snapshot. See [svc.regd](../../../svc/svc.regd.md).
+
+
+Open contexts carry the registry service's object identity. Status-aware requests validate that identity so a deleted and recreated path cannot accidentally refer to its previous object. Directory creation and exclusive file creation use service-side commit requests. Flush requests persistence of pending changes. A separate handle retaining an old path after rename must be reopened.

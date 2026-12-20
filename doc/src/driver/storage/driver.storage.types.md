@@ -162,3 +162,7 @@ Generic directory entry.
 ### TDrive_Error
 
 Error descriptor with a numeric code, a description string, and a recoverability flag.
+
+## Public API provider capabilities
+
+Optional status callbacks report transfer counts and errors, including EOF, would-block and unknown legacy transfer results. Additional optional callbacks support size queries, clear, flush, exclusive creation, directory-handle creation and enumeration, and identity-aware deletion and rename. Positioned I/O and whole-value replacement are declared as provider capabilities.

@@ -121,3 +121,7 @@ Locates the file in the entry table and reads its data sectors into a newly allo
 - The `readDirCallback` registered with the filesystem manager is `readDirectoryEntries`, a later rewrite of `read_directory` that returns a `PLinkedListBase` of `TDirectory_Entry` records compatible with the VFS layer.
 - `write_file` and `write_directory` are not currently wired to the `TFilesystem` callback table; the unit exposes them as standalone procedures for internal use during volume creation.
 - The free space search uses a quicksort on file entries by start sector followed by a gap scan; the implementation has known bugs with edge cases at the end of the entry list.
+
+## Positioned reads
+
+The provider declares positioned I/O support for public VFS file cursors.

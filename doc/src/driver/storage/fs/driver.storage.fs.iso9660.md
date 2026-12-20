@@ -100,3 +100,7 @@ Asynchronously reads a directory listing. Walks the ISO 9660 directory tree for 
 - The `identifyCallback` reads sector 16 and verifies the `'CD001'` signature. It does not check the descriptor version.
 - Version suffixes (e.g., `;1`) in ISO 9660 filenames are stripped during directory traversal so that callers can use bare names.
 - Only the synchronous `identifyCallback` and async read hooks are registered; synchronous read callbacks are nil. The VFS layer handles this correctly by using the async hooks with a spin-wait when the sync variant is absent.
+
+## Positioned reads
+
+The provider declares positioned I/O support for public VFS file cursors.

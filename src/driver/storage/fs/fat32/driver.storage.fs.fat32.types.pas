@@ -147,6 +147,8 @@ type
 
     PFATOpenFile = ^TFATOpenFile;
     TFATOpenFile = record
+        NextOpen      : PFATOpenFile;
+        OpenTracked   : Boolean;
         Volume        : PStorage_Volume;
         VolumeInfo    : PFATVolumeInfo;
         FirstCluster  : uint32;
@@ -224,6 +226,8 @@ type
     end;
 
     TFATVolumeCtx = record
+        OpenFiles         : PFATOpenFile;
+        OpenBusy          : Boolean;
         Cache             : TFATCache;
         Info              : TFATVolumeInfo;
         InfoValid         : boolean;

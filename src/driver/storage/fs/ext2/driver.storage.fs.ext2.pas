@@ -72,6 +72,26 @@ begin
     kfree(void(work));
 end;
 
+function ClearExt2File(volume : PStorage_Volume; directory, name : PChar; context : Pointer) : TError;
+begin
+    ClearExt2File := ClearFileContents(PExt2File(context));
+end;
+
+function FlushExt2File(volume : PStorage_Volume; directory, name : PChar; context : Pointer) : TError;
+var
+    size : uint32;
+
+begin
+    if context = nil then exit(eInvalidHandle);
+    if PExt2File(context)^.Volume^.Poisoned then exit(eIOError);
+    FlushExt2File := GetOpenFileSize(PExt2File(context), size);
+end;
+
+function Ext2FileSizeStatus(volume : PStorage_Volume; directory, name : PChar; context : Pointer; var size : uint32) : TError;
+begin
+    Ext2FileSizeStatus := GetOpenFileSize(PExt2File(context), size);
+end;
+
 procedure WorkLoop(pctx : PProcessContext);
 var work : PWork; done : uint32; error : TError; callback : TIOCallback; data : pointer;
 begin
@@ -212,6 +232,10 @@ begin
     filesystem.readOffsetCallback:=@ReadOffset; filesystem.writeOffsetCallback:=@WriteOffset;
     filesystem.readOffsetAsyncCallback:=@ReadAsync; filesystem.writeOffsetAsyncCallback:=@WriteAsync;
     filesystem.fileSizeCallback:=@FileSize;
+    filesystem.positionedIO := true;
+    filesystem.clearFileCallback := @ClearExt2File;
+    filesystem.flushFileCallback := @FlushExt2File;
+    filesystem.fileSizeStatusCallback := @Ext2FileSizeStatus;
     driver.storage.fs.mgr.register_filesystem(@filesystem);
 end;
 

@@ -55,6 +55,17 @@ type
         ObjectType : TObjectType;
         Reference  : void;
         FileSize   : uint32;
+        Identity   : uint64;
+    end;
+
+    PDirectoryReadHeader = ^TDirectoryReadHeader;
+    TDirectoryReadHeader = record
+        NameLength   : uint32;
+        Kind         : uint32;
+        Size         : uint64;
+        NextPosition : uint64;
+        Flags        : uint32;
+        Reserved     : uint32;
     end;
 
     PPHashMap = ^PHashMap;
@@ -100,7 +111,25 @@ function ChangeDeadlineAfter(milliseconds : uint32) : uint64;
 procedure NotifyChange(source : Pointer);
 function WriteFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
 function ReadFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
+function ReadFileEx(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+function WriteFileEx(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+function ReadFileCurrent(handle : TFileHandle; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+function WriteFileCurrent(handle : TFileHandle; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+function SeekFile(handle : TFileHandle; offset : sint64; origin : uint32; var position : uint64) : TError;
+function TellFile(handle : TFileHandle; var position : uint64) : TError;
+function GetObjectKind(handle : TFileHandle; var kind : uint32) : TError;
+function GetLinkTarget(handle : TFileHandle; buffer : Pointer; capacity : uint32; var length : uint32) : TError;
+function SetLinkTarget(handle : TFileHandle; data : Pointer; length : uint32) : TError;
+function ClearFile(handle : TFileHandle) : TError;
+function SetFileSize(handle : TFileHandle; size : uint64) : TError;
+function FlushFile(handle : TFileHandle) : TError;
+function PrepareFileReplacement(handle : TFileHandle) : TError;
+function OpenObject(base : TFileHandle; path : PChar; access, options, disposition : uint32; var handle : TFileHandle) : TError;
+function CreateObject(base : TFileHandle; path : PChar; kind, access, options, disposition : uint32; var handle : TFileHandle) : TError;
+function DeleteObject(handle : TFileHandle) : TError;
+function RenameObject(handle, base : TFileHandle; path : PChar; options : uint32) : TError;
 function CloseFile(Filehandle : TFileHandle) : TError;
+function DuplicateFile(handle : TFileHandle; var duplicateHandle : TFileHandle) : TError;
 
 { Async public API — return immediately, callback fires on completion.
   Callers (e.g. LVGL callbacks) must keep all buffers alive until the
@@ -138,6 +167,7 @@ function DeleteDirectory(Path : pchar; Error : PError) : TError;
 function CreateDirectory(Path : pchar; Error : PError) : TError;
 function RenameFile(OldPath : pchar; NewName : pchar; Error : PError) : TError;
 function FileSizeFromHandle(Handle : TFileHandle) : uint32;
+function GetFileSizeEx(handle : TFileHandle; var size : uint32) : TError;
 function MountedFileContext(handle : TFileHandle; volume : PStorage_Volume) : Pointer;
 
 { Symlinks }
@@ -193,6 +223,13 @@ const
     MAX_VFS_WATCHES   = 1024;
     MAX_SYMLINK_DEPTH = 8;    { maximum symlink hops during path resolution }
     DIR_CACHE_SLOTS   = 64;
+    OBJECT_ACCESS_READ = 1;
+    OBJECT_ACCESS_WRITE = 2;
+    OBJECT_ACCESS_INFO = 4;
+    OBJECT_ACCESS_WRITE_INFO = 8;
+    OBJECT_ACCESS_DELETE = 16;
+    OBJECT_ACCESS_RENAME = 32;
+    OBJECT_ACCESS_ALL = 63;
 
 { ===================== Implementation types =================================
   Async-helper contexts, watch entries, directory-cache entries, and private
@@ -252,6 +289,7 @@ type
         BytesDone    : uint32;
         Process      : proc.types.PProcessContext;
         PinsProcess  : Boolean;
+        Cursor       : PFileDescriptor;
         UserCallback : TIOCallback;
         UserData     : pointer;
     end;
@@ -280,6 +318,7 @@ type
 
 var
     Root              : PVFSObject;
+    NextNamespaceIdentity : uint64;
     changeWaits       : PChangeWait;
     WatchTable        : array[0..MAX_VFS_WATCHES-1] of TVFSWatch;
     WatchInited       : boolean;
@@ -288,6 +327,10 @@ var
     DirCacheReady     : boolean;
 
 procedure VFS_OnMutation(event : TVFSWatchEvent; dirPath : pchar; itemPath : pchar; vol : PStorage_Volume; relPath : pchar); forward;
+
+{ Keep the saved EFLAGS in a Pascal local across critical sections. }
+function LockVFS : uint32; forward;
+procedure UnlockVFS(flags : uint32); forward;
 
 procedure vfs_write_complete(error : TError; userdata : pointer);
 var
@@ -330,12 +373,19 @@ end;
 
 procedure vfs_sync_complete(error : TError; userdata : pointer);
 var
+    flags : uint32;
     ctx : PVFSSyncWaitCtx;
 begin
     ctx := PVFSSyncWaitCtx(userdata);
     if ctx = nil then exit;
-    asm pushf; cli end;
+    flags := LockVFS;
     ctx^.Error := error;
+    if ctx^.Cursor <> nil then begin
+        inc(ctx^.Cursor^.Position, ctx^.BytesDone);
+        ctx^.Cursor^.PositionBusy := false;
+        fd_end_async(ctx^.Cursor);
+        ctx^.Cursor := nil;
+    end;
     puint32(@ctx^.Done)^ := 1;
     if ctx^.Process <> nil then begin
         if ctx^.PinsProcess then dec(ctx^.Process^.PendingStorageTransfers);
@@ -344,7 +394,7 @@ begin
         else if ctx^.Process^.State = psAwaiting then
             ctx^.Process^.State := psReady;
     end;
-    asm popf end;
+    UnlockVFS(flags);
 end;
 
 { ===================== Watch/Notify infrastructure ========================= }
@@ -418,6 +468,8 @@ begin
                 dstObj^.ObjectType := srcObj^.ObjectType;
                 dstObj^.ObjectName := stringCopy(srcItem^.Key);
                 dstObj^.Reference  := srcObj^.Reference;
+                if (srcObj^.ObjectType = otSYMLINK) and (srcObj^.Reference <> nil) then
+                    dstObj^.Reference := void(stringCopy(PChar(srcObj^.Reference)));
                 dstObj^.Parent     := srcObj^.Parent;
                 dstObj^.FileSize   := srcObj^.FileSize;
                 core.ds.hashmap.add(dst, stringCopy(srcItem^.Key), void(dstObj));
@@ -560,6 +612,7 @@ end;
 { Forward declarations }
 function GetObjectFromPath(path : pchar) : PVFSObject; forward;
 function GetObjectFromPathEx(path : pchar; var volRelPath : pchar) : PVFSObject; forward;
+procedure FreeVFSObjTree(obj : PVFSObject); forward;
 
 function volumeHasHandles(vol : PStorage_Volume; asyncOnly : boolean) : boolean;
 var
@@ -595,6 +648,7 @@ begin VolumeHasOpenHandles := volumeHasHandles(vol,false); end;
 
 function InvalidateMountedVolume(vol : PStorage_Volume; mountPath : PChar) : boolean;
 var
+    flags   : uint32;
     pCount  : uint32;
     pi      : uint32;
     pCtx    : proc.types.PProcessContext;
@@ -631,6 +685,7 @@ begin
 
     { 3. Remove VFS mount objects referencing this volume.
       Volumes are mounted as otDRIVE children of /disk/ and optionally /boot. }
+    flags := LockVFS;
     diskObj := GetObjectFromPath('/disk');
     if (diskObj <> nil) and (diskObj^.ObjectType = otVDIRECTORY) then begin
         ht := PHashMap(diskObj^.Reference);
@@ -666,6 +721,7 @@ begin
         kfree(void(bootObj^.ObjectName));
         kfree(void(bootObj));
     end;
+    UnlockVFS(flags);
 
     if vol^.filesystem <> nil then begin
         if vol^.filesystem^.releaseVolumeCallback <> nil then
@@ -745,12 +801,19 @@ begin
 end;
 
 function  createVirtualDirectory : PVFSObject;
+var
+    flags : uint32;
+
 begin
     debug.tracer.push_trace('driver.storage.vfs.createVirtualDirectory.enter');
     createVirtualDirectory:= PVFSObject(kalloc(sizeof(TVFSObject)));
     createVirtualDirectory^.ObjectType:= otVDIRECTORY;
     createVirtualDirectory^.Reference:= void(core.ds.hashmap.newEx(512, 0.5));
     createVirtualDirectory^.FileSize:= 0;
+    flags := LockVFS;
+    inc(NextNamespaceIdentity);
+    createVirtualDirectory^.Identity := NextNamespaceIdentity;
+    UnlockVFS(flags);
     debug.tracer.push_trace('driver.storage.vfs.createVirtualDirectory.exit');
 end;
 
@@ -885,6 +948,8 @@ begin
 end;
 
 function GetObjectFromPathEx(path : pchar; var volRelPath : pchar) : PVFSObject;
+var
+    flags : uint32;
 
     function Depth(path : pchar; dpth : uint32; var vRel : pchar) : PVFSObject;
     var
@@ -897,6 +962,7 @@ function GetObjectFromPathEx(path : pchar; var volRelPath : pchar) : PVFSObject;
         linkTarget  : pchar;
         resolved    : PVFSObject;
         remainPath  : pchar;
+        linkParent  : pchar;
         tmpConcat   : pchar;
         tmpConcat2  : pchar;
         j           : uint32;
@@ -952,7 +1018,16 @@ function GetObjectFromPathEx(path : pchar; var volRelPath : pchar) : PVFSObject;
                         exit;
                     end;
                     { Build remaining path: linkTarget + rest of segments }
-                    remainPath := stringCopy(linkTarget);
+                    if linkTarget^ = '/' then remainPath := stringCopy(linkTarget)
+                    else begin
+                        linkParent := getAbsolutePath(NewObj^.Parent);
+                        remainPath := MakeAbsolutePathFrom(linkTarget, linkParent);
+                        kfree(void(linkParent));
+                    end;
+                    if remainPath = nil then begin
+                        STRLL_Free(SplitPath);
+                        exit(nil);
+                    end;
                     if i + 1 < STRLL_Size(SplitPath) then begin
                         for j := i + 1 to STRLL_Size(SplitPath) - 1 do begin
                             tmpConcat := stringConcat(remainPath, '/');
@@ -1007,7 +1082,9 @@ function GetObjectFromPathEx(path : pchar; var volRelPath : pchar) : PVFSObject;
 
 begin
     volRelPath := nil;
+    flags := LockVFS;
     GetObjectFromPathEx := Depth(path, 0, volRelPath);
+    UnlockVFS(flags);
 end;
 
 function GetObjectFromPath(path : pchar) : PVFSObject;
@@ -1047,10 +1124,13 @@ begin
 end;
 
 function PinVolumeHandle(fd : PFileDescriptor) : Boolean;
+var
+    flags : uint32;
+
 begin
-    asm pushf; cli end;
+    flags := LockVFS;
     PinVolumeHandle := VolumeCanDispatch(fd^.Volume) and fd_begin_async(fd);
-    asm popf end;
+    UnlockVFS(flags);
 end;
 
 function volumeGetDirectories(vol : PStorage_Volume; RelPath : pchar; Parent : PVFSObject) : PHashMap;
@@ -1121,6 +1201,7 @@ end;
 
 Function GetDirectoryListing(Path : pchar) : PHashMap;
 var
+    flags    : uint32;
     Obj      : PVFSObject;
     volRel   : pchar;
     liveMap  : PHashMap;
@@ -1133,7 +1214,9 @@ var
 begin
     debug.tracer.push_trace('driver.storage.vfs.GetDirectoryListing.enter');
     volRel := nil;
+    flags := LockVFS;
     Obj:= GetObjectFromPathEx(Path, volRel);
+    if (Obj = nil) or (Obj^.ObjectType <> otVDIRECTORY) then UnlockVFS(flags);
     if Obj <> nil then begin
         Case Obj^.ObjectType of
             otVDIRECTORY:begin
@@ -1151,6 +1234,8 @@ begin
                                 snapObj^.ObjectType := liveObj^.ObjectType;
                                 snapObj^.ObjectName := stringCopy(liveItem^.Key);
                                 snapObj^.Reference  := liveObj^.Reference;
+                                if (liveObj^.ObjectType = otSYMLINK) and (liveObj^.Reference <> nil) then
+                                    snapObj^.Reference := void(stringCopy(PChar(liveObj^.Reference)));
                                 snapObj^.Parent     := liveObj^.Parent;
                                 snapObj^.FileSize   := liveObj^.FileSize;
                                 core.ds.hashmap.add(snap, stringCopy(liveItem^.Key), void(snapObj));
@@ -1160,6 +1245,7 @@ begin
                     end;
                 end;
                 GetDirectoryListing := snap;
+                UnlockVFS(flags);
             end;
             otDRIVE:begin
                 if volRel = nil then begin
@@ -1189,6 +1275,7 @@ end;
 
 function mountVolume(mountPath : pchar; volume : PStorage_Volume) : TRegError;
 var
+    flags       : uint32;
     parentObj   : PVFSObject;
     mountObj    : PVFSObject;
     ht          : PHashMap;
@@ -1210,6 +1297,7 @@ begin
     parentPath := CombineToAbsolutePath(splitPath, STRLL_Size(splitPath) - 1);
 
     { Ensure parent directory exists }
+    flags := LockVFS;
     parentObj := GetObjectFromPath(parentPath);
     if parentObj = nil then begin
         newVirtualDirectory(parentPath);
@@ -1217,12 +1305,14 @@ begin
     end;
 
     if parentObj = nil then begin
+        UnlockVFS(flags);
         kfree(void(parentPath));
         STRLL_Free(splitPath);
         exit;
     end;
 
     if parentObj^.ObjectType <> otVDIRECTORY then begin
+        UnlockVFS(flags);
         kfree(void(parentPath));
         STRLL_Free(splitPath);
         exit;
@@ -1230,6 +1320,7 @@ begin
 
     ht := PHashMap(parentObj^.Reference);
     if ht = nil then begin
+        UnlockVFS(flags);
         kfree(void(parentPath));
         STRLL_Free(splitPath);
         exit;
@@ -1239,8 +1330,9 @@ begin
     if mountObj <> nil then begin
         if (mountObj^.ObjectType = otDRIVE) and (mountObj^.Reference = void(volume)) then begin
             mountVolume := pvRegistered;
+            UnlockVFS(flags);
             driver.storage.vol.mgr.volume_set_mounted(volume, true);
-        end;
+        end else UnlockVFS(flags);
         kfree(void(parentPath)); STRLL_Free(splitPath); exit;
     end;
 
@@ -1254,6 +1346,7 @@ begin
     mountObj^.FileSize := 0;
 
     core.ds.hashmap.add(ht, stringCopy(mountName), void(mountObj));
+    UnlockVFS(flags);
     mountVolume := pvRegistered;
     driver.storage.vol.mgr.volume_set_mounted(volume, true);
 
@@ -1331,6 +1424,7 @@ end;
   dirOut, nameOut are allocated on the heap — caller must free them. }
 function OpenDirectory(path : PChar; error : PError) : TFileHandle;
 var
+    flags                        : uint32;
     absolute, resolved, relative : PChar;
     obj : PVFSObject;
     volume : PStorage_Volume;
@@ -1370,18 +1464,19 @@ begin
             status := eNotADirectory;
         end;
     end;
-    kfree(void(resolved));
     if error <> nil then error^ := status;
     if status <> eNone then begin
+        kfree(void(resolved));
         kfree(void(relative));
         exit;
     end;
-    asm pushf; cli end;
+    flags := LockVFS;
     if (volume <> nil) and not VolumeCanDispatch(volume) then begin
-        asm popf end;
+        UnlockVFS(flags);
         if (context <> nil) and (volume^.filesystem^.closeDirectoryCallback <> nil) then
             volume^.filesystem^.closeDirectoryCallback(context);
         if error <> nil then error^ := eDeviceRemoved;
+        kfree(void(resolved));
         kfree(void(relative));
         exit;
     end;
@@ -1389,15 +1484,16 @@ begin
     memset(uint32(fd), 0, SizeOf(TFileDescriptor));
     fd^.Volume := volume;
     fd^.Directory := relative;
+    fd^.VFSDir := resolved;
     fd^.FSPrivate := context;
     if volume <> nil then fd^.FSCloseHook := Pointer(volume^.filesystem^.closeDirectoryCallback);
     fd^.IsDirectory := true;
     fd^.InUse := true;
-    asm popf end;
+    UnlockVFS(flags);
     OpenDirectory := slot;
 end;
 
-function LockChangeWaits : uint32;
+function LockVFS : uint32;
 var
     flags : uint32;
 begin
@@ -1406,10 +1502,10 @@ begin
         cli
         pop flags
     end;
-    LockChangeWaits := flags;
+    LockVFS := flags;
 end;
 
-procedure UnlockChangeWaits(flags : uint32);
+procedure UnlockVFS(flags : uint32);
 begin
     asm
         push flags
@@ -1421,9 +1517,9 @@ function ChangeDeadlineAfter(milliseconds : uint32) : uint64;
 var
     flags : uint32;
 begin
-    flags := LockChangeWaits;
+    flags := LockVFS;
     ChangeDeadlineAfter := Counters.c64;
-    UnlockChangeWaits(flags);
+    UnlockVFS(flags);
     inc(ChangeDeadlineAfter, (uint64(milliseconds) * PIT_INPUT_HZ + PIT_DIVISOR * 1000 - 1)
         div (PIT_DIVISOR * 1000));
 end;
@@ -1463,12 +1559,12 @@ var
     wait : PChangeWait;
     flags : uint32;
 begin
-    flags := LockChangeWaits;
+    flags := LockVFS;
     wait := PChangeWait(context);
     RemoveChangeWait(wait);
     wait^.Closed := true;
     WakeChangeWait(wait);
-    UnlockChangeWaits(flags);
+    UnlockVFS(flags);
 end;
 
 procedure NotifyChange(source : Pointer);
@@ -1478,7 +1574,7 @@ var
     wait : PChangeWait;
 begin
     if source = nil then exit;
-    flags := LockChangeWaits;
+    flags := LockVFS;
     link := @changeWaits;
     while link^ <> nil do begin
         wait := link^;
@@ -1487,7 +1583,7 @@ begin
             WakeChangeWait(wait);
         end else link := @wait^.Next;
     end;
-    UnlockChangeWaits(flags);
+    UnlockVFS(flags);
 end;
 
 procedure ExpireChangeWaits(now : uint64);
@@ -1511,7 +1607,7 @@ end;
 function QueryHandleChange(fd : PFileDescriptor; scope : TChangeScope;
                            var source : Pointer; var revision : uint64; var readable : Boolean) : TError;
 begin
-    if fd = nil then exit(eInvalidHandle);
+    if (fd = nil) or fd^.ObjectDeleted then exit(eInvalidHandle);
     if (fd^.Volume = nil) or (fd^.Volume^.filesystem = nil) or
        (fd^.Volume^.filesystem^.queryChangeCallback = nil) then exit(eNotSupported);
     if not VolumeCanDispatch(fd^.Volume) then exit(eDeviceRemoved);
@@ -1530,10 +1626,10 @@ var
     current : uint64;
     readable : Boolean;
 begin
-    flags := LockChangeWaits;
+    flags := LockVFS;
     GetChangeRevision := QueryHandleChange(fd_get(currentFDTable, handle), scope, source, current, readable);
     if GetChangeRevision = eNone then revision := current;
-    UnlockChangeWaits(flags);
+    UnlockVFS(flags);
 end;
 
 function AwaitChanges(var watches : array of TChangeWatch; deadlineTicks : uint64;
@@ -1551,7 +1647,7 @@ var
 begin
     selected := -1;
     if (Length(watches) = 0) or (Length(watches) > MAX_CHANGE_WATCHES) then exit(eInvalidArgument);
-    flags := LockChangeWaits;
+    flags := LockVFS;
     process := CurrentProcess;
     bound := 0;
     status := eNone;
@@ -1611,9 +1707,9 @@ begin
             end;
             for i := 0 to bound - 1 do InsertChangeWait(@waits[i]);
             process^.State := psAwaiting;
-            UnlockChangeWaits(flags);
+            UnlockVFS(flags);
             proc.mgr.proc_await;
-            flags := LockChangeWaits;
+            flags := LockVFS;
         until false;
     end;
     while bound > 0 do begin
@@ -1623,7 +1719,7 @@ begin
             fds[bound]^.CloseWait := nil;
         end;
     end;
-    UnlockChangeWaits(flags);
+    UnlockVFS(flags);
     AwaitChanges := status;
 end;
 
@@ -1884,54 +1980,1273 @@ begin
     debug.tracer.push_trace('driver.storage.vfs.OpenFile.exit');
 end;
 
+procedure ReadFileAsyncInternal(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; bytesRead : PUInt32; callback : TIOCallback; callbackData : Pointer; strict : Boolean); forward;
+procedure WriteFileAsyncInternal(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; bytesWritten : PUInt32; callback : TIOCallback; callbackData : Pointer; strict : Boolean); forward;
+
+function SupportsPosition(fd : PFileDescriptor) : Boolean;
+begin
+    SupportsPosition := (fd <> nil) and not fd^.IsDirectory and (fd^.Volume <> nil) and
+        (fd^.Volume^.filesystem <> nil) and fd^.Volume^.filesystem^.positionedIO;
+end;
+
+function CheckObjectAccess(fd : PFileDescriptor; rights : uint32) : TError;
+begin
+    if (fd = nil) or fd^.ObjectDeleted then exit(eInvalidHandle);
+    if fd^.PublicHandle and ((fd^.PublicAccess and rights) = 0) then exit(ePermissionDenied);
+    CheckObjectAccess := eNone;
+end;
+
 { One blocking bridge for both directions. The async callback owns completion;
   check Done with interrupts masked before parking to avoid a lost wakeup. }
-function TransferFileSync(FileHandle : TFileHandle; Position : uint32;
-                          Buffer : puint8; Length : uint32; Writing : boolean) : uint32;
-var wait : TVFSSyncWaitCtx;
-    fd : PFileDescriptor;
+function TransferFileSync(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; writing, strict, sequential : Boolean; var transferred : uint32) : TError;
+var
+    flags  : uint32;
+    wait   : TVFSSyncWaitCtx;
+    fd     : PFileDescriptor;
+    status : TError;
+
 begin
-    TransferFileSync := 0;
+    transferred := 0;
     memset(uint32(@wait), 0, sizeof(wait));
     wait.Error := eUnknown;
     wait.Process := CurrentProcess;
-    fd := fd_get(currentFDTable, FileHandle);
+    fd := fd_get(currentFDTable, handle);
+    if sequential then begin
+        status := eNone;
+        flags := LockVFS;
+        if (fd = nil) or fd^.ObjectDeleted then status := eInvalidHandle
+        else if not SupportsPosition(fd) then status := eNotSupported
+        else if fd^.PositionBusy then status := eFileInUse
+        else if (fd^.Position > High(uint32)) or (uint64(length) + fd^.Position > High(uint32)) then status := eOutOfRange
+        else if not PinVolumeHandle(fd) then status := eDeviceRemoved
+        else begin
+            fd^.PositionBusy := true;
+            position := uint32(fd^.Position);
+            wait.Cursor := fd;
+        end;
+        UnlockVFS(flags);
+        if status <> eNone then exit(status);
+    end;
     if (wait.Process <> nil) and (fd <> nil) and (fd^.Volume <> nil) and
        (fd^.Volume^.device <> nil) and (fd^.Volume^.filesystem <> nil) then begin
         wait.PinsProcess := (Writing and (fd^.Volume^.filesystem^.writeOffsetAsyncCallback <> nil)) or
             (not Writing and (fd^.Volume^.filesystem^.readOffsetAsyncCallback <> nil));
         if wait.PinsProcess then begin
-            asm pushf; cli end;
+            flags := LockVFS;
             inc(wait.Process^.PendingStorageTransfers);
-            asm popf end;
+            UnlockVFS(flags);
         end;
     end;
-    if Writing then
-        WriteFileAsync(FileHandle, Position, Buffer, Length, @wait.BytesDone, @vfs_sync_complete, @wait)
+    if writing then
+        WriteFileAsyncInternal(handle, position, buffer, length, @wait.BytesDone, @vfs_sync_complete, @wait, strict)
     else
-        ReadFileAsync(FileHandle, Position, Buffer, Length, @wait.BytesDone, @vfs_sync_complete, @wait);
+        ReadFileAsyncInternal(handle, position, buffer, length, @wait.BytesDone, @vfs_sync_complete, @wait, strict);
 
-    asm pushf; cli end;
+    flags := LockVFS;
     if puint32(@wait.Done)^ = 0 then
         if wait.Process <> nil then wait.Process^.State := psAwaiting;
-    asm popf end;
+    UnlockVFS(flags);
     while puint32(@wait.Done)^ = 0 do asm hlt end;
     if (wait.Process <> nil) and (wait.Process^.PendingMsg = smKill) then proc.mgr.proc_exit(High(uint32));
-    if wait.Error = eNone then TransferFileSync := wait.BytesDone;
-    if Writing and (wait.Error <> eNone) then begin
+    transferred := wait.BytesDone;
+    if strict and (length <> 0) and (transferred = 0) and (wait.Error = eNone) then wait.Error := eTransferUnknown;
+    TransferFileSync := wait.Error;
+    if writing and not strict and (wait.Error <> eNone) then begin
         io.syslog.log('VFS', 'Write failed: error='); io.syslog.writeint(ord(wait.Error));
         io.syslog.writestring(' bytes='); io.syslog.writeintln(wait.BytesDone);
     end;
 end;
 
 function WriteFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
+var
+    transferred : uint32;
+
 begin
-    WriteFile := TransferFileSync(FileHandle, Position, Buffer, Length, true);
+    WriteFile := 0;
+    if TransferFileSync(FileHandle, Position, Buffer, Length, true, false, false, transferred) = eNone then WriteFile := transferred;
 end;
 
 function ReadFile(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32) : uint32;
+var
+    transferred : uint32;
+
 begin
-    ReadFile := TransferFileSync(FileHandle, Position, Buffer, Length, false);
+    ReadFile := 0;
+    if TransferFileSync(FileHandle, Position, Buffer, Length, false, false, false, transferred) = eNone then ReadFile := transferred;
+end;
+
+function ReadFileEx(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+begin
+    ReadFileEx := TransferFileSync(handle, position, buffer, length, false, true, false, transferred);
+end;
+
+function WriteFileEx(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+begin
+    WriteFileEx := TransferFileSync(handle, position, buffer, length, true, true, false, transferred);
+end;
+
+type
+    PDirectoryReadItem = ^TDirectoryReadItem;
+    TDirectoryReadItem = record
+        Name  : PChar;
+        Kind  : uint32;
+        Size  : uint64;
+        Flags : uint32;
+    end;
+    PDirectorySnapshot = ^TDirectorySnapshot;
+    TDirectorySnapshot = record
+        Count : uint32;
+        Items : PDirectoryReadItem;
+    end;
+
+function SnapshotItem(snapshot : PDirectorySnapshot; index : uint32) : PDirectoryReadItem;
+begin
+    SnapshotItem := PDirectoryReadItem(uint32(snapshot^.Items) + index * SizeOf(TDirectoryReadItem));
+end;
+
+procedure ReleaseDirectorySnapshot(context : Pointer);
+var
+    snapshot : PDirectorySnapshot;
+    index    : uint32;
+
+begin
+    snapshot := PDirectorySnapshot(context);
+    if snapshot = nil then exit;
+    if snapshot^.Items <> nil then begin
+        if snapshot^.Count > 0 then
+            for index := 0 to snapshot^.Count - 1 do
+                if SnapshotItem(snapshot, index)^.Name <> nil then kfree(void(SnapshotItem(snapshot, index)^.Name));
+        kfree(void(snapshot^.Items));
+    end;
+    kfree(void(snapshot));
+end;
+
+function AllocateDirectorySnapshot(count : uint32) : PDirectorySnapshot;
+var
+    snapshot : PDirectorySnapshot;
+
+begin
+    AllocateDirectorySnapshot := nil;
+    if count > High(uint32) div SizeOf(TDirectoryReadItem) then exit;
+    snapshot := PDirectorySnapshot(kalloc(SizeOf(TDirectorySnapshot)));
+    if snapshot = nil then exit;
+    snapshot^.Count := 0;
+    snapshot^.Items := nil;
+    if count <> 0 then begin
+        snapshot^.Items := PDirectoryReadItem(kalloc(count * SizeOf(TDirectoryReadItem)));
+        if snapshot^.Items = nil then begin
+            kfree(void(snapshot));
+            exit;
+        end;
+    end;
+    AllocateDirectorySnapshot := snapshot;
+end;
+
+function MakeDirectorySnapshot(fd : PFileDescriptor) : TError;
+var
+    snapshot   : PDirectorySnapshot;
+    entries    : PLinkedListBase;
+    node       : PLinkedList;
+    entry      : PDirectory_Entry;
+    map        : PHashMap;
+    hashItem   : PHashItem;
+    obj        : PVFSObject;
+    item       : PDirectoryReadItem;
+    count      : uint32;
+    bucket     : uint32;
+    rawStatus  : uint32;
+    status     : TError;
+
+begin
+    if fd^.DirectorySnapshot <> nil then exit(eNone);
+    entries := nil;
+    map := nil;
+    if fd^.Volume <> nil then begin
+        if (fd^.Volume^.filesystem^.readDirCallback = nil) and (fd^.Volume^.filesystem^.readDirectoryHandleCallback = nil) then exit(eNotSupported);
+        rawStatus := Ord(eUnknown);
+        if fd^.Volume^.filesystem^.readDirectoryHandleCallback <> nil then
+            entries := fd^.Volume^.filesystem^.readDirectoryHandleCallback(fd^.Volume, fd^.Directory, fd^.FSPrivate, @rawStatus)
+        else entries := fd^.Volume^.filesystem^.readDirCallback(fd^.Volume, fd^.Directory, @rawStatus);
+        count := 0;
+        if entries <> nil then count := entries^.Count;
+        if rawStatus <= Ord(High(TError)) then status := TError(rawStatus)
+        else status := eUnknown;
+    end else begin
+        map := GetDirectoryListing(fd^.VFSDir);
+        if map = nil then exit(eDirectoryDoesNotExist);
+        count := map^.Count;
+        status := eNone;
+    end;
+    snapshot := nil;
+    if status = eNone then begin
+        snapshot := AllocateDirectorySnapshot(count);
+        if snapshot = nil then status := eOutOfMemory;
+    end;
+    if entries <> nil then begin
+        node := entries^.Head;
+        while node <> nil do begin
+            entry := PDirectory_Entry(node^.Data);
+            if (entry <> nil) and (entry^.fileName <> nil) then begin
+                if (status = eNone) and (snapshot^.Count < count) then begin
+                    item := SnapshotItem(snapshot, snapshot^.Count);
+                    item^.Name := entry^.fileName;
+                    entry^.fileName := nil;
+                    item^.Size := entry^.fileSize;
+                    item^.Flags := 0;
+                    if entry^.entryType = fileEntry then begin
+                        item^.Kind := 1;
+                        item^.Flags := 1;
+                    end else item^.Kind := 2;
+                    inc(snapshot^.Count);
+                end;
+                if entry^.fileName <> nil then kfree(void(entry^.fileName));
+            end;
+            node := node^.Next;
+        end;
+        LL_Free(entries);
+    end;
+    if map <> nil then begin
+        if (status = eNone) and (map^.Size <> 0) then begin
+            for bucket := 0 to map^.Size - 1 do begin
+                hashItem := map^.Table[bucket];
+                while (hashItem <> nil) and (status = eNone) do begin
+                    obj := PVFSObject(hashItem^.Data);
+                    if (obj <> nil) and (obj^.ObjectName <> nil) and (snapshot^.Count < count) then begin
+                        item := SnapshotItem(snapshot, snapshot^.Count);
+                        item^.Name := stringCopy(obj^.ObjectName);
+                        if item^.Name = nil then status := eOutOfMemory
+                        else begin
+                            item^.Size := obj^.FileSize;
+                            item^.Flags := 0;
+                            case obj^.ObjectType of
+                                otFILE, otVFILE: begin item^.Kind := 1; item^.Flags := 1; end;
+                                otSYMLINK: item^.Kind := 3;
+                                otDEVICE: item^.Kind := 4;
+                                else item^.Kind := 2;
+                            end;
+                            inc(snapshot^.Count);
+                        end;
+                    end;
+                    hashItem := hashItem^.Next;
+                end;
+            end;
+        end;
+        FreeDirectoryListing(map);
+    end;
+    if status = eNone then begin
+        fd^.DirectorySnapshot := snapshot;
+        fd^.DirectorySnapshotClose := Pointer(@ReleaseDirectorySnapshot);
+    end else ReleaseDirectorySnapshot(snapshot);
+    MakeDirectorySnapshot := status;
+end;
+
+function BeginDirectoryAccess(handle : TFileHandle; var fd : PFileDescriptor) : TError;
+var
+    flags  : uint32;
+    status : TError;
+
+begin
+    status := eNone;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    if (fd = nil) or fd^.ObjectDeleted then status := eInvalidHandle
+    else if not fd^.IsDirectory then status := eNotADirectory
+    else if CheckObjectAccess(fd, OBJECT_ACCESS_READ) <> eNone then status := ePermissionDenied
+    else if fd^.PositionBusy then status := eFileInUse
+    else if (fd^.Volume <> nil) and not VolumeCanDispatch(fd^.Volume) then status := eDeviceRemoved
+    else if not fd_begin_async(fd) then status := eInvalidHandle
+    else begin
+        fd^.PositionBusy := true;
+        inc(CurrentProcess^.PendingStorageTransfers);
+    end;
+    UnlockVFS(flags);
+    BeginDirectoryAccess := status;
+end;
+
+procedure EndDirectoryAccess(fd : PFileDescriptor);
+var
+    flags : uint32;
+
+begin
+    flags := LockVFS;
+    fd^.PositionBusy := false;
+    fd_end_async(fd);
+    dec(CurrentProcess^.PendingStorageTransfers);
+    UnlockVFS(flags);
+    if CurrentProcess^.PendingMsg = smKill then proc.mgr.proc_exit(High(uint32));
+end;
+
+function ReadDirectoryCurrent(handle : TFileHandle; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+var
+    fd         : PFileDescriptor;
+    snapshot   : PDirectorySnapshot;
+    item       : PDirectoryReadItem;
+    header     : TDirectoryReadHeader;
+    recordSize : uint32;
+    status     : TError;
+
+begin
+    transferred := 0;
+    if (buffer = nil) and (length <> 0) then exit(eInvalidArgument);
+    status := BeginDirectoryAccess(handle, fd);
+    if status <> eNone then exit(status);
+    status := MakeDirectorySnapshot(fd);
+    if status = eNone then begin
+        snapshot := PDirectorySnapshot(fd^.DirectorySnapshot);
+        if fd^.Position >= snapshot^.Count then status := eEndOfData
+        else begin
+            while fd^.Position < snapshot^.Count do begin
+                item := SnapshotItem(snapshot, uint32(fd^.Position));
+                header.NameLength := stringSize(item^.Name);
+                recordSize := SizeOf(header) + header.NameLength;
+                if recordSize > length - transferred then begin
+                    if transferred = 0 then begin
+                        status := eBufferTooSmall;
+                        transferred := recordSize;
+                    end;
+                    break;
+                end;
+                header.Kind := item^.Kind;
+                header.Size := item^.Size;
+                header.NextPosition := fd^.Position + 1;
+                header.Flags := item^.Flags;
+                header.Reserved := 0;
+                memcpy(uint32(@header), uint32(buffer) + transferred, SizeOf(header));
+                memcpy(uint32(item^.Name), uint32(buffer) + transferred + SizeOf(header), header.NameLength);
+                inc(transferred, recordSize);
+                inc(fd^.Position);
+            end;
+        end;
+    end;
+    EndDirectoryAccess(fd);
+    ReadDirectoryCurrent := status;
+end;
+
+function SeekDirectory(handle : TFileHandle; offset : sint64; origin : uint32; var position : uint64) : TError;
+var
+    fd        : PFileDescriptor;
+    snapshot  : PDirectorySnapshot;
+    base      : uint64;
+    magnitude : uint64;
+    status    : TError;
+
+begin
+    position := 0;
+    status := BeginDirectoryAccess(handle, fd);
+    if status <> eNone then exit(status);
+    status := MakeDirectorySnapshot(fd);
+    if status = eNone then begin
+        snapshot := PDirectorySnapshot(fd^.DirectorySnapshot);
+        case origin of
+            0: base := 0;
+            1: base := fd^.Position;
+            2: base := snapshot^.Count;
+            else status := eInvalidArgument;
+        end;
+        if status = eNone then begin
+            if offset < 0 then begin
+                magnitude := uint64(-(offset + 1)) + 1;
+                if magnitude > base then status := eOutOfRange
+                else position := base - magnitude;
+            end else if uint64(offset) > uint64(snapshot^.Count) - base then status := eOutOfRange
+            else position := base + uint64(offset);
+            if status = eNone then fd^.Position := position;
+        end;
+    end;
+    EndDirectoryAccess(fd);
+    SeekDirectory := status;
+end;
+
+function ReadFileCurrent(handle : TFileHandle; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+var
+    fd : PFileDescriptor;
+
+begin
+    fd := fd_get(currentFDTable, handle);
+    if (fd <> nil) and fd^.IsDirectory then exit(ReadDirectoryCurrent(handle, buffer, length, transferred));
+    ReadFileCurrent := TransferFileSync(handle, 0, buffer, length, false, true, true, transferred);
+end;
+
+function WriteFileCurrent(handle : TFileHandle; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+begin
+    WriteFileCurrent := TransferFileSync(handle, 0, buffer, length, true, true, true, transferred);
+end;
+
+function SeekFile(handle : TFileHandle; offset : sint64; origin : uint32; var position : uint64) : TError;
+var
+    flags      : uint32;
+    fd         : PFileDescriptor;
+    base       : uint64;
+    magnitude  : uint64;
+    status     : TError;
+    size       : uint32;
+
+begin
+    position := 0;
+    status := eNone;
+    fd := fd_get(currentFDTable, handle);
+    if (fd <> nil) and fd^.IsDirectory then exit(SeekDirectory(handle, offset, origin, position));
+    size := 0;
+    if origin = 2 then begin
+        status := GetFileSizeEx(handle, size);
+        if status <> eNone then exit(status);
+    end;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    if (fd = nil) or fd^.ObjectDeleted then status := eInvalidHandle
+    else if CheckObjectAccess(fd, OBJECT_ACCESS_READ or OBJECT_ACCESS_WRITE) <> eNone then status := ePermissionDenied
+    else if not fd^.IsDirectory and not SupportsPosition(fd) then status := eNotSupported
+    else if (fd^.Volume <> nil) and not VolumeCanDispatch(fd^.Volume) then status := eDeviceRemoved
+    else if fd^.PositionBusy then status := eFileInUse
+    else begin
+        case origin of
+            0: base := 0;
+            1: base := fd^.Position;
+            2: base := size;
+            else status := eInvalidArgument;
+        end;
+        if status = eNone then begin
+            if offset < 0 then begin
+                magnitude := uint64(-(offset + 1)) + 1;
+                if magnitude > base then status := eOutOfRange
+                else position := base - magnitude;
+            end else if uint64(offset) > uint64(High(uint32)) - base then status := eOutOfRange
+            else position := base + uint64(offset);
+            if status = eNone then fd^.Position := position;
+        end;
+    end;
+    UnlockVFS(flags);
+    SeekFile := status;
+end;
+
+function TellFile(handle : TFileHandle; var position : uint64) : TError;
+var
+    flags  : uint32;
+    fd     : PFileDescriptor;
+    status : TError;
+
+begin
+    position := 0;
+    status := eNone;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    if (fd = nil) or fd^.ObjectDeleted then status := eInvalidHandle
+    else if CheckObjectAccess(fd, OBJECT_ACCESS_READ or OBJECT_ACCESS_WRITE) <> eNone then status := ePermissionDenied
+    else if not fd^.IsDirectory and not SupportsPosition(fd) then status := eNotSupported
+    else if (fd^.Volume <> nil) and not VolumeCanDispatch(fd^.Volume) then status := eDeviceRemoved
+    else if fd^.PositionBusy then status := eFileInUse
+    else position := fd^.Position;
+    UnlockVFS(flags);
+    TellFile := status;
+end;
+
+{ These namespace helpers run with interrupts masked. Only virtual directory
+  and link nodes carry a namespace identity. }
+function FindNamespaceIdentity(node : PVFSObject; identity : uint64; kind : TObjectType) : PVFSObject;
+var
+    map   : PHashMap;
+    index : uint32;
+    item  : PHashItem;
+    found : PVFSObject;
+
+begin
+    if (node = nil) or (identity = 0) then exit(nil);
+    if (node^.ObjectType = kind) and (node^.Identity = identity) then exit(node);
+    if node^.ObjectType <> otVDIRECTORY then exit(nil);
+    map := PHashMap(node^.Reference);
+    if (map = nil) or (map^.Size = 0) then exit(nil);
+    for index := 0 to map^.Size - 1 do begin
+        item := map^.Table[index];
+        while item <> nil do begin
+            found := FindNamespaceIdentity(PVFSObject(item^.Data), identity, kind);
+            if found <> nil then exit(found);
+            item := item^.Next;
+        end;
+    end;
+    FindNamespaceIdentity := nil;
+end;
+
+function ResolveVirtualLeaf(absolute : PChar; var parent, leaf : PVFSObject; var name : PChar) : TError;
+var
+    parentPath : PChar;
+    index      : uint32;
+    last       : uint32;
+
+begin
+    parent := nil;
+    leaf := nil;
+    name := nil;
+    last := 0;
+    index := 0;
+    while absolute[index] <> #0 do begin
+        if absolute[index] = '/' then last := index;
+        inc(index);
+    end;
+    if index <= last + 1 then exit(eInvalidPath);
+    name := @absolute[last + 1];
+    parentPath := vfsParentDir(absolute);
+    if parentPath = nil then exit(eOutOfMemory);
+    parent := GetObjectFromPath(parentPath);
+    kfree(void(parentPath));
+    if parent = nil then exit(eDirectoryDoesNotExist);
+    if parent^.ObjectType <> otVDIRECTORY then exit(eNotSupported);
+    leaf := PVFSObject(core.ds.hashmap.get(PHashMap(parent^.Reference), name));
+    ResolveVirtualLeaf := eNone;
+end;
+
+function PublishVirtualLink(parent : PVFSObject; name, target : PChar; var link : PVFSObject) : TError;
+begin
+    link := PVFSObject(kalloc(SizeOf(TVFSObject)));
+    if link = nil then exit(eOutOfMemory);
+    link^.ObjectName := PChar(kalloc(stringSize(name) + 1));
+    if link^.ObjectName = nil then begin
+        kfree(void(link));
+        link := nil;
+        exit(eOutOfMemory);
+    end;
+    memcpy(uint32(name), uint32(link^.ObjectName), stringSize(name) + 1);
+    link^.Parent := parent;
+    link^.ObjectType := otSYMLINK;
+    link^.Reference := void(target);
+    link^.FileSize := 0;
+    inc(NextNamespaceIdentity);
+    link^.Identity := NextNamespaceIdentity;
+    core.ds.hashmap.add(PHashMap(parent^.Reference), name, void(link));
+    PublishVirtualLink := eNone;
+end;
+
+function OpenVirtualLink(absolute : PChar; access, disposition : uint32; creating : Boolean; var handle : TFileHandle) : TError;
+var
+    flags  : uint32;
+    parent : PVFSObject;
+    leaf   : PVFSObject;
+    name   : PChar;
+    table  : PFDTable;
+    fd     : PFileDescriptor;
+    status : TError;
+    slot   : uint32;
+
+begin
+    handle := 0;
+    flags := LockVFS;
+    status := ResolveVirtualLeaf(absolute, parent, leaf, name);
+    if status = eNone then begin
+        if leaf <> nil then begin
+            if creating and (disposition = 2) then status := eAlreadyExists
+            else if leaf^.ObjectType <> otSYMLINK then status := eNotSupported;
+        end else if not creating then status := eFileDoesNotExist;
+    end;
+    if status = eNone then begin
+        table := currentFDTable;
+        slot := fd_alloc(table);
+        if slot = 0 then status := eTooManyOpenFiles
+        else begin
+            fd := @table^.Entries[slot - 1];
+            memset(uint32(fd), 0, SizeOf(TFileDescriptor));
+            fd^.FileName := PChar(kalloc(stringSize(name) + 1));
+            if fd^.FileName = nil then status := eOutOfMemory
+            else begin
+                memcpy(uint32(name), uint32(fd^.FileName), stringSize(name) + 1);
+                fd^.LinkParentIdentity := parent^.Identity;
+                if leaf <> nil then fd^.LinkIdentity := leaf^.Identity;
+                fd^.LinkPending := creating and ((leaf = nil) or (disposition = 4));
+                fd^.IsSymbolicLink := true;
+                fd^.PublicHandle := true;
+                fd^.PublicAccess := access;
+                fd^.InUse := true;
+                handle := slot;
+            end;
+        end;
+    end;
+    UnlockVFS(flags);
+    OpenVirtualLink := status;
+end;
+
+function GetLinkTarget(handle : TFileHandle; buffer : Pointer; capacity : uint32; var length : uint32) : TError;
+var
+    flags  : uint32;
+    fd     : PFileDescriptor;
+    link   : PVFSObject;
+    status : TError;
+
+begin
+    length := 0;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_INFO);
+    if status = eNone then begin
+        if not fd^.IsSymbolicLink then status := eNotSupported
+        else if fd^.LinkPending then status := eDeviceNotReady
+        else begin
+            link := FindNamespaceIdentity(Root, fd^.LinkIdentity, otSYMLINK);
+            if link = nil then status := eInvalidHandle
+            else begin
+                length := stringSize(PChar(link^.Reference));
+                if (buffer = nil) and (capacity = 0) then status := eNone
+                else if capacity < length then status := eBufferTooSmall
+                else memcpy(uint32(link^.Reference), uint32(buffer), length);
+            end;
+        end;
+    end;
+    UnlockVFS(flags);
+    GetLinkTarget := status;
+end;
+
+function SetLinkTarget(handle : TFileHandle; data : Pointer; length : uint32) : TError;
+var
+    flags      : uint32;
+    fd         : PFileDescriptor;
+    parent     : PVFSObject;
+    link       : PVFSObject;
+    target     : PChar;
+    oldTarget  : PChar;
+    parentPath : PChar;
+    linkPath   : PChar;
+    event      : TVFSWatchEvent;
+    index      : uint32;
+    status     : TError;
+
+begin
+    if (data = nil) or (length = 0) or (length > 4096) then exit(eInvalidArgument);
+    for index := 0 to length - 1 do
+        if PChar(data)[index] = #0 then exit(eInvalidArgument);
+    target := PChar(kalloc(length + 1));
+    if target = nil then exit(eOutOfMemory);
+    memcpy(uint32(data), uint32(target), length);
+    target[length] := #0;
+    parentPath := nil;
+    linkPath := nil;
+    event := weModified;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_WRITE_INFO);
+    if status = eNone then begin
+        link := nil;
+        if not fd^.IsSymbolicLink then status := eNotSupported
+        else if fd^.LinkPending then begin
+            parent := FindNamespaceIdentity(Root, fd^.LinkParentIdentity, otVDIRECTORY);
+            if parent = nil then status := eInvalidHandle
+            else begin
+                link := PVFSObject(core.ds.hashmap.get(PHashMap(parent^.Reference), fd^.FileName));
+                if link = nil then begin
+                    if fd^.LinkIdentity <> 0 then status := eInvalidHandle
+                    else begin
+                        status := PublishVirtualLink(parent, fd^.FileName, target, link);
+                        if status = eNone then begin
+                            target := nil;
+                            event := weCreated;
+                        end;
+                    end;
+                end else if (link^.ObjectType <> otSYMLINK) or (link^.Identity <> fd^.LinkIdentity) then status := eAlreadyExists;
+            end;
+        end else begin
+            link := FindNamespaceIdentity(Root, fd^.LinkIdentity, otSYMLINK);
+            if link = nil then status := eInvalidHandle;
+        end;
+        if status = eNone then begin
+            if target <> nil then begin
+                oldTarget := PChar(link^.Reference);
+                link^.Reference := void(target);
+                target := nil;
+                kfree(void(oldTarget));
+            end;
+            fd^.LinkIdentity := link^.Identity;
+            fd^.LinkPending := false;
+            parentPath := getAbsolutePath(link^.Parent);
+            linkPath := getAbsolutePath(link);
+        end;
+    end;
+    UnlockVFS(flags);
+    if target <> nil then kfree(void(target));
+    if status = eNone then VFS_OnMutation(event, parentPath, linkPath, nil, nil);
+    if parentPath <> nil then kfree(void(parentPath));
+    if linkPath <> nil then kfree(void(linkPath));
+    SetLinkTarget := status;
+end;
+
+function GetObjectKind(handle : TFileHandle; var kind : uint32) : TError;
+var
+    flags  : uint32;
+    fd     : PFileDescriptor;
+    status : TError;
+
+begin
+    kind := 0;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_INFO or OBJECT_ACCESS_READ or OBJECT_ACCESS_WRITE);
+    if status = eNone then begin
+        if fd^.IsSymbolicLink then begin
+            if fd^.LinkPending or (FindNamespaceIdentity(Root, fd^.LinkIdentity, otSYMLINK) <> nil) then kind := 3
+            else status := eInvalidHandle;
+        end else if fd^.IsDirectory then kind := 2
+        else if fd^.DeviceOps <> nil then kind := 4
+        else kind := 1;
+    end;
+    UnlockVFS(flags);
+    GetObjectKind := status;
+end;
+
+function BeginVolumeMutation(fd : PFileDescriptor) : TError;
+var
+    flags  : uint32;
+    status : TError;
+
+begin
+    status := eNone;
+    flags := LockVFS;
+    if (fd = nil) or fd^.ObjectDeleted then status := eInvalidHandle
+    else if fd^.PositionBusy or fd_has_async(fd) then status := eFileInUse
+    else if not PinVolumeHandle(fd) then status := eDeviceRemoved
+    else begin
+        fd^.PositionBusy := true;
+        inc(CurrentProcess^.PendingStorageTransfers);
+    end;
+    UnlockVFS(flags);
+    BeginVolumeMutation := status;
+end;
+
+procedure EndVolumeMutation(fd : PFileDescriptor);
+begin
+    EndDirectoryAccess(fd);
+end;
+
+function ResizeFileInternal(handle : TFileHandle; size : uint64; resetPosition : Boolean) : TError;
+var
+    fd     : PFileDescriptor;
+    status : TError;
+
+begin
+    if size <> 0 then exit(eNotSupported);
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_WRITE);
+    if status <> eNone then exit(status);
+    if fd^.IsDirectory then exit(eNotSupported);
+    if TOpenMode(fd^.OpenMode) = omRead then exit(eReadOnly);
+    if (fd^.Volume = nil) or (fd^.Volume^.filesystem = nil) or
+        (fd^.Volume^.filesystem^.clearFileCallback = nil) then exit(eNotSupported);
+    status := BeginVolumeMutation(fd);
+    if status <> eNone then exit(status);
+    status := fd^.Volume^.filesystem^.clearFileCallback(fd^.Volume, fd^.Directory, fd^.FileName, fd^.FSPrivate);
+    if status = eNone then begin
+        fd^.DataSize := 0;
+        if resetPosition then fd^.Position := 0;
+        VFS_OnMutation(weModified, fd^.VFSDir, fd^.VFSDir, fd^.Volume, fd^.Directory);
+    end else DirCache_Invalidate(fd^.Volume, nil);
+    EndVolumeMutation(fd);
+    ResizeFileInternal := status;
+end;
+
+function ClearFile(handle : TFileHandle) : TError;
+begin
+    ClearFile := ResizeFileInternal(handle, 0, true);
+end;
+
+function SetFileSize(handle : TFileHandle; size : uint64) : TError;
+begin
+    SetFileSize := ResizeFileInternal(handle, size, false);
+end;
+
+function FlushFile(handle : TFileHandle) : TError;
+var
+    fd     : PFileDescriptor;
+    status : TError;
+
+begin
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_WRITE);
+    if status <> eNone then exit(status);
+    if TOpenMode(fd^.OpenMode) = omRead then exit(eReadOnly);
+    if (fd^.Volume = nil) or (fd^.Volume^.filesystem = nil) or (fd^.Volume^.filesystem^.flushFileCallback = nil) then exit(eNotSupported);
+    status := BeginVolumeMutation(fd);
+    if status <> eNone then exit(status);
+    status := fd^.Volume^.filesystem^.flushFileCallback(fd^.Volume, fd^.Directory, fd^.FileName, fd^.FSPrivate);
+    EndVolumeMutation(fd);
+    FlushFile := status;
+end;
+
+function PrepareFileReplacement(handle : TFileHandle) : TError;
+var
+    fd     : PFileDescriptor;
+    status : TError;
+
+begin
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_WRITE);
+    if status <> eNone then exit(status);
+    if TOpenMode(fd^.OpenMode) = omRead then exit(eReadOnly);
+    if (fd^.Volume <> nil) and (fd^.Volume^.filesystem <> nil) and fd^.Volume^.filesystem^.wholeValueReplacement then exit(eNone);
+    PrepareFileReplacement := ClearFile(handle);
+end;
+
+function ResolveObjectPath(base : TFileHandle; path : PChar; var absolute : PChar) : TError;
+var
+    fd        : PFileDescriptor;
+    temporary : PChar;
+
+begin
+    absolute := nil;
+    if (path = nil) or (path^ = #0) then exit(eInvalidPath);
+    if (base = 0) or (path^ = '/') then temporary := MakeAbsolutePath(path)
+    else begin
+        fd := fd_get(currentFDTable, base);
+        if (fd = nil) or fd^.ObjectDeleted then exit(eInvalidHandle);
+        if not fd^.IsDirectory then exit(eNotADirectory);
+        if fd^.VFSDir = nil then exit(eInvalidPath);
+        temporary := MakeAbsolutePathFrom(path, fd^.VFSDir);
+    end;
+    if temporary = nil then exit(eOutOfMemory);
+    absolute := evaluatePath(temporary);
+    kfree(void(temporary));
+    if absolute = nil then exit(eOutOfMemory);
+    ResolveObjectPath := eNone;
+end;
+
+function ResolveObjectParent(absolute : PChar; var volume : PStorage_Volume; var directory, name : PChar) : TError;
+var
+    index    : uint32;
+    last     : uint32;
+    parent   : PChar;
+    relative : PChar;
+    obj      : PVFSObject;
+
+begin
+    volume := nil;
+    directory := nil;
+    name := nil;
+    last := 0;
+    index := 0;
+    while absolute[index] <> #0 do begin
+        if absolute[index] = '/' then last := index;
+        inc(index);
+    end;
+    if index <= last + 1 then exit(eInvalidPath);
+    parent := vfsParentDir(absolute);
+    if parent = nil then exit(eOutOfMemory);
+    relative := nil;
+    obj := GetObjectFromPathEx(parent, relative);
+    kfree(void(parent));
+    if (obj = nil) or (obj^.ObjectType <> otDRIVE) then begin
+        if relative <> nil then kfree(void(relative));
+        exit(eNotSupported);
+    end;
+    volume := PStorage_Volume(obj^.Reference);
+    if not VolumeCanDispatch(volume) then begin
+        if relative <> nil then kfree(void(relative));
+        exit(eDeviceRemoved);
+    end;
+    if relative = nil then directory := stringCopy('')
+    else begin
+        index := 0;
+        while relative[index] = '/' do inc(index);
+        directory := stringCopy(@relative[index]);
+        kfree(void(relative));
+    end;
+    name := stringCopy(@absolute[last + 1]);
+    if (directory = nil) or (name = nil) then begin
+        if directory <> nil then kfree(void(directory));
+        if name <> nil then kfree(void(name));
+        directory := nil;
+        name := nil;
+        exit(eOutOfMemory);
+    end;
+    ResolveObjectParent := eNone;
+end;
+
+procedure BindObjectAccess(handle : TFileHandle; access : uint32);
+var
+    fd : PFileDescriptor;
+
+begin
+    fd := fd_get(currentFDTable, handle);
+    if fd = nil then exit;
+    fd^.PublicHandle := true;
+    fd^.PublicAccess := access;
+end;
+
+function OpenObject(base : TFileHandle; path : PChar; access, options, disposition : uint32; var handle : TFileHandle) : TError;
+var
+    absolute : PChar;
+    status   : TError;
+    mode     : TOpenMode;
+
+begin
+    handle := 0;
+    if (access = 0) or ((access and not uint32(OBJECT_ACCESS_ALL)) <> 0) then exit(eInvalidArgument);
+    if options > 2 then exit(eNotSupported);
+    if (disposition <> 0) and (disposition <> 1) then exit(eNotSupported);
+    if (disposition = 1) and ((access and OBJECT_ACCESS_WRITE) = 0) then exit(ePermissionDenied);
+    status := ResolveObjectPath(base, path, absolute);
+    if status <> eNone then exit(status);
+    if options = 1 then begin
+        if disposition <> 0 then status := eNotSupported
+        else status := OpenVirtualLink(absolute, access, disposition, false, handle);
+        kfree(void(absolute));
+        exit(status);
+    end;
+    handle := OpenDirectory(absolute, @status);
+    if (handle = 0) and (options = 0) and ((status = eNotADirectory) or (status = eDirectoryDoesNotExist) or (status = eFileDoesNotExist)) then begin
+        mode := omRead;
+        if (access and OBJECT_ACCESS_WRITE) <> 0 then mode := omReadWrite;
+        handle := OpenFile(absolute, mode, @status);
+    end;
+    kfree(void(absolute));
+    if handle = 0 then begin
+        if status = eNone then status := eUnknown;
+        exit(status);
+    end;
+    BindObjectAccess(handle, access);
+    if disposition = 1 then status := PrepareFileReplacement(handle);
+    if status <> eNone then begin
+        CloseFile(handle);
+        handle := 0;
+    end;
+    OpenObject := status;
+end;
+
+function CreateDirectoryObject(absolute : PChar; access : uint32; var handle : TFileHandle) : TError;
+var
+    flags    : uint32;
+    table    : PFDTable;
+    fd       : PFileDescriptor;
+    volume   : PStorage_Volume;
+    dir      : PChar;
+    name     : PChar;
+    relative : PChar;
+    prefix   : PChar;
+    fullPath : PChar;
+    context  : Pointer;
+    status   : TError;
+    rawError : uint32;
+    slot     : uint32;
+
+begin
+    handle := 0;
+    status := ResolveObjectParent(absolute, volume, dir, name);
+    if status <> eNone then exit(status);
+    table := currentFDTable;
+    slot := fd_alloc(table);
+    if slot = 0 then status := eTooManyOpenFiles
+    else if (volume^.filesystem^.createDirectoryHandleCallback = nil) and
+        ((volume^.filesystem^.createDirCallback = nil) or (volume^.filesystem^.openDirectoryCallback <> nil)) then status := eNotSupported;
+    relative := nil;
+    fullPath := nil;
+    if status = eNone then begin
+        fullPath := stringCopy(absolute);
+        if dir^ = #0 then relative := stringCopy(name)
+        else begin
+            prefix := stringConcat(dir, '/');
+            if prefix <> nil then begin
+                relative := stringConcat(prefix, name);
+                kfree(void(prefix));
+            end;
+        end;
+        if (relative = nil) or (fullPath = nil) then status := eOutOfMemory;
+    end;
+    if status <> eNone then begin
+        if relative <> nil then kfree(void(relative));
+        if fullPath <> nil then kfree(void(fullPath));
+        kfree(void(dir));
+        kfree(void(name));
+        exit(status);
+    end;
+    fd := @table^.Entries[slot - 1];
+    memset(uint32(fd), 0, SizeOf(TFileDescriptor));
+    fd^.Volume := volume;
+    fd^.Directory := relative;
+    fd^.VFSDir := fullPath;
+    fd^.IsDirectory := true;
+    fd^.PublicHandle := true;
+    fd^.PublicAccess := access;
+    fd^.InUse := true;
+    if not PinVolumeHandle(fd) then status := eDeviceRemoved
+    else begin
+        context := nil;
+        flags := LockVFS;
+        inc(CurrentProcess^.PendingStorageTransfers);
+        UnlockVFS(flags);
+        if volume^.filesystem^.createDirectoryHandleCallback <> nil then
+            status := volume^.filesystem^.createDirectoryHandleCallback(volume, dir, name, context)
+        else begin
+            rawError := Ord(eUnknown);
+            volume^.filesystem^.createDirCallback(volume, dir, name, $10, @rawError);
+            if rawError <= Ord(High(TError)) then status := TError(rawError) else status := eUnknown;
+        end;
+        fd^.FSPrivate := context;
+        fd^.FSCloseHook := Pointer(volume^.filesystem^.closeDirectoryCallback);
+        if status = eNone then VFS_OnMutation(weCreated, absolute, absolute, volume, dir);
+        fd_end_async(fd);
+        flags := LockVFS;
+        dec(CurrentProcess^.PendingStorageTransfers);
+        UnlockVFS(flags);
+    end;
+    kfree(void(dir));
+    kfree(void(name));
+    if status = eNone then handle := slot else fd_close(table, slot);
+    if CurrentProcess^.PendingMsg = smKill then proc.mgr.proc_exit(High(uint32));
+    CreateDirectoryObject := status;
+end;
+
+function CreateObject(base : TFileHandle; path : PChar; kind, access, options, disposition : uint32; var handle : TFileHandle) : TError;
+var
+    absolute : PChar;
+    status   : TError;
+    volume   : PStorage_Volume;
+    dir      : PChar;
+    name     : PChar;
+    fd       : PFileDescriptor;
+    pending  : Boolean;
+
+begin
+    handle := 0;
+    if (access = 0) or ((access and not uint32(OBJECT_ACCESS_ALL)) <> 0) then exit(eInvalidArgument);
+    if (options <> 0) and (options <> 2) and not ((kind = 3) and (options = 1)) then exit(eNotSupported);
+    if (disposition < 2) or (disposition > 4) then exit(eInvalidArgument);
+    if (kind <> 1) and (kind <> 2) and (kind <> 3) then exit(eNotSupported);
+    if (kind = 1) and ((access and OBJECT_ACCESS_WRITE) = 0) then exit(ePermissionDenied);
+    if (kind = 1) and (options = 2) then exit(eNotADirectory);
+    if (kind = 2) and (disposition = 4) then exit(eNotSupported);
+    status := ResolveObjectPath(base, path, absolute);
+    if status <> eNone then exit(status);
+    if kind = 3 then begin
+        if options = 2 then status := eNotADirectory
+        else if (access and OBJECT_ACCESS_WRITE_INFO) = 0 then status := ePermissionDenied
+        else status := OpenVirtualLink(absolute, access, disposition, true, handle);
+    end else if kind = 2 then begin
+        status := CreateDirectoryObject(absolute, access, handle);
+        if (status = eAlreadyExists) or (status = eDirectoryAlreadyExists) then
+            if disposition = 3 then begin
+                handle := OpenDirectory(absolute, @status);
+                if handle <> 0 then BindObjectAccess(handle, access);
+            end;
+    end else begin
+        status := ResolveObjectParent(absolute, volume, dir, name);
+        if status = eNone then begin
+            if (disposition = 2) and (volume^.filesystem^.createExclusiveCallback = nil) then status := eNotSupported;
+            kfree(void(dir));
+            kfree(void(name));
+        end;
+        if status = eNone then begin
+            handle := OpenFile(absolute, omCreate, @status);
+            if handle <> 0 then begin
+                BindObjectAccess(handle, access);
+                fd := fd_get(currentFDTable, handle);
+                if (fd = nil) or (fd^.Volume <> volume) then status := eInvalidPath
+                else if disposition = 2 then status := volume^.filesystem^.createExclusiveCallback(volume, fd^.FSPrivate)
+                else if disposition = 4 then begin
+                    pending := false;
+                    if volume^.filesystem^.pendingCreateCallback <> nil then pending := volume^.filesystem^.pendingCreateCallback(volume, fd^.FSPrivate);
+                    if not pending then status := PrepareFileReplacement(handle);
+                end;
+            end else if status = eNone then status := eUnknown;
+        end;
+    end;
+    kfree(void(absolute));
+    if (status <> eNone) and (handle <> 0) then begin
+        CloseFile(handle);
+        handle := 0;
+    end;
+    CreateObject := status;
+end;
+
+function DeleteVirtualLink(handle : TFileHandle) : TError;
+var
+    flags      : uint32;
+    fd         : PFileDescriptor;
+    link       : PVFSObject;
+    parentPath : PChar;
+    linkPath   : PChar;
+    status     : TError;
+
+begin
+    parentPath := nil;
+    linkPath := nil;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_DELETE);
+    if status = eNone then begin
+        if fd^.LinkPending then fd^.ObjectDeleted := true
+        else begin
+            link := FindNamespaceIdentity(Root, fd^.LinkIdentity, otSYMLINK);
+            if link = nil then status := eInvalidHandle
+            else begin
+                parentPath := getAbsolutePath(link^.Parent);
+                linkPath := getAbsolutePath(link);
+                core.ds.hashmap.delete(PHashMap(link^.Parent^.Reference), link^.ObjectName, false);
+                FreeVFSObjTree(link);
+                fd^.ObjectDeleted := true;
+            end;
+        end;
+    end;
+    UnlockVFS(flags);
+    if linkPath <> nil then begin
+        VFS_OnMutation(weDeleted, parentPath, linkPath, nil, nil);
+        kfree(void(linkPath));
+    end;
+    if parentPath <> nil then kfree(void(parentPath));
+    DeleteVirtualLink := status;
+end;
+
+function RenameVirtualLink(handle, base : TFileHandle; path : PChar; options : uint32) : TError;
+var
+    flags      : uint32;
+    fd         : PFileDescriptor;
+    link       : PVFSObject;
+    parent     : PVFSObject;
+    destination : PVFSObject;
+    name       : PChar;
+    nameCopy   : PChar;
+    absolute   : PChar;
+    oldParent  : PChar;
+    oldPath    : PChar;
+    newParent  : PChar;
+    status     : TError;
+
+begin
+    status := ResolveObjectPath(base, path, absolute);
+    if status <> eNone then exit(status);
+    oldParent := nil;
+    oldPath := nil;
+    newParent := nil;
+    flags := LockVFS;
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_RENAME);
+    if status = eNone then begin
+        if fd^.LinkPending then status := eDeviceNotReady
+        else begin
+            link := FindNamespaceIdentity(Root, fd^.LinkIdentity, otSYMLINK);
+            if link = nil then status := eInvalidHandle
+            else status := ResolveVirtualLeaf(absolute, parent, destination, name);
+            if (status = eNone) and (destination <> link) then begin
+                if (destination <> nil) and ((options = 0) or (destination^.ObjectType <> otSYMLINK)) then status := eAlreadyExists
+                else begin
+                    nameCopy := PChar(kalloc(stringSize(name) + 1));
+                    if nameCopy = nil then status := eOutOfMemory
+                    else begin
+                        memcpy(uint32(name), uint32(nameCopy), stringSize(name) + 1);
+                        oldParent := getAbsolutePath(link^.Parent);
+                        oldPath := getAbsolutePath(link);
+                        newParent := getAbsolutePath(parent);
+                        if destination <> nil then begin
+                            core.ds.hashmap.delete(PHashMap(parent^.Reference), name, false);
+                            FreeVFSObjTree(destination);
+                        end;
+                        core.ds.hashmap.add(PHashMap(parent^.Reference), name, void(link));
+                        core.ds.hashmap.delete(PHashMap(link^.Parent^.Reference), link^.ObjectName, false);
+                        kfree(void(link^.ObjectName));
+                        link^.ObjectName := nameCopy;
+                        link^.Parent := parent;
+                    end;
+                end;
+            end;
+        end;
+    end;
+    UnlockVFS(flags);
+    if oldPath <> nil then begin
+        VFS_OnMutation(weRenamed, oldParent, oldPath, nil, nil);
+        VFS_OnMutation(weRenamed, newParent, absolute, nil, nil);
+        kfree(void(oldPath));
+    end;
+    if oldParent <> nil then kfree(void(oldParent));
+    if newParent <> nil then kfree(void(newParent));
+    kfree(void(absolute));
+    RenameVirtualLink := status;
+end;
+
+function DeleteObject(handle : TFileHandle) : TError;
+var
+    fd     : PFileDescriptor;
+    status : TError;
+
+begin
+    fd := fd_get(currentFDTable, handle);
+    if (fd = nil) or fd^.ObjectDeleted then exit(eInvalidHandle);
+    if not fd^.PublicHandle or ((fd^.PublicAccess and OBJECT_ACCESS_DELETE) = 0) then exit(ePermissionDenied);
+    if fd^.IsSymbolicLink then exit(DeleteVirtualLink(handle));
+    if (fd^.Volume = nil) or (fd^.Volume^.filesystem = nil) or (fd^.Volume^.filesystem^.deleteHandleCallback = nil) then exit(eNotSupported);
+    status := BeginVolumeMutation(fd);
+    if status <> eNone then exit(status);
+    status := fd^.Volume^.filesystem^.deleteHandleCallback(fd^.Volume, fd^.FSPrivate);
+    if status = eNone then begin
+        fd^.ObjectDeleted := true;
+        VFS_OnMutation(weDeleted, fd^.VFSDir, fd^.VFSDir, fd^.Volume, fd^.Directory);
+    end;
+    EndVolumeMutation(fd);
+    DeleteObject := status;
+end;
+
+function RenameObject(handle, base : TFileHandle; path : PChar; options : uint32) : TError;
+var
+    fd       : PFileDescriptor;
+    absolute : PChar;
+    volume   : PStorage_Volume;
+    dir      : PChar;
+    name     : PChar;
+    newDir   : PChar;
+    newPath  : PChar;
+    prefix   : PChar;
+    status   : TError;
+
+begin
+    if options > 1 then exit(eInvalidArgument);
+    fd := fd_get(currentFDTable, handle);
+    if (fd = nil) or fd^.ObjectDeleted then exit(eInvalidHandle);
+    if not fd^.PublicHandle or ((fd^.PublicAccess and OBJECT_ACCESS_RENAME) = 0) then exit(ePermissionDenied);
+    if fd^.IsSymbolicLink then exit(RenameVirtualLink(handle, base, path, options));
+    if (fd^.Volume = nil) or (fd^.Volume^.filesystem = nil) or (fd^.Volume^.filesystem^.renameHandleCallback = nil) then exit(eNotSupported);
+    status := BeginVolumeMutation(fd);
+    if status <> eNone then exit(status);
+    status := ResolveObjectPath(base, path, absolute);
+    if status <> eNone then begin
+        EndVolumeMutation(fd);
+        exit(status);
+    end;
+    status := ResolveObjectParent(absolute, volume, dir, name);
+    newDir := nil;
+    newPath := nil;
+    if (status = eNone) and (volume <> fd^.Volume) then status := eNotSupported;
+    if status = eNone then begin
+        if fd^.IsDirectory then begin
+            newPath := stringCopy(absolute);
+            if dir^ = #0 then newDir := stringCopy(name)
+            else begin
+                prefix := stringConcat(dir, '/');
+                if prefix <> nil then begin
+                    newDir := stringConcat(prefix, name);
+                    kfree(void(prefix));
+                end;
+            end;
+        end else begin
+            newDir := stringCopy(dir);
+            newPath := vfsParentDir(absolute);
+        end;
+        if (newDir = nil) or (newPath = nil) then status := eOutOfMemory;
+    end;
+    if status = eNone then begin
+            status := volume^.filesystem^.renameHandleCallback(volume, dir, name, fd^.FSPrivate, options = 1);
+            if status = eNone then begin
+                VFS_OnMutation(weRenamed, fd^.VFSDir, fd^.VFSDir, volume, fd^.Directory);
+                kfree(void(fd^.Directory));
+                kfree(void(fd^.VFSDir));
+                fd^.Directory := newDir;
+                fd^.VFSDir := newPath;
+                newDir := nil;
+                newPath := nil;
+                if not fd^.IsDirectory then begin
+                    kfree(void(fd^.FileName));
+                    fd^.FileName := name;
+                    name := nil;
+                end;
+                VFS_OnMutation(weRenamed, absolute, absolute, volume, dir);
+            end;
+    end;
+    if newDir <> nil then kfree(void(newDir));
+    if newPath <> nil then kfree(void(newPath));
+    if dir <> nil then kfree(void(dir));
+    if name <> nil then kfree(void(name));
+    kfree(void(absolute));
+    EndVolumeMutation(fd);
+    RenameObject := status;
 end;
 
 function CloseFile(Filehandle : TFileHandle) : TError;
@@ -1942,13 +3257,18 @@ begin
     fd := fd_get(currentFDTable, FileHandle);
     if fd = nil then
         CloseFile := eInvalidHandle
-    else if fd_has_async(fd) then
+    else if fd_has_async(fd) and (fd^.HandleRefs <= 1) then
         CloseFile := eFileInUse
     else if fd_close(currentFDTable, FileHandle) then
         CloseFile := eNone
     else
         CloseFile := eInvalidHandle;
     debug.tracer.push_trace('driver.storage.vfs.CloseFile.exit');
+end;
+
+function DuplicateFile(handle : TFileHandle; var duplicateHandle : TFileHandle) : TError;
+begin
+    DuplicateFile := fd_duplicate(currentFDTable, handle, duplicateHandle);
 end;
 
 function FileSize(Filename : pchar; error : PError) : uint32;
@@ -1977,22 +3297,31 @@ end;
 { WriteFileAsync — set up a write and return immediately.
   Callers must keep Buffer alive until Callback fires.
   BytesWritten may be nil; when provided it is filled before Callback. }
-procedure WriteFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesWritten : puint32; Callback : TIOCallback; CallbackData : pointer);
+procedure WriteFileAsyncInternal(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; bytesWritten : PUInt32; callback : TIOCallback; callbackData : Pointer; strict : Boolean);
 var
     fd       : PFileDescriptor;
     vol      : PStorage_Volume;
     padSize  : uint32;
     ctx      : PVFSWriteAsyncCtx;
+    status   : TError;
+    empty    : uint8;
 begin
     debug.tracer.push_trace('driver.storage.vfs.WriteFileAsync.enter');
     if BytesWritten <> nil then BytesWritten^ := 0;
 
-    fd := fd_get(currentFDTable, FileHandle);
+    fd := fd_get(currentFDTable, handle);
+    if strict then begin
+        status := CheckObjectAccess(fd, OBJECT_ACCESS_WRITE);
+        if status <> eNone then begin
+            if callback <> nil then callback(status, callbackData);
+            exit;
+        end;
+    end;
     if fd = nil then begin
         if Callback <> nil then Callback(eInvalidHandle, CallbackData);
         exit;
     end;
-    if fd^.IsDirectory then begin
+    if fd^.IsDirectory or fd^.IsSymbolicLink then begin
         if Callback <> nil then Callback(eNotSupported, CallbackData);
         exit;
     end;
@@ -2002,20 +3331,34 @@ begin
         exit;
     end;
 
-    if Buffer = nil then begin
+    if (buffer = nil) and (not strict or (length <> 0)) then begin
         if Callback <> nil then Callback(eInvalidArgument, CallbackData);
         exit;
+    end;
+    if strict and (uint64(position) + length > High(uint32)) then begin
+        if callback <> nil then callback(eOutOfRange, callbackData);
+        exit;
+    end;
+    if buffer = nil then begin
+        empty := 0;
+        buffer := @empty;
     end;
 
     { Device dispatch: sync call + immediate callback }
     if fd^.DeviceOps <> nil then begin
+        if strict and (PVFSDeviceOps(fd^.DeviceOps)^.Write = nil) then begin
+            if callback <> nil then callback(eNotSupported, callbackData);
+            exit;
+        end;
         if PVFSDeviceOps(fd^.DeviceOps)^.Write <> nil then
             padSize := PVFSDeviceOps(fd^.DeviceOps)^.Write(fd^.DeviceData, Position, Buffer, Length)
         else
             padSize := 0;
 
         if BytesWritten <> nil then BytesWritten^ := padSize;
-        if Callback <> nil then Callback(eNone, CallbackData);
+        status := eNone;
+        if strict and (padSize = 0) then status := eTransferUnknown;
+        if Callback <> nil then Callback(status, CallbackData);
         debug.tracer.push_trace('driver.storage.vfs.WriteFileAsync.exit');
         exit;
     end;
@@ -2023,6 +3366,12 @@ begin
     vol := fd^.Volume;
     if (vol = nil) or (vol^.filesystem = nil) then begin
         if Callback <> nil then Callback(eInvalidArgument, CallbackData);
+        exit;
+    end;
+    if strict and (length = 0) and (vol^.filesystem^.writeOffsetStatusCallback = nil) then begin
+        status := eNotSupported;
+        if vol^.filesystem^.positionedIO and (vol^.device <> nil) then status := eNone;
+        if callback <> nil then callback(status, callbackData);
         exit;
     end;
 
@@ -2033,7 +3382,21 @@ begin
     if vol^.device <> nil then
         VFS_OnMutation(weModified, fd^.VFSDir, fd^.VFSDir, vol, fd^.Directory);
 
-    if vol^.filesystem^.writeOffsetAsyncCallback <> nil then begin
+    if strict and (vol^.filesystem^.writeOffsetStatusCallback <> nil) then begin
+        if not PinVolumeHandle(fd) then begin
+            if callback <> nil then callback(eDeviceRemoved, callbackData);
+            exit;
+        end;
+        padSize := 0;
+        status := vol^.filesystem^.writeOffsetStatusCallback(vol, fd^.Directory, fd^.FileName,
+            position, PUInt32(buffer), length, fd^.FSPrivate, padSize);
+        if (status = eNone) and (vol^.device = nil) then
+            VFS_OnMutation(weModified, fd^.VFSDir, fd^.VFSDir, vol, fd^.Directory);
+        if (padSize > 0) and (position + padSize > fd^.DataSize) then fd^.DataSize := position + padSize;
+        fd_end_async(fd);
+        if bytesWritten <> nil then bytesWritten^ := padSize;
+        if callback <> nil then callback(status, callbackData);
+    end else if vol^.filesystem^.writeOffsetAsyncCallback <> nil then begin
         if not PinVolumeHandle(fd) then begin
             if Callback <> nil then Callback(eInvalidHandle, CallbackData);
             debug.tracer.push_trace('driver.storage.vfs.WriteFileAsync.exit');
@@ -2072,12 +3435,19 @@ begin
         end;
         fd_end_async(fd);
         if BytesWritten <> nil then BytesWritten^ := padSize;
-        if Callback <> nil then Callback(eNone, CallbackData);
+        status := eNone;
+        if strict and (padSize = 0) and (length <> 0) then status := eTransferUnknown;
+        if Callback <> nil then Callback(status, CallbackData);
     end else begin
         if Callback <> nil then Callback(eNotSupported, CallbackData);
     end;
 
     debug.tracer.push_trace('driver.storage.vfs.WriteFileAsync.exit');
+end;
+
+procedure WriteFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesWritten : puint32; Callback : TIOCallback; CallbackData : pointer);
+begin
+    WriteFileAsyncInternal(FileHandle, Position, Buffer, Length, BytesWritten, Callback, CallbackData, false);
 end;
 
 { OpenFileAsync — resolve the path, allocate an FD, query file size.
@@ -2388,7 +3758,7 @@ end;
 
 { VFS Functions }
 
-function newVirtualDirectory(Path : pchar) : TError;
+function NewVirtualDirectoryLocked(Path : pchar) : TError;
 var
     AbsPath               : pchar;
     SplitPath             : PLinkedListBase;
@@ -2401,8 +3771,8 @@ var
     Key                   : pchar;
 
 begin
-    debug.tracer.push_trace('driver.storage.vfs.newVirtualDirectory.enter');
-    newVirtualDirectory := eUnknown;
+    debug.tracer.push_trace('driver.storage.vfs.NewVirtualDirectoryLocked.enter');
+    NewVirtualDirectoryLocked := eUnknown;
 
     AbsPath := MakeAbsolutePath(Path);
     SplitPath := STRLL_FromString(AbsPath, '/');
@@ -2411,8 +3781,8 @@ begin
     splitSize := STRLL_Size(SplitPath);
     if splitSize = 0 then begin
         STRLL_Free(SplitPath);
-        newVirtualDirectory := eInvalidPath;
-        debug.tracer.push_trace('driver.storage.vfs.newVirtualDirectory.exit');
+        NewVirtualDirectoryLocked := eInvalidPath;
+        debug.tracer.push_trace('driver.storage.vfs.NewVirtualDirectoryLocked.exit');
         exit;
     end;
 
@@ -2422,13 +3792,13 @@ begin
     kfree(void(ParentDirectoryPath));
 
     if Obj = nil then begin
-        newVirtualDirectory := eDirectoryDoesNotExist;
+        NewVirtualDirectoryLocked := eDirectoryDoesNotExist;
     end else begin
         Case Obj^.ObjectType of
             otDRIVE, otDEVICE, otVFILE:begin
-                newVirtualDirectory := eNotADirectory;
+                NewVirtualDirectoryLocked := eNotADirectory;
                 STRLL_Free(SplitPath);
-                debug.tracer.push_trace('driver.storage.vfs.newVirtualDirectory.shortexit');
+                debug.tracer.push_trace('driver.storage.vfs.NewVirtualDirectoryLocked.shortexit');
                 exit;
             end;
         end;
@@ -2440,14 +3810,24 @@ begin
             Entry^.ObjectName := stringCopy(ObjectName);
             Entry^.Parent := Obj;
             core.ds.hashmap.add(Map, stringCopy(Key), void(Entry));
-            newVirtualDirectory := eNone;
+            NewVirtualDirectoryLocked := eNone;
         end else begin
-            newVirtualDirectory := eDirectoryAlreadyExists;
+            NewVirtualDirectoryLocked := eDirectoryAlreadyExists;
         end;
     end;
 
     STRLL_Free(SplitPath);
-    debug.tracer.push_trace('driver.storage.vfs.newVirtualDirectory.exit');
+    debug.tracer.push_trace('driver.storage.vfs.NewVirtualDirectoryLocked.exit');
+end;
+
+function newVirtualDirectory(Path : pchar) : TError;
+var
+    flags : uint32;
+
+begin
+    flags := LockVFS;
+    newVirtualDirectory := NewVirtualDirectoryLocked(Path);
+    UnlockVFS(flags);
 end;
 
 { Recursively free a VFS object tree (vdirs + symlinks).
@@ -2488,7 +3868,7 @@ begin
     kfree(void(obj));
 end;
 
-procedure RemoveVirtualTree(Path : pchar);
+procedure RemoveVirtualTreeLocked(Path : pchar);
 var
     splitPath  : PLinkedListBase;
     parentPath : pchar;
@@ -2538,6 +3918,16 @@ begin
 
     { Recursively free the object tree }
     FreeVFSObjTree(childObj);
+end;
+
+procedure RemoveVirtualTree(Path : pchar);
+var
+    flags : uint32;
+
+begin
+    flags := LockVFS;
+    RemoveVirtualTreeLocked(Path);
+    UnlockVFS(flags);
 end;
 
 function GetWorkingDirectory : pchar;
@@ -2622,6 +4012,7 @@ begin
             obj  := PVFSObject(item^.Data);
             if obj <> nil then begin
                 if obj^.ObjectName <> nil then kfree(void(obj^.ObjectName));
+                if (obj^.ObjectType = otSYMLINK) and (obj^.Reference <> nil) then kfree(void(obj^.Reference));
                 kfree(void(obj));
             end;
             if item^.Key <> nil then kfree(void(item^.Key));
@@ -2810,25 +4201,74 @@ begin
     debug.tracer.push_trace('driver.storage.vfs.FileSizeFromHandle.exit');
 end;
 
+function GetFileSizeEx(handle : TFileHandle; var size : uint32) : TError;
+var
+    fd     : PFileDescriptor;
+    status : TError;
+
+begin
+    size := 0;
+    fd := fd_get(currentFDTable, handle);
+    status := CheckObjectAccess(fd, OBJECT_ACCESS_INFO or OBJECT_ACCESS_READ or OBJECT_ACCESS_WRITE);
+    if status <> eNone then exit(status);
+    if fd^.IsDirectory or fd^.IsSymbolicLink then exit(eNotSupported);
+    if fd^.DeviceOps <> nil then begin
+        if PVFSDeviceOps(fd^.DeviceOps)^.Size = nil then exit(eNotSupported);
+        size := PVFSDeviceOps(fd^.DeviceOps)^.Size(fd^.DeviceData);
+        exit(eNone);
+    end;
+    if not PinVolumeHandle(fd) then exit(eDeviceRemoved);
+    status := eNone;
+    if fd^.Volume^.filesystem^.fileSizeStatusCallback <> nil then begin
+        status := fd^.Volume^.filesystem^.fileSizeStatusCallback(fd^.Volume, fd^.Directory, fd^.FileName, fd^.FSPrivate, size);
+        if status = eNone then fd^.DataSize := size;
+    end else begin
+        RefreshHandleSize(fd);
+        size := fd^.DataSize;
+        if (size = 0) and not (SupportsPosition(fd) and (fd^.Volume^.device <> nil)) then status := eTransferUnknown;
+    end;
+    fd_end_async(fd);
+    GetFileSizeEx := status;
+end;
+
 { ===================== Async Read ========================================== }
 
-procedure ReadFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesRead : puint32; Callback : TIOCallback; CallbackData : pointer);
+procedure ReadFileAsyncInternal(handle : TFileHandle; position : uint32; buffer : PUInt8; length : uint32; bytesRead : PUInt32; callback : TIOCallback; callbackData : Pointer; strict : Boolean);
 var
     fd       : PFileDescriptor;
     copyLen  : uint32;
     ctx      : PVFSReadAsyncCtx;
+    status   : TError;
 begin
     debug.tracer.push_trace('driver.storage.vfs.ReadFileAsync.enter');
 
-    fd := fd_get(currentFDTable, FileHandle);
+    fd := fd_get(currentFDTable, handle);
+    if strict then begin
+        status := CheckObjectAccess(fd, OBJECT_ACCESS_READ);
+        if status <> eNone then begin
+            if bytesRead <> nil then bytesRead^ := 0;
+            if callback <> nil then callback(status, callbackData);
+            exit;
+        end;
+    end;
     if fd = nil then begin
         if BytesRead <> nil then BytesRead^ := 0;
         if Callback <> nil then Callback(eInvalidHandle, CallbackData);
         exit;
     end;
-    if fd^.IsDirectory then begin
+    if fd^.IsDirectory or fd^.IsSymbolicLink then begin
         if BytesRead <> nil then BytesRead^ := 0;
         if Callback <> nil then Callback(eNotSupported, CallbackData);
+        exit;
+    end;
+    if strict and (TOpenMode(fd^.OpenMode) = omWrite) then begin
+        if bytesRead <> nil then bytesRead^ := 0;
+        if callback <> nil then callback(eWriteOnly, callbackData);
+        exit;
+    end;
+    if strict and (length = 0) then begin
+        if bytesRead <> nil then bytesRead^ := 0;
+        if callback <> nil then callback(eNone, callbackData);
         exit;
     end;
 
@@ -2840,13 +4280,21 @@ begin
 
     { Device dispatch: sync call + immediate callback }
     if fd^.DeviceOps <> nil then begin
+        if strict and (PVFSDeviceOps(fd^.DeviceOps)^.Read = nil) then begin
+            if bytesRead <> nil then bytesRead^ := 0;
+            if callback <> nil then callback(eNotSupported, callbackData);
+            exit;
+        end;
+        copyLen := 0;
         if PVFSDeviceOps(fd^.DeviceOps)^.Read <> nil then begin
             copyLen := PVFSDeviceOps(fd^.DeviceOps)^.Read(fd^.DeviceData, Position, Buffer, Length);
             if BytesRead <> nil then BytesRead^ := copyLen;
         end else begin
             if BytesRead <> nil then BytesRead^ := 0;
         end;
-        if Callback <> nil then Callback(eNone, CallbackData);
+        status := eNone;
+        if strict and (copyLen = 0) then status := eTransferUnknown;
+        if Callback <> nil then Callback(status, CallbackData);
         debug.tracer.push_trace('driver.storage.vfs.ReadFileAsync.exit');
         exit;
     end;
@@ -2854,7 +4302,8 @@ begin
     { On-demand read via readOffsetCallback }
     if (fd^.Volume = nil) or (fd^.Volume^.filesystem = nil)
        or ((fd^.Volume^.filesystem^.readOffsetAsyncCallback = nil)
-           and (fd^.Volume^.filesystem^.readOffsetCallback = nil)) then begin
+           and (fd^.Volume^.filesystem^.readOffsetCallback = nil)
+           and (not strict or (fd^.Volume^.filesystem^.readOffsetStatusCallback = nil))) then begin
         if BytesRead <> nil then BytesRead^ := 0;
         if Callback <> nil then Callback(eNotSupported, CallbackData);
         exit;
@@ -2865,11 +4314,34 @@ begin
         if Callback <> nil then Callback(eDeviceRemoved, CallbackData);
         exit;
     end;
-    RefreshHandleSize(fd);
+    if strict and (fd^.Volume^.filesystem^.readOffsetStatusCallback <> nil) then begin
+        copyLen := 0;
+        status := fd^.Volume^.filesystem^.readOffsetStatusCallback(fd^.Volume, fd^.Directory, fd^.FileName,
+            position, PUInt32(buffer), length, fd^.FSPrivate, copyLen);
+        fd_end_async(fd);
+        if bytesRead <> nil then bytesRead^ := copyLen;
+        if callback <> nil then callback(status, callbackData);
+        exit;
+    end;
+    if strict and (fd^.Volume^.filesystem^.fileSizeStatusCallback <> nil) then begin
+        status := fd^.Volume^.filesystem^.fileSizeStatusCallback(fd^.Volume, fd^.Directory, fd^.FileName, fd^.FSPrivate, copyLen);
+        if status <> eNone then begin
+            fd_end_async(fd);
+            if bytesRead <> nil then bytesRead^ := 0;
+            if callback <> nil then callback(status, callbackData);
+            exit;
+        end;
+        fd^.DataSize := copyLen;
+    end else RefreshHandleSize(fd);
     if Position >= fd^.DataSize then begin
+        status := eNone;
+        if strict then begin
+            if SupportsPosition(fd) then status := eEndOfData
+            else status := eTransferUnknown;
+        end;
         fd_end_async(fd);
         if BytesRead <> nil then BytesRead^ := 0;
-        if Callback <> nil then Callback(eNone, CallbackData);
+        if Callback <> nil then Callback(status, CallbackData);
         exit;
     end;
 
@@ -2902,9 +4374,16 @@ begin
         fd_end_async(fd);
 
         if BytesRead <> nil then BytesRead^ := copyLen;
-        if Callback <> nil then Callback(eNone, CallbackData);
+        status := eNone;
+        if strict and (copyLen = 0) then status := eTransferUnknown;
+        if Callback <> nil then Callback(status, CallbackData);
     end;
     debug.tracer.push_trace('driver.storage.vfs.ReadFileAsync.exit');
+end;
+
+procedure ReadFileAsync(FileHandle : TFileHandle; Position : uint32; Buffer : puint8; Length : uint32; BytesRead : puint32; Callback : TIOCallback; CallbackData : pointer);
+begin
+    ReadFileAsyncInternal(FileHandle, Position, Buffer, Length, BytesRead, Callback, CallbackData, false);
 end;
 
 { ===================== Async Delete ======================================== }
@@ -3132,86 +4611,49 @@ end;
 
 function CreateSymlink(LinkPath : pchar; TargetPath : pchar) : TError;
 var
-    parentObj   : PVFSObject;
-    linkObj     : PVFSObject;
-    ht          : PHashMap;
-    splitPath   : PLinkedListBase;
-    linkName    : pchar;
-    parentPath  : pchar;
-    targetCopy  : pchar;
+    flags      : uint32;
+    parent     : PVFSObject;
+    link       : PVFSObject;
+    name       : PChar;
+    absolute   : PChar;
+    parentPath : PChar;
+    target     : PChar;
+    status     : TError;
+
 begin
-    debug.tracer.push_trace('driver.storage.vfs.CreateSymlink.enter');
-    CreateSymlink := eUnknown;
-
-    if (LinkPath = nil) or (TargetPath = nil) then begin
-        CreateSymlink := eInvalidArgument;
-        exit;
+    if (LinkPath = nil) or (TargetPath = nil) then exit(eInvalidArgument);
+    if TargetPath^ = #0 then exit(eInvalidArgument);
+    absolute := MakeAbsolutePath(LinkPath);
+    if absolute = nil then exit(eOutOfMemory);
+    target := PChar(kalloc(stringSize(TargetPath) + 1));
+    if target = nil then begin
+        kfree(void(absolute));
+        exit(eOutOfMemory);
     end;
-
-    { Split link path into parent + leaf name }
-    splitPath := STRLL_FromString(LinkPath, '/');
-    if STRLL_Size(splitPath) = 0 then begin
-        STRLL_Free(splitPath);
-        CreateSymlink := eInvalidPath;
-        exit;
+    memcpy(uint32(TargetPath), uint32(target), stringSize(TargetPath) + 1);
+    parentPath := nil;
+    flags := LockVFS;
+    status := ResolveVirtualLeaf(absolute, parent, link, name);
+    if status = eDirectoryDoesNotExist then status := eInvalidPath
+    else if status = eNotSupported then status := eNotADirectory;
+    if status = eNone then begin
+        if link <> nil then status := eAlreadyExists
+        else begin
+            status := PublishVirtualLink(parent, name, target, link);
+            if status = eNone then parentPath := getAbsolutePath(parent);
+        end;
     end;
-
-    linkName := STRLL_Get(splitPath, STRLL_Size(splitPath) - 1);
-    parentPath := CombineToAbsolutePath(splitPath, STRLL_Size(splitPath) - 1);
-
-    parentObj := GetObjectFromPath(parentPath);
-    if parentObj = nil then begin
-        kfree(void(parentPath));
-        STRLL_Free(splitPath);
-        CreateSymlink := eInvalidPath;
-        exit;
-    end;
-
-    if parentObj^.ObjectType <> otVDIRECTORY then begin
-        kfree(void(parentPath));
-        STRLL_Free(splitPath);
-        CreateSymlink := eNotADirectory;
-        exit;
-    end;
-
-    ht := PHashMap(parentObj^.Reference);
-    if ht = nil then begin
-        kfree(void(parentPath));
-        STRLL_Free(splitPath);
-        CreateSymlink := eUnknown;
-        exit;
-    end;
-
-    { Check for existing entry with same name }
-    if core.ds.hashmap.get(ht, linkName) <> nil then begin
-        kfree(void(parentPath));
-        STRLL_Free(splitPath);
-        CreateSymlink := eAlreadyExists;
-        exit;
-    end;
-
-    targetCopy := stringCopy(TargetPath);
-
-    linkObj := PVFSObject(kalloc(sizeof(TVFSObject)));
-    linkObj^.Parent     := parentObj;
-    linkObj^.ObjectName := stringCopy(linkName);
-    linkObj^.ObjectType := otSYMLINK;
-    linkObj^.Reference  := void(targetCopy);
-    linkObj^.FileSize   := 0;
-
-    core.ds.hashmap.add(ht, stringCopy(linkName), void(linkObj));
-    CreateSymlink := eNone;
-
-    VFS_OnMutation(weCreated, parentPath, LinkPath, nil, nil);
-
-    kfree(void(parentPath));
-    STRLL_Free(splitPath);
-    debug.tracer.push_trace('driver.storage.vfs.CreateSymlink.exit');
+    UnlockVFS(flags);
+    if status = eNone then VFS_OnMutation(weCreated, parentPath, absolute, nil, nil)
+    else kfree(void(target));
+    if parentPath <> nil then kfree(void(parentPath));
+    kfree(void(absolute));
+    CreateSymlink := status;
 end;
 
 { ===================== Device Nodes ======================================== }
 
-function RegisterDevice(Path : pchar; Ops : PVFSDeviceOps; DevData : pointer) : TError;
+function RegisterDeviceLocked(Path : pchar; Ops : PVFSDeviceOps; DevData : pointer) : TError;
 var
     parentObj  : PVFSObject;
     devObj     : PVFSObject;
@@ -3222,18 +4664,18 @@ var
     devName    : pchar;
     parentPath : pchar;
 begin
-    debug.tracer.push_trace('driver.storage.vfs.RegisterDevice.enter');
-    RegisterDevice := eUnknown;
+    debug.tracer.push_trace('driver.storage.vfs.RegisterDeviceLocked.enter');
+    RegisterDeviceLocked := eUnknown;
 
     if (Path = nil) or (Ops = nil) then begin
-        RegisterDevice := eInvalidArgument;
+        RegisterDeviceLocked := eInvalidArgument;
         exit;
     end;
 
     splitPath := STRLL_FromString(Path, '/');
     if STRLL_Size(splitPath) = 0 then begin
         STRLL_Free(splitPath);
-        RegisterDevice := eInvalidPath;
+        RegisterDeviceLocked := eInvalidPath;
         exit;
     end;
 
@@ -3244,14 +4686,14 @@ begin
     if parentObj = nil then begin
         kfree(void(parentPath));
         STRLL_Free(splitPath);
-        RegisterDevice := eDirectoryDoesNotExist;
+        RegisterDeviceLocked := eDirectoryDoesNotExist;
         exit;
     end;
 
     if parentObj^.ObjectType <> otVDIRECTORY then begin
         kfree(void(parentPath));
         STRLL_Free(splitPath);
-        RegisterDevice := eNotADirectory;
+        RegisterDeviceLocked := eNotADirectory;
         exit;
     end;
 
@@ -3266,7 +4708,7 @@ begin
     if core.ds.hashmap.get(ht, devName) <> nil then begin
         kfree(void(parentPath));
         STRLL_Free(splitPath);
-        RegisterDevice := eAlreadyExists;
+        RegisterDeviceLocked := eAlreadyExists;
         exit;
     end;
 
@@ -3290,11 +4732,21 @@ begin
     devObj^.FileSize   := 0;
 
     core.ds.hashmap.add(ht, stringCopy(devName), void(devObj));
-    RegisterDevice := eNone;
+    RegisterDeviceLocked := eNone;
 
     kfree(void(parentPath));
     STRLL_Free(splitPath);
-    debug.tracer.push_trace('driver.storage.vfs.RegisterDevice.exit');
+    debug.tracer.push_trace('driver.storage.vfs.RegisterDeviceLocked.exit');
+end;
+
+function RegisterDevice(Path : pchar; Ops : PVFSDeviceOps; DevData : pointer) : TError;
+var
+    flags : uint32;
+
+begin
+    flags := LockVFS;
+    RegisterDevice := RegisterDeviceLocked(Path, Ops, DevData);
+    UnlockVFS(flags);
 end;
 
 { ---- Built-in device callbacks ---- }
@@ -3580,6 +5032,7 @@ end;
 { UMOUNT command: UMOUNT <path> }
 procedure VFS_COMMAND_UMOUNT(params : PParamList; stdin_buf, stdout_buf, stderr_buf: POutBuf);
 var
+    flags   : uint32;
     path    : pchar;
     obj     : PVFSObject;
     parentObj : PVFSObject;
@@ -3595,8 +5048,10 @@ begin
 
     path := StringCopy(GetParam(0, params));
 
+    flags := LockVFS;
     obj := GetObjectFromPath(path);
     if obj = nil then begin
+        UnlockVFS(flags);
         io.stdio.bufWriteStr(stdout_buf, 'Path not found: ');
         io.stdio.bufWriteStrLn(stdout_buf, path);
         kfree(void(path));
@@ -3605,6 +5060,7 @@ begin
     end;
 
     if obj^.ObjectType <> otDRIVE then begin
+        UnlockVFS(flags);
         io.stdio.bufWriteStrLn(stdout_buf, 'Path is not a mount point.');
         kfree(void(path));
         debug.tracer.push_trace('driver.storage.vfs.VFS_COMMAND_UMOUNT.exit');
@@ -3621,6 +5077,7 @@ begin
     { Free the object }
     kfree(void(obj^.ObjectName));
     kfree(void(obj));
+    UnlockVFS(flags);
 
     io.stdio.bufWriteStr(stdout_buf, 'Unmounted ');
     io.stdio.bufWriteStrLn(stdout_buf, path);
@@ -3916,7 +5373,7 @@ begin
     timedWait.Process := @timedProcess;
     timedWait.Source := @timedProcess;
     timedWait.Deadline := 100;
-    flags := LockChangeWaits;
+    flags := LockVFS;
     InsertChangeWait(@queueWait);
     InsertChangeWait(@timedWait);
     NotifyChange(queueWait.Source);
@@ -3931,7 +5388,7 @@ begin
     cancelled := queueWait.Closed and (queueProcess.State = psReady);
     RemoveChangeWait(@queueWait);
     RemoveChangeWait(@timedWait);
-    UnlockChangeWaits(flags);
+    UnlockVFS(flags);
     test.harness.Assert(context, wokeQueue, 'publication wakes the matching waiter');
     test.harness.Assert(context, waitedUntilDeadline, 'unrelated publication leaves timed wait parked');
     test.harness.Assert(context, wokeTimed, 'deadline wakes the timed waiter');
@@ -3949,6 +5406,95 @@ begin
         test.harness.Assert(context, AwaitChange(handle, csChildren, revision, 0) = eNotSupported, 'directory wait requires a filesystem opt-in');
         test.harness.Assert(context, CloseFile(handle) = eNone, 'close a directory descriptor');
     end;
+end;
+
+procedure TestVirtualLinkHandles(context : PTestContext);
+var
+    handle    : TFileHandle;
+    duplicate : TFileHandle;
+    observer  : TFileHandle;
+    length    : uint32;
+    kind      : uint32;
+    status    : TError;
+    target    : array[0..15] of Char;
+
+begin
+    status := CreateObject(0, '/utest_vfs/pending-link', 3, OBJECT_ACCESS_INFO or OBJECT_ACCESS_WRITE_INFO, 0, 2, handle);
+    test.harness.Assert(context, status = eNone, 'create pending symbolic link');
+    if status = eNone then begin
+        test.harness.Assert(context, GetObjectFromPath('/utest_vfs/pending-link') = nil, 'pending symbolic link is invisible');
+        test.harness.Assert(context, CloseFile(handle) = eNone, 'close discards pending symbolic link');
+        test.harness.Assert(context, GetObjectFromPath('/utest_vfs/pending-link') = nil, 'discarded symbolic link remains invisible');
+    end;
+    status := CreateObject(0, '/utest_vfs/public-link', 3, OBJECT_ACCESS_INFO or OBJECT_ACCESS_WRITE_INFO or OBJECT_ACCESS_DELETE or OBJECT_ACCESS_RENAME, 0, 2, handle);
+    test.harness.Assert(context, status = eNone, 'reserve public symbolic link');
+    if status <> eNone then exit;
+    test.harness.Assert(context, SetLinkTarget(handle, PChar('/dev'), 4) = eNone, 'setting target publishes symbolic link');
+    test.harness.Assert(context, GetObjectFromPath('/utest_vfs/public-link') = GetObjectFromPath('/dev'), 'normal lookup follows published target');
+    test.harness.Assert(context, GetObjectKind(handle, kind) = eNone, 'query public link type');
+    test.harness.Assert(context, kind = 3, 'no-follow handle has symbolic link kind');
+    test.harness.Assert(context, GetLinkTarget(handle, nil, 0, length) = eNone, 'query link target length');
+    test.harness.Assert(context, length = 4, 'target length excludes terminator');
+    test.harness.Assert(context, GetLinkTarget(handle, @target[0], 2, length) = eBufferTooSmall, 'short target buffer is reported');
+    status := DuplicateFile(handle, duplicate);
+    test.harness.Assert(context, status = eNone, 'duplicate symbolic link descriptor');
+    if status = eNone then begin
+        test.harness.Assert(context, CloseFile(handle) = eNone, 'closing primary retains duplicate');
+        handle := duplicate;
+    end;
+    status := OpenObject(0, '/utest_vfs/public-link', OBJECT_ACCESS_INFO, 1, 0, observer);
+    test.harness.Assert(context, status = eNone, 'open published link without following');
+    test.harness.Assert(context, RenameObject(handle, 0, '/utest_vfs/public-link-moved', 0) = eNone, 'rename link by identity');
+    test.harness.Assert(context, SetLinkTarget(handle, PChar('/mnt'), 4) = eNone, 'replace target through moved link');
+    if observer <> 0 then begin
+        test.harness.Assert(context, GetLinkTarget(observer, @target[0], SizeOf(target), length) = eNone, 'other handle retains renamed link identity');
+        target[4] := #0;
+        test.harness.Assert(context, (length = 4) and stringEquals(@target[0], '/mnt'), 'observer sees updated metadata');
+    end;
+    test.harness.Assert(context, DeleteObject(handle) = eNone, 'delete symbolic link without deleting target');
+    test.harness.Assert(context, GetObjectFromPath('/mnt') <> nil, 'link destination survives deletion');
+    if observer <> 0 then begin
+        test.harness.Assert(context, GetLinkTarget(observer, nil, 0, length) = eInvalidHandle, 'deleted link identity is invalid');
+        CloseFile(observer);
+    end;
+    CloseFile(handle);
+end;
+
+procedure TestDirectoryHandleCursor(context : PTestContext);
+var
+    handle      : TFileHandle;
+    duplicate   : TFileHandle;
+    position    : uint64;
+    required    : uint32;
+    transferred : uint32;
+    buffer      : PUInt8;
+    status      : TError;
+
+begin
+    status := OpenObject(0, '/utest_vfs', OBJECT_ACCESS_READ, 2, 0, handle);
+    test.harness.Assert(context, status = eNone, 'open public directory handle');
+    if status <> eNone then exit;
+    status := DuplicateFile(handle, duplicate);
+    test.harness.Assert(context, status = eNone, 'duplicate directory handle');
+    if status = eNone then begin
+        status := ReadFileCurrent(handle, nil, 0, required);
+        test.harness.Assert(context, (status = eBufferTooSmall) and (required >= SizeOf(TDirectoryReadHeader)), 'directory read reports next record capacity');
+        if (status = eBufferTooSmall) and (required >= SizeOf(TDirectoryReadHeader)) then begin
+            buffer := PUInt8(kalloc(required));
+            if buffer <> nil then begin
+                test.harness.Assert(context, ReadFileCurrent(handle, buffer, required, transferred) = eNone, 'read one whole directory record');
+                test.harness.Assert(context, (transferred = required) and (PDirectoryReadHeader(buffer)^.NextPosition = 1), 'directory record contains next position');
+                test.harness.Assert(context, (TellFile(duplicate, position) = eNone) and (position = 1), 'duplicate shares directory cursor');
+                test.harness.Assert(context, CloseFile(handle) = eNone, 'close primary directory handle');
+                handle := duplicate;
+                duplicate := 0;
+                test.harness.Assert(context, (SeekFile(handle, 0, 0, position) = eNone) and (position = 0), 'remaining duplicate can seek directory');
+                kfree(void(buffer));
+            end;
+        end;
+        if duplicate <> 0 then CloseFile(duplicate);
+    end;
+    CloseFile(handle);
 end;
 
 procedure UnitTest;
@@ -4135,10 +5681,12 @@ begin
     test.harness.Assert(@context, map <> map2, 'two snapshots are distinct pointers');
     FreeDirectoryListing(map);
     FreeDirectoryListing(map2);
+    TestDirectoryHandleCursor(@context);
 
     { ======================================================================= }
     { Phase 4 — CreateSymlink                                                 }
     { ======================================================================= }
+    TestVirtualLinkHandles(@context);
     { Nil args }
     test.harness.Assert(@context, CreateSymlink(nil, '/dev') = eInvalidArgument, 'Symlink nil link = eInvalidArgument');
     test.harness.Assert(@context, CreateSymlink('/utest_vfs/sl', nil) = eInvalidArgument, 'Symlink nil target = eInvalidArgument');

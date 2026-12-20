@@ -776,6 +776,7 @@ begin
     filesystem.readDirCallback := @readDirectoryEntries;
     filesystem.fileSizeCallback := @getFileSize;
     filesystem.readOffsetCallback := @readFileAtOffset;
+    filesystem.positionedIO := true;
     filesystem.detectCallback  := @detect_volumes;
     filesystem.identifyCallback := @identify_volume;
     filesystem.createCallback  := nil;

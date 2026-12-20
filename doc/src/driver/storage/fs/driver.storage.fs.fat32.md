@@ -116,3 +116,7 @@ Not used for FAT32 on partitioned disks (partition table parsing is handled by t
 - The `spc` (sectors per cluster) value is calculated during format based on partition size to keep cluster count within FAT32 valid bounds.
 - Timestamps for directory entries are obtained from `driver.timer.rtc`.
 - The async format path allocates `TFmtContext` on the heap; it is freed in the final state-machine step after firing the callback.
+
+## Public VFS handle operations
+
+FAT32 provides existing-only access checks, positioned I/O, zero-length truncation and a checked filesystem flush. Truncation requires the absence of another open description for the same file. The directory entry is detached before the previous allocation is released. An I/O failure during cluster release may leave detached allocations requiring filesystem repair.

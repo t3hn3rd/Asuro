@@ -21,6 +21,9 @@ procedure FAT32ReleaseVolumeCtx(volume : PStorage_Volume);
 
 function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
 procedure FAT32CloseFile(ctx : pointer);
+function FAT32ClearFileContents(ctx : Pointer) : TError;
+function FAT32FlushFileContents(ctx : Pointer) : TError;
+function FAT32OpenFileAccess(volume : PStorage_Volume; directory, fileName : PChar; writable, allowCreate : Boolean; var fileSize : uint32; var status : TError) : Pointer;
 function FAT32GetFileSize(volume : PStorage_Volume; directory : pchar; fileName : pchar) : uint32;
 function FAT32ReadDirectory(volume : PStorage_Volume; directory : pchar; statusOut : puint32) : PLinkedListBase;
 procedure FAT32CreateDirectory(volume : PStorage_Volume; directory : pchar; dirName : pchar; attributes : uint32; statusOut : puint32);
@@ -127,11 +130,12 @@ end;
 { Register ofi in the volume write-ref table (call once DirLoc is valid). }
 procedure fatRegisterWriteHandle(volCtx : PFATVolumeCtx; ofi : PFATOpenFile);
 var
+    flags    : uint32;
     i        : uint32;
     freeSlot : sint32;
 begin
     if (volCtx = nil) or (ofi = nil) or ofi^.Registered then exit;
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     freeSlot := -1;
     for i := 0 to FAT_OPEN_HANDLE_SLOTS - 1 do begin
         if (volCtx^.WriteRefs[i].Count > 0) and
@@ -139,7 +143,7 @@ begin
            (volCtx^.WriteRefs[i].EntryIdx  = ofi^.DirLoc.EntryIdx) then begin
             volCtx^.WriteRefs[i].Count := volCtx^.WriteRefs[i].Count + 1;
             ofi^.Registered := true;
-            asm popf end;
+            asm push flags; popfd end;
             exit;
         end;
         if (freeSlot < 0) and (volCtx^.WriteRefs[i].Count = 0) then
@@ -152,17 +156,18 @@ begin
         ofi^.Registered := true;
     end;
     { If all slots are full, Registered stays false → truncation skipped for safety }
-    asm popf end;
+    asm push flags; popfd end;
 end;
 
 { Unregister ofi and return the count that was present before decrement. }
 function fatUnregisterWriteHandle(volCtx : PFATVolumeCtx; ofi : PFATOpenFile) : uint32;
 var
+    flags : uint32;
     i : uint32;
 begin
     fatUnregisterWriteHandle := 0;
     if (volCtx = nil) or (ofi = nil) or not ofi^.Registered then exit;
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     for i := 0 to FAT_OPEN_HANDLE_SLOTS - 1 do begin
         if (volCtx^.WriteRefs[i].Count > 0) and
            (volCtx^.WriteRefs[i].SectorLBA = ofi^.DirLoc.SectorLBA) and
@@ -170,11 +175,11 @@ begin
             fatUnregisterWriteHandle := volCtx^.WriteRefs[i].Count;
             volCtx^.WriteRefs[i].Count := volCtx^.WriteRefs[i].Count - 1;
             ofi^.Registered := false;
-            asm popf end;
+            asm push flags; popfd end;
             exit;
         end;
     end;
-    asm popf end;
+    asm push flags; popfd end;
 end;
 
 function fatPreallocClusterCount(bytesPerCluster : uint32) : uint32;
@@ -651,12 +656,13 @@ end;
 
 function fatCtxDetach(volume : PStorage_Volume) : PFATVolumeCtx;
 var
+    flags : uint32;
     prev : PFATVolumeCtxNode;
     node : PFATVolumeCtxNode;
 begin
     fatCtxDetach := nil;
     prev := nil;
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     node := fatCtxListHead;
     while node <> nil do begin
         if node^.Volume = volume then begin
@@ -666,13 +672,13 @@ begin
             else
                 prev^.Next := node^.Next;
             kfree(void(node));
-            asm popf end;
+            asm push flags; popfd end;
             exit;
         end;
         prev := node;
         node := node^.Next;
     end;
-    asm popf end;
+    asm push flags; popfd end;
 end;
 
 procedure fatCtxFree(ctx : PFATVolumeCtx);
@@ -779,42 +785,58 @@ begin
         FAT32GetVolumeInfo := @ctx^.Info;
 end;
 
-procedure fatCacheFlush(cache : PFATCache; volume : PStorage_Volume);
+function fatCacheFlushStatus(cache : PFATCache; volume : PStorage_Volume) : TError;
 var
+    flags   : uint32;
     i       : uint32;
     lba     : uint32;
     doFlush : boolean;
+    status  : TError;
 begin
-    if cache = nil then exit;
+    if cache = nil then exit(eInvalidArgument);
+    fatCacheFlushStatus := eNone;
 
     while true do begin
-        asm pushf; cli end;
+        asm pushfd; cli; pop flags end;
         if not cache^.Busy then begin
             Inc(cache^.Device^.Stats.FatCacheMisses);
             cache^.Busy := true;
-            asm popf end;
+            asm push flags; popfd end;
             break;
         end;
-        asm popf end;
+        asm push flags; popfd end;
         asm hlt end;
     end;
 
     for i := 0 to FAT_CACHE_LINES - 1 do begin
-        asm pushf; cli end;
+        asm pushfd; cli; pop flags end;
         doFlush := cache^.Lines[i].Valid and cache^.Lines[i].Dirty;
         if doFlush then begin
             lba := cache^.FatStart + cache^.Lines[i].SectorIdx;
             cache^.Lines[i].Dirty := false;
             memcpy(uint32(cache^.Data) + (i * 512), uint32(cache^.EvictBuf), 512);
         end;
-        asm popf end;
-        if doFlush then
-            driver.storage.mgr.storage_write(volume^.device, lba, 1, cache^.EvictBuf);
+        asm push flags; popfd end;
+        if doFlush then begin
+            status := driver.storage.mgr.storage_write(volume^.device, lba, 1, cache^.EvictBuf);
+            if status <> eNone then begin
+                asm pushfd; cli; pop flags end;
+                cache^.Lines[i].Dirty := true;
+                asm push flags; popfd end;
+                fatCacheFlushStatus := status;
+                break;
+            end;
+        end;
     end;
 
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     cache^.Busy := false;
-    asm popf end;
+    asm push flags; popfd end;
+end;
+
+procedure fatCacheFlush(cache : PFATCache; volume : PStorage_Volume);
+begin
+    fatCacheFlushStatus(cache, volume);
 end;
 
 procedure FAT32Flush(volume : PStorage_Volume);
@@ -839,6 +861,7 @@ end;
 
 function readFat(volume : PStorage_Volume; cluster : uint32; bootRecord : PBootRecord) : uint32;
 var
+    flags      : uint32;
     ctx        : PFATVolumeCtx;
     cache      : PFATCache;
     fatSecIdx  : uint32;
@@ -863,20 +886,20 @@ begin
     baseSlot := setIdx * FAT_CACHE_WAYS;
     entryOff := cluster mod 128;
 
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     for w := 0 to FAT_CACHE_WAYS - 1 do
         if cache^.Lines[baseSlot + w].Valid and (cache^.Lines[baseSlot + w].SectorIdx = fatSecIdx) then begin
             Inc(cache^.Device^.Stats.FatCacheHits);
             dataPtr := puint32(uint32(cache^.Data) + ((baseSlot + w) * 512));
             readFat := dataPtr[entryOff] and $0FFFFFFF;
             cacheTouch(cache,baseSlot,baseSlot+w);
-            asm popf end;
+            asm push flags; popfd end;
             exit;
         end;
-    asm popf end;
+    asm push flags; popfd end;
 
     while true do begin
-        asm pushf; cli end;
+        asm pushfd; cli; pop flags end;
         if not cache^.Busy then begin
             for w := 0 to FAT_CACHE_WAYS - 1 do
                 if cache^.Lines[baseSlot + w].Valid and (cache^.Lines[baseSlot + w].SectorIdx = fatSecIdx) then begin
@@ -884,7 +907,7 @@ begin
                     dataPtr := puint32(uint32(cache^.Data) + ((baseSlot + w) * 512));
                     readFat := dataPtr[entryOff] and $0FFFFFFF;
                     cacheTouch(cache,baseSlot,baseSlot+w);
-                    asm popf end;
+                    asm push flags; popfd end;
                     exit;
                 end;
             Inc(cache^.Device^.Stats.FatCacheMisses);
@@ -897,10 +920,10 @@ begin
                 memcpy(uint32(dataPtr), uint32(cache^.EvictBuf), 512);
             end;
             cache^.Lines[victim].Valid := false;
-            asm popf end;
+            asm push flags; popfd end;
             break;
         end;
-        asm popf end;
+        asm push flags; popfd end;
         asm hlt end;
     end;
 
@@ -909,18 +932,19 @@ begin
     lba := cache^.FatStart + fatSecIdx;
     driver.storage.mgr.storage_read(cache^.Device, lba, 1, dataPtr);
 
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     cache^.Lines[victim].SectorIdx := fatSecIdx;
     cache^.Lines[victim].Valid := true;
     cache^.Lines[victim].Dirty := false;
     cacheTouch(cache,baseSlot,victim);
     readFat := dataPtr[entryOff] and $0FFFFFFF;
     cache^.Busy := false;
-    asm popf end;
+    asm push flags; popfd end;
 end;
 
-procedure writeFat(volume : PStorage_Volume; cluster : uint32; value : uint32; bootRecord : PBootRecord);
+function writeFatStatus(volume : PStorage_Volume; cluster : uint32; value : uint32; bootRecord : PBootRecord) : TError;
 var
+    flags      : uint32;
     ctx        : PFATVolumeCtx;
     cache      : PFATCache;
     fatSecIdx  : uint32;
@@ -933,16 +957,17 @@ var
     evictLBA   : uint32;
     victim     : uint32;
     w          : uint32;
+    status     : TError;
 begin
     ctx := FAT32GetVolumeCtx(volume);
-    if ctx = nil then exit;
+    if ctx = nil then exit(eDeviceNotReady);
     cache := @ctx^.Cache;
     fatSecIdx := cluster div 128;
     setIdx := fatSecIdx mod FAT_CACHE_SETS;
     baseSlot := setIdx * FAT_CACHE_WAYS;
     entryOff := cluster mod 128;
 
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     for w := 0 to FAT_CACHE_WAYS - 1 do
         if cache^.Lines[baseSlot + w].Valid and (cache^.Lines[baseSlot + w].SectorIdx = fatSecIdx) then begin
             Inc(cache^.Device^.Stats.FatCacheHits);
@@ -953,13 +978,13 @@ begin
                 dataPtr[entryOff] := (dataPtr[entryOff] and $F0000000) or (value and $0FFFFFFF);
             cache^.Lines[baseSlot + w].Dirty := true;
             cacheTouch(cache,baseSlot,baseSlot+w);
-            asm popf end;
-            exit;
+            asm push flags; popfd end;
+            exit(eNone);
         end;
-    asm popf end;
+    asm push flags; popfd end;
 
     while true do begin
-        asm pushf; cli end;
+        asm pushfd; cli; pop flags end;
         if not cache^.Busy then begin
             for w := 0 to FAT_CACHE_WAYS - 1 do
                 if cache^.Lines[baseSlot + w].Valid and (cache^.Lines[baseSlot + w].SectorIdx = fatSecIdx) then begin
@@ -971,8 +996,8 @@ begin
                         dataPtr[entryOff] := (dataPtr[entryOff] and $F0000000) or (value and $0FFFFFFF);
                     cache^.Lines[baseSlot + w].Dirty := true;
                     cacheTouch(cache,baseSlot,baseSlot+w);
-                    asm popf end;
-                    exit;
+                    asm push flags; popfd end;
+                    exit(eNone);
                 end;
             Inc(cache^.Device^.Stats.FatCacheMisses);
             cache^.Busy := true;
@@ -984,19 +1009,36 @@ begin
                 memcpy(uint32(dataPtr), uint32(cache^.EvictBuf), 512);
             end;
             cache^.Lines[victim].Valid := false;
-            asm popf end;
+            asm push flags; popfd end;
             break;
         end;
-        asm popf end;
+        asm push flags; popfd end;
         asm hlt end;
     end;
 
-    if doEvict then
-        driver.storage.mgr.storage_write(cache^.Device, evictLBA, 1, cache^.EvictBuf);
+    if doEvict then begin
+        status := driver.storage.mgr.storage_write(cache^.Device, evictLBA, 1, cache^.EvictBuf);
+        if status <> eNone then begin
+            asm pushfd; cli; pop flags end;
+            cache^.Lines[victim].Valid := true;
+            cache^.Lines[victim].Dirty := true;
+            cache^.Busy := false;
+            asm push flags; popfd end;
+            exit(status);
+        end;
+    end;
     lba := cache^.FatStart + fatSecIdx;
-    driver.storage.mgr.storage_read(cache^.Device, lba, 1, dataPtr);
+    status := driver.storage.mgr.storage_read(cache^.Device, lba, 1, dataPtr);
+    if status <> eNone then begin
+        asm pushfd; cli; pop flags end;
+        cache^.Lines[victim].Valid := false;
+        cache^.Lines[victim].Dirty := false;
+        cache^.Busy := false;
+        asm push flags; popfd end;
+        exit(status);
+    end;
 
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     cache^.Lines[victim].SectorIdx := fatSecIdx;
     cache^.Lines[victim].Valid := true;
     cache^.Lines[victim].Dirty := false;
@@ -1007,7 +1049,13 @@ begin
     cache^.Lines[victim].Dirty := true;
     cacheTouch(cache,baseSlot,victim);
     cache^.Busy := false;
-    asm popf end;
+    asm push flags; popfd end;
+    writeFatStatus := eNone;
+end;
+
+procedure writeFat(volume : PStorage_Volume; cluster : uint32; value : uint32; bootRecord : PBootRecord);
+begin
+    writeFatStatus(volume, cluster, value, bootRecord);
 end;
 
 function runMapEnsureCapacity(var runMap : TFATRunMap; needed : uint32) : boolean;
@@ -1749,6 +1797,7 @@ end;
 
 function FAT32TransferAlloc(volume : PStorage_Volume) : PFATTransferCtx;
 var
+    flags  : uint32;
     volCtx : PFATVolumeCtx;
     ctx    : PFATTransferCtx;
     idx    : uint32;
@@ -1757,11 +1806,11 @@ begin
     volCtx := FAT32GetVolumeCtx(volume);
     if volCtx = nil then exit;
 
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     ctx := PFATTransferCtx(volCtx^.TransferFreeList);
     if ctx <> nil then
         volCtx^.TransferFreeList := pointer(ctx^.Next);
-    asm popf end;
+    asm push flags; popfd end;
 
     if ctx = nil then exit;
     idx := (uint32(ctx) - uint32(volCtx^.TransferPoolBuf)) div sizeof(TFATTransferCtx);
@@ -1774,18 +1823,46 @@ end;
 
 procedure FAT32TransferFree(ctx : PFATTransferCtx);
 var
+    flags  : uint32;
     volCtx : PFATVolumeCtx;
 begin
     if ctx = nil then exit;
     volCtx := ctx^.VolumeCtx;
     if volCtx = nil then exit;
-    asm pushf; cli end;
+    asm pushfd; cli; pop flags end;
     ctx^.Next := PFATTransferCtx(volCtx^.TransferFreeList);
     volCtx^.TransferFreeList := pointer(ctx);
-    asm popf end;
+    asm push flags; popfd end;
 end;
 
-function FAT32OpenFile(volume : PStorage_Volume; directory : pchar; fileName : pchar; var fileSize : uint32) : pointer;
+procedure LockOpenFiles(context : PFATVolumeCtx);
+var
+    flags : uint32;
+
+begin
+    while true do begin
+        asm pushfd; cli; pop flags end;
+        if not context^.OpenBusy then begin
+            context^.OpenBusy := true;
+            asm push flags; popfd end;
+            exit;
+        end;
+        asm push flags; popfd end;
+        asm hlt end;
+    end;
+end;
+
+procedure UnlockOpenFiles(context : PFATVolumeCtx);
+var
+    flags : uint32;
+
+begin
+    asm pushfd; cli; pop flags end;
+    context^.OpenBusy := false;
+    asm push flags; popfd end;
+end;
+
+function fatOpenFileInternal(volume : PStorage_Volume; directory, fileName : PChar; var fileSize : uint32) : Pointer;
 var
     ofi           : PFATOpenFile;
     info          : PFATVolumeInfo;
@@ -1796,7 +1873,7 @@ var
     parentCluster : uint32;
 begin
     fileSize := 0;
-    FAT32OpenFile := nil;
+    fatOpenFileInternal := nil;
     info := FAT32GetVolumeInfo(volume);
     if info = nil then exit;
 
@@ -1856,7 +1933,51 @@ begin
     if namePart <> nil then kfree(void(namePart));
     if extPart <> nil then kfree(void(extPart));
     fileSize := ofi^.ByteSize;
+    fatOpenFileInternal := ofi;
+end;
+
+function FAT32OpenFile(volume : PStorage_Volume; directory, fileName : PChar; var fileSize : uint32) : Pointer;
+var
+    context : PFATVolumeCtx;
+    ofi     : PFATOpenFile;
+
+begin
+    fileSize := 0;
+    FAT32OpenFile := nil;
+    context := FAT32GetVolumeCtx(volume);
+    if context = nil then exit;
+    LockOpenFiles(context);
+    ofi := PFATOpenFile(fatOpenFileInternal(volume, directory, fileName, fileSize));
+    if ofi <> nil then begin
+        ofi^.NextOpen := context^.OpenFiles;
+        context^.OpenFiles := ofi;
+        ofi^.OpenTracked := true;
+    end;
+    UnlockOpenFiles(context);
     FAT32OpenFile := ofi;
+end;
+
+function FAT32OpenFileAccess(volume : PStorage_Volume; directory, fileName : PChar; writable, allowCreate : Boolean; var fileSize : uint32; var status : TError) : Pointer;
+var
+    ofi : PFATOpenFile;
+
+begin
+    FAT32OpenFileAccess := nil;
+    fileSize := 0;
+    status := eFileDoesNotExist;
+    if volume = nil then exit;
+    if writable and ((volume^.device = nil) or not volume^.device^.writable) then begin
+        status := eReadOnly;
+        exit;
+    end;
+    ofi := PFATOpenFile(FAT32OpenFile(volume, directory, fileName, fileSize));
+    if ofi = nil then exit;
+    if not allowCreate and not ofi^.Exists then begin
+        FAT32CloseFile(ofi);
+        exit;
+    end;
+    status := eNone;
+    FAT32OpenFileAccess := ofi;
 end;
 
 procedure FAT32CloseFile(ctx : pointer);
@@ -1872,9 +1993,15 @@ var
     volCtx       : PFATVolumeCtx;
     oldCount     : uint32;
     isLastWriter : boolean;
+    tracked      : PFATOpenFile;
+    previous     : PFATOpenFile;
 begin
     if ctx = nil then exit;
     ofi := PFATOpenFile(ctx);
+    if ofi^.OpenTracked then begin
+        volCtx := FAT32GetVolumeCtx(ofi^.Volume);
+        if volCtx <> nil then LockOpenFiles(volCtx);
+    end;
 
     { Determine whether this is the last writer for this file.
       Unregister unconditionally so the slot is freed even when we skip truncation. }
@@ -1945,12 +2072,131 @@ begin
         driver.storage.mgr.storage_write(ofi^.Volume^.device, ofi^.DirLoc.SectorLBA, 1, ofi^.ScratchSector);
     end;
 
+    if ofi^.OpenTracked then begin
+        volCtx := FAT32GetVolumeCtx(ofi^.Volume);
+        if volCtx <> nil then begin
+            tracked := volCtx^.OpenFiles;
+            previous := nil;
+            while (tracked <> nil) and (tracked <> ofi) do begin
+                previous := tracked;
+                tracked := tracked^.NextOpen;
+            end;
+            if tracked <> nil then begin
+                if previous = nil then volCtx^.OpenFiles := ofi^.NextOpen
+                else previous^.NextOpen := ofi^.NextOpen;
+            end;
+            UnlockOpenFiles(volCtx);
+        end;
+    end;
     runMapFree(ofi^.RunMap);
-    if ofi^.ExtPart <> nil then
-        kfree(void(ofi^.ExtPart));
-    if ofi^.ScratchSector <> nil then
-        kfree(ofi^.ScratchSector);
+    if ofi^.ExtPart <> nil then kfree(void(ofi^.ExtPart));
+    if ofi^.ScratchSector <> nil then kfree(ofi^.ScratchSector);
     kfree(void(ofi));
+end;
+
+function FAT32ClearFileContents(ctx : Pointer) : TError;
+var
+    ofi, other : PFATOpenFile;
+    volumeCtx  : PFATVolumeCtx;
+    rawDir     : PDirectory;
+    extension  : TFATExtArray;
+    runIndex   : uint32;
+    index      : uint32;
+    cluster    : uint32;
+    status     : TError;
+
+begin
+    ofi := PFATOpenFile(ctx);
+    if ofi = nil then exit(eInvalidHandle);
+    if (ofi^.Volume = nil) or (ofi^.Volume^.device = nil) or not ofi^.Volume^.device^.writable then exit(eReadOnly);
+    if not ofi^.Exists or not ofi^.DirLoc.Valid then exit(eFileDoesNotExist);
+    if ofi^.ScratchSector = nil then exit(eOutOfMemory);
+    volumeCtx := FAT32GetVolumeCtx(ofi^.Volume);
+    if volumeCtx = nil then exit(eDeviceNotReady);
+    LockOpenFiles(volumeCtx);
+    status := eNone;
+    fillFatExt(extension, ofi^.ExtPart);
+    other := volumeCtx^.OpenFiles;
+    while other <> nil do begin
+        if (other <> ofi) and (other^.DirLoc.ParentCluster = ofi^.DirLoc.ParentCluster) and
+            compareByteArray8(other^.CleanName, ofi^.CleanName) and matchExtension(extension, other^.ExtPart) then begin
+            status := eFileInUse;
+            break;
+        end;
+        other := other^.NextOpen;
+    end;
+    if status = eNone then begin
+        status := driver.storage.mgr.storage_read(ofi^.Volume^.device, ofi^.DirLoc.SectorLBA, 1, ofi^.ScratchSector);
+        if status = eNone then begin
+            rawDir := @PDirectory(ofi^.ScratchSector)[ofi^.DirLoc.EntryIdx];
+            if not compareByteArray8(rawDir^.fileName, ofi^.CleanName) or not matchExtension(rawDir^.fileExtension, ofi^.ExtPart) then status := eFileDoesNotExist
+            else if (rawDir^.attributes and $19) <> 0 then status := ePermissionDenied
+            else begin
+                rawDir^.byteSize := 0;
+                setDirFirstCluster(rawDir, 0);
+                status := driver.storage.mgr.storage_write(ofi^.Volume^.device, ofi^.DirLoc.SectorLBA, 1, ofi^.ScratchSector);
+            end;
+        end;
+    end;
+    if status = eNone then begin
+        { The directory entry is detached before any clusters are made free. }
+        ofi^.FirstCluster := 0;
+        ofi^.ByteSize := 0;
+        ofi^.MetaDirty := false;
+        ofi^.Cursor.Valid := false;
+        runIndex := 0;
+        while (runIndex < ofi^.RunMap.Count) and (status = eNone) do begin
+            index := 0;
+            while (index < ofi^.RunMap.Runs[runIndex].ClusterCount) and (status = eNone) do begin
+                cluster := ofi^.RunMap.Runs[runIndex].StartCluster + index;
+                status := writeFatStatus(ofi^.Volume, cluster, 0, @ofi^.VolumeInfo^.BootRecord);
+                if status = eNone then inc(index);
+            end;
+            if index <> 0 then fatRememberAllocHint(ofi^.Volume, ofi^.RunMap.Runs[runIndex].StartCluster, index);
+            inc(runIndex);
+        end;
+        ofi^.AllocClusters := 0;
+        runMapFree(ofi^.RunMap);
+        if status = eNone then status := fatCacheFlushStatus(@volumeCtx^.Cache, ofi^.Volume);
+        ofi^.FatDirty := status <> eNone;
+    end;
+    UnlockOpenFiles(volumeCtx);
+    FAT32ClearFileContents := status;
+end;
+
+function FAT32FlushFileContents(ctx : Pointer) : TError;
+var
+    ofi       : PFATOpenFile;
+    volumeCtx : PFATVolumeCtx;
+    rawDir    : PDirectory;
+    status    : TError;
+
+begin
+    ofi := PFATOpenFile(ctx);
+    if ofi = nil then exit(eInvalidHandle);
+    if not ofi^.Exists then exit(eFileDoesNotExist);
+    volumeCtx := FAT32GetVolumeCtx(ofi^.Volume);
+    if volumeCtx = nil then exit(eDeviceNotReady);
+    LockOpenFiles(volumeCtx);
+    status := fatCacheFlushStatus(@volumeCtx^.Cache, ofi^.Volume);
+    if (status = eNone) and ofi^.MetaDirty then begin
+        if not ofi^.DirLoc.Valid or (ofi^.ScratchSector = nil) then status := eIOError
+        else begin
+            status := driver.storage.mgr.storage_read(ofi^.Volume^.device, ofi^.DirLoc.SectorLBA, 1, ofi^.ScratchSector);
+            if status = eNone then begin
+                rawDir := @PDirectory(ofi^.ScratchSector)[ofi^.DirLoc.EntryIdx];
+                if not compareByteArray8(rawDir^.fileName, ofi^.CleanName) or not matchExtension(rawDir^.fileExtension, ofi^.ExtPart) then status := eFileDoesNotExist
+                else begin
+                    rawDir^.byteSize := ofi^.ByteSize;
+                    setDirFirstCluster(rawDir, ofi^.FirstCluster);
+                    status := driver.storage.mgr.storage_write(ofi^.Volume^.device, ofi^.DirLoc.SectorLBA, 1, ofi^.ScratchSector);
+                    if status = eNone then ofi^.MetaDirty := false;
+                end;
+            end;
+        end;
+    end;
+    UnlockOpenFiles(volumeCtx);
+    FAT32FlushFileContents := status;
 end;
 
 procedure fatFreeGenericEntries(entries : PLinkedListBase);

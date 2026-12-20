@@ -19,3 +19,9 @@ After the mount, [proc.virtual](../../../proc/proc.virtual.md) publishes built-i
 - `priority.txt` names one eligible volume by its `/disk/<volume>` path. It moves to the front of the lookup order. An unavailable priority falls back to the boot volume if that volume is eligible.
 
 Existing files on writable backing filesystems are updated in place. For an existing file on a read-only filesystem, LayerFS copies it to the writable priority volume before returning a writable handle. New files also use the writable priority volume. LayerFS returns `eReadOnly` when a write would require a writable priority volume and none is available, or when the target is a virtual executable.
+
+## Public API forwarding
+
+LayerFS forwards status-aware transfers, size queries, clearing and flushing through its backing VFS handle. Path-based backing lookup retains the existing LayerFS lifetime semantics.
+
+Merged directory entries own independent symbolic link target strings so releasing the backing listings cannot invalidate a merged listing.

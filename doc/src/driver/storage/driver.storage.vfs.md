@@ -293,3 +293,9 @@ Runs the VFS unit test suite via `io.syslog`. Tests path manipulation, virtual d
 - The per-process FD table is managed by `driver.storage.fdtable`; the VFS accesses it via `proc.mgr.CurrentProcess^.FDTable`.
 - Path evaluation (`evaluatePath`) resolves `.` and `..` using a forward-scan with stack semantics, handling consecutive `..` segments safely.
 - For stream-mode handles, `ReadFile` advances `StreamOff` by the number of bytes actually returned by the offset hook, enabling sequential reads without the caller tracking position.
+
+## Public handle support
+
+The public VFS interface uses shared descriptor references and per-description cursors. Provider status callbacks preserve transfer errors and completed byte counts. Directory reads consume variable-length records from a per-description snapshot. Virtual symbolic links carry stable namespace identities and support pending creation, Target metadata, rename and removal through no-follow handles.
+
+The virtual namespace currently uses core.ds.hashmap insertion. Allocation failures within that routine cannot be reported reliably and are tracked for future rework in the VFS API proposal.

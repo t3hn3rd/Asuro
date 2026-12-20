@@ -98,3 +98,7 @@ Iterates all slots and closes every in-use descriptor. Used during process clean
 - Handles are 1-based so that 0 can serve as a sentinel "invalid handle" value throughout the kernel.
 - The `fd_free_entry` internal procedure performs the actual resource release; it is called by both `fd_close` and `fd_close_all`.
 - `DataBuffer` is only populated for pre-loaded files (e.g., files opened in `omReadOnly` or `omReadWrite` mode). Stream-mode handles leave it nil and use `StreamOff` for incremental reads.
+
+## Shared open descriptions
+
+Duplicate handles alias the same descriptor and share its position, provider context, directory snapshot and outstanding operations. The original slot remains reserved until the last alias closes. A virtual link descriptor retains its namespace identity, or a pending parent identity and leaf name until its target is committed.

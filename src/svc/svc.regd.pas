@@ -66,6 +66,8 @@ uses
 
 const
     REGISTRY_TAG_BASE = 65000;
+    REGISTRY_DELETED_TAG = 65014;
+    REGISTRY_REPLACEMENT_DIRECTORY_TAG = 65015;
     DISCOVERY_TOPIC = 'discoveryComplete';
     EVENT_ENDPOINT = '/dev/event/svc.regd';
 
@@ -90,6 +92,8 @@ type
         Next, Children : PNode;
         Name : PChar;
         IsDirectory : Boolean;
+        Deleted, ReplaceDirectory : Boolean;
+        Identity : uint64;
         PersistVersion : uint32;
         Source : PSource;
         Offset, Length : uint32;
@@ -114,6 +118,7 @@ var
     mounted : Boolean;
     changeVersion : uint32 = 1;
     savedGeneration : QWord;
+    nextIdentity : uint64;
     primarySavePath, recoverySavePath, saveDirectory : PChar;
     recoveryPending, saveBlocked : Boolean;
 
@@ -236,7 +241,10 @@ begin
     while node <> nil do begin
         next := node^.Next;
         FreeNodes(node^.Children);
-        if node^.Data <> nil then kfree(void(node^.Data));
+        if node^.Data <> nil then begin
+            Dec(cachedBytes, node^.Length);
+            kfree(void(node^.Data));
+        end;
         ReleaseOverride(node^.OverrideValue);
         kfree(void(node^.Name));
         kfree(void(node));
@@ -278,6 +286,7 @@ begin
     saveDirectory := nil;
     cachedBytes := 0;
     savedGeneration := 0;
+    nextIdentity := 0;
     changeVersion := 1;
     recoveryPending := false;
     saveBlocked := false;
@@ -437,12 +446,26 @@ begin
             Exit;
         end;
         node := PNode(kalloc(SizeOf(TNode)));
+        if node = nil then begin
+            kfree(void(name));
+            Exit;
+        end;
         memset(uint32(node), 0, SizeOf(TNode));
         node^.Name := name;
         node^.Next := nodes;
         nodes := node;
 
         if not ReadHeader(reader, head) then Exit;
+        if (head.Kind = cborTag) and (head.Argument = REGISTRY_DELETED_TAG) then begin
+            if HasTypeSuffix(node^.Name) or not ReadHeader(reader, head) or (head.Kind <> cborNull) then Exit;
+            node^.Deleted := True;
+            Dec(count);
+            Continue;
+        end;
+        if (head.Kind = cborTag) and (head.Argument = REGISTRY_REPLACEMENT_DIRECTORY_TAG) then begin
+            if not ReadHeader(reader, head) or (head.Kind <> cborMap) then Exit;
+            node^.ReplaceDirectory := True;
+        end;
         case head.Kind of
             cborMap: begin
                 if HasTypeSuffix(node^.Name) then Exit;
@@ -475,7 +498,7 @@ begin
         if old = nil then begin
             incoming^.Next := nil;
             link^ := incoming;
-        end else if old^.IsDirectory and incoming^.IsDirectory then begin
+        end else if old^.IsDirectory and incoming^.IsDirectory and not incoming^.ReplaceDirectory then begin
             Merge(old^.Children, incoming^.Children);
             if incoming^.PersistVersion <> 0 then old^.PersistVersion := incoming^.PersistVersion;
             incoming^.Children := nil;
@@ -656,6 +679,19 @@ begin
     if not reserved then Exit;
 
     value := POverride(kalloc(allocation));
+    if value = nil then begin
+        asm
+            pushfd
+            cli
+            pop flags
+        end;
+        Dec(overrideBytes, allocation);
+        asm
+            push flags
+            popfd
+        end;
+        Exit;
+    end;
     value^.References := 1;
     value^.Length := length;
     value^.Bytes := PUInt8(uint32(value) + SizeOf(TOverride));
@@ -708,11 +744,12 @@ begin
         while (cursor^ <> #0) and (cursor^ <> '/') do Inc(cursor);
         if cursor^ = #0 then begin
             Result := FindNode(nodes, name);
+            if (Result <> nil) and Result^.Deleted then Result := nil;
             Break;
         end;
         cursor^ := #0;
         node := FindNode(nodes, name);
-        if (node = nil) or not node^.IsDirectory then Break;
+        if (node = nil) or node^.Deleted or not node^.IsDirectory then Break;
         nodes := node^.Children;
         Inc(cursor);
         name := cursor;
@@ -745,6 +782,10 @@ begin
         value := PrepareOverride(node, changes^.Bytes, changes^.Length);
         if value = nil then Break;
         entry := PPreparedChange(kalloc(SizeOf(TPreparedChange)));
+        if entry = nil then begin
+            ReleaseOverride(value);
+            Break;
+        end;
         entry^.Next := prepared;
         entry^.Node := node;
         entry^.Value := value;
@@ -800,6 +841,10 @@ end;
 procedure CacheValues(nodes : PNode);
 begin
     while nodes <> nil do begin
+        if nodes^.Deleted then begin
+            nodes := nodes^.Next;
+            Continue;
+        end;
         if nodes^.IsDirectory then CacheValues(nodes^.Children)
         else if (nodes^.Source <> nil) and (nodes^.Length <> 0) and
                 (nodes^.Length <= cacheBudget - cachedBytes) then begin
@@ -815,8 +860,7 @@ begin
     end;
 end;
 
-function ResolveNewPath(path : PChar; directory : Boolean; var list : PPNode;
-                        var name : PChar) : TError;
+function ResolveRegistryParent(path : PChar; directory : Boolean; var list : PPNode; var name : PChar) : TError;
 var
     segment, separator : PChar;
     length, depth : uint32;
@@ -835,6 +879,7 @@ begin
         length := uint32(separator) - uint32(segment);
         if (length = 0) or (length > 255) then Exit;
         name := stringNew(length);
+        if name = nil then Exit(eOutOfMemory);
         memcpy(uint32(segment), uint32(name), length);
         if (length = 0) or (length > 255) or HasTypeSuffix(name)
             or stringEquals(name, '.') or stringEquals(name, '..')
@@ -843,17 +888,51 @@ begin
             Exit;
         end;
         node := FindNode(list^, name);
-        if separator^ = #0 then begin
-            if node = nil then Exit(eNone);
-            kfree(void(name));
-            Exit(eAlreadyExists);
-        end;
+        if separator^ = #0 then Exit(eNone);
         kfree(void(name));
-        if (node = nil) or not node^.IsDirectory then Exit(eDirectoryDoesNotExist);
+        if (node = nil) or node^.Deleted or not node^.IsDirectory then Exit(eDirectoryDoesNotExist);
         list := @node^.Children;
         Inc(separator);
         segment := separator;
     until False;
+end;
+
+function ResolveNewPath(path : PChar; directory : Boolean; var list : PPNode; var name : PChar) : TError;
+var
+    existing : PNode;
+
+begin
+    Result := ResolveRegistryParent(path, directory, list, name);
+    if Result <> eNone then Exit;
+    existing := FindNode(list^, name);
+    if (existing <> nil) and not existing^.Deleted then begin
+        kfree(void(name));
+        Result := eAlreadyExists;
+    end;
+end;
+
+procedure InsertRegistryNode(list : PPNode; node : PNode);
+var
+    link : PPNode;
+    old  : PNode;
+
+begin
+    link := list;
+    while link^ <> nil do begin
+        if stringEquals(link^^.Name, node^.Name) then Break;
+        link := @link^^.Next;
+    end;
+    old := link^;
+    if old = nil then begin
+        node^.Next := list^;
+        list^ := node;
+    end else begin
+        if node^.IsDirectory then node^.ReplaceDirectory := True;
+        node^.Next := old^.Next;
+        link^ := node;
+        old^.Next := nil;
+        FreeNodes(old);
+    end;
 end;
 
 function CreateRegistryDirectory(path : PChar) : TError;
@@ -872,11 +951,16 @@ begin
     Result := ResolveNewPath(path, True, list, name);
     if Result = eNone then begin
         node := PNode(kalloc(SizeOf(TNode)));
-        node^.Name := name;
-        node^.IsDirectory := True;
-        node^.Next := list^;
-        list^ := node;
-        MarkChanged(node);
+        if node = nil then begin
+            kfree(void(name));
+            Result := eOutOfMemory;
+        end else begin
+            memset(uint32(node), 0, SizeOf(TNode));
+            node^.Name := name;
+            node^.IsDirectory := True;
+            InsertRegistryNode(list, node);
+            MarkChanged(node);
+        end;
     end;
     asm
         push flags
@@ -897,7 +981,7 @@ begin
         node := node^.Children;
     end;
     while node <> nil do begin
-        visit(node^.Name, node^.IsDirectory, node^.ValueType, NodeSize(node), context);
+        if not node^.Deleted then visit(node^.Name, node^.IsDirectory, node^.ValueType, NodeSize(node), context);
         node := node^.Next;
     end;
     Result := eNone;
@@ -963,6 +1047,8 @@ begin
     Result := False;
     if not mounted then Exit;
     node := PNode(kalloc(SizeOf(TNode)));
+    if node = nil then Exit;
+    memset(uint32(node), 0, SizeOf(TNode));
     node^.ValueType := kind;
     value := PrepareOverride(node, buffer, length);
     if value = nil then begin
@@ -978,8 +1064,7 @@ begin
     if ResolveNewPath(path, False, list, name) = eNone then begin
         node^.Name := name;
         node^.OverrideValue := value;
-        node^.Next := list^;
-        list^ := node;
+        InsertRegistryNode(list, node);
         MarkChanged(node);
         Result := True;
     end;
@@ -991,6 +1076,177 @@ begin
         ReleaseOverride(value);
         kfree(void(node));
     end;
+end;
+
+function HasLiveChildren(node : PNode) : Boolean;
+var
+    child : PNode;
+
+begin
+    child := node^.Children;
+    while child <> nil do begin
+        if not child^.Deleted then Exit(True);
+        child := child^.Next;
+    end;
+    Result := False;
+end;
+
+function CheckRegistryKind(node : PNode; kind : uint8) : TError;
+begin
+    if node = nil then Exit(eFileDoesNotExist);
+    if kind = 0 then begin
+        if not node^.IsDirectory then Exit(eNotADirectory);
+    end else if node^.IsDirectory or (node^.ValueType <> kind) then Exit(eInvalidFileName);
+    Result := eNone;
+end;
+
+function RegistryIdentity(node : PNode) : uint64;
+begin
+    if node^.Identity = 0 then begin
+        Inc(nextIdentity);
+        if nextIdentity = 0 then Inc(nextIdentity);
+        node^.Identity := nextIdentity;
+    end;
+    Result := node^.Identity;
+end;
+
+function DeleteRegistryObject(path : PChar; kind : uint8; identity : uint64) : TError;
+var
+    node : PNode;
+    name : PChar;
+    next : PNode;
+
+begin
+    if not mounted then Exit(eDeviceNotReady);
+    node := FindKeyPath(root, path);
+    if (identity <> 0) and ((node = nil) or (node^.Identity <> identity)) then Exit(eInvalidHandle);
+    Result := CheckRegistryKind(node, kind);
+    if Result <> eNone then Exit;
+    if node^.IsDirectory and HasLiveChildren(node) then Exit(eDirectoryNotEmpty);
+
+    FreeNodes(node^.Children);
+    if node^.Data <> nil then begin
+        Dec(cachedBytes, node^.Length);
+        kfree(void(node^.Data));
+    end;
+    ReleaseOverride(node^.OverrideValue);
+    name := node^.Name;
+    next := node^.Next;
+    memset(uint32(node), 0, SizeOf(TNode));
+    node^.Name := name;
+    node^.Next := next;
+    node^.Deleted := True;
+    MarkChanged(node);
+    Result := eNone;
+end;
+
+function IsChildPath(parent, path : PChar) : Boolean;
+var
+    index : uint32;
+
+begin
+    index := 0;
+    while parent[index] <> #0 do begin
+        if parent[index] <> path[index] then Exit(False);
+        Inc(index);
+    end;
+    Result := path[index] = '/';
+end;
+
+function RegistryTreeDepth(node : PNode) : uint32;
+var
+    child : PNode;
+    depth : uint32;
+
+begin
+    Result := 1;
+    if node^.IsDirectory then begin
+        Result := 2;
+        child := node^.Children;
+        while child <> nil do begin
+            depth := RegistryTreeDepth(child) + 1;
+            if depth > Result then Result := depth;
+            child := child^.Next;
+        end;
+    end;
+end;
+
+procedure MarkMovedTree(node : PNode; version : uint32);
+var
+    child : PNode;
+
+begin
+    node^.PersistVersion := version;
+    child := node^.Children;
+    while child <> nil do begin
+        MarkMovedTree(child, version);
+        child := child^.Next;
+    end;
+end;
+
+function RenameRegistryObject(source, destination : PChar; kind : uint8; replace : Boolean; identity : uint64) : TError;
+var
+    node, existing, marker : PNode;
+    sourceList, destList   : PPNode;
+    sourceName, destName   : PChar;
+    link                   : PPNode;
+    depth, index           : uint32;
+
+begin
+    if not mounted then Exit(eDeviceNotReady);
+    node := FindKeyPath(root, source);
+    if (identity <> 0) and ((node = nil) or (node^.Identity <> identity)) then Exit(eInvalidHandle);
+    if (node <> nil) and node^.IsDirectory and (kind = REGISTRY_BYTES) then kind := 0;
+    Result := CheckRegistryKind(node, kind);
+    if Result <> eNone then Exit;
+    if (destination = nil) or (destination^ = #0) then Exit(eInvalidPath);
+    if stringEquals(source, destination) then Exit(eNone);
+    if node^.IsDirectory and IsChildPath(source, destination) then Exit(eInvalidPath);
+    depth := 1;
+    for index := 0 to stringSize(destination) - 1 do
+        if destination[index] = '/' then Inc(depth);
+    if (depth - 1) + RegistryTreeDepth(node) > CBOR_MAX_DEPTH then Exit(eInvalidPath);
+
+    Result := ResolveRegistryParent(source, node^.IsDirectory, sourceList, sourceName);
+    if Result <> eNone then Exit;
+    kfree(void(sourceName));
+    Result := ResolveRegistryParent(destination, node^.IsDirectory, destList, destName);
+    if Result <> eNone then Exit;
+    existing := FindNode(destList^, destName);
+    if (existing <> nil) and not existing^.Deleted then begin
+        if not replace then Result := eAlreadyExists
+        else if existing^.IsDirectory <> node^.IsDirectory then Result := eInvalidArgument
+        else if not existing^.IsDirectory and (existing^.ValueType <> node^.ValueType) then Result := eInvalidFileName
+        else if existing^.IsDirectory and HasLiveChildren(existing) then Result := eDirectoryNotEmpty;
+        if Result <> eNone then begin
+            kfree(void(destName));
+            Exit;
+        end;
+    end;
+    marker := PNode(kalloc(SizeOf(TNode)));
+    if marker = nil then begin
+        kfree(void(destName));
+        Exit(eOutOfMemory);
+    end;
+    memset(uint32(marker), 0, SizeOf(TNode));
+    link := sourceList;
+    while (link^ <> nil) and (link^ <> node) do link := @link^^.Next;
+    if link^ = nil then begin
+        kfree(void(marker));
+        kfree(void(destName));
+        Exit(eFileDoesNotExist);
+    end;
+    marker^.Name := node^.Name;
+    marker^.Next := node^.Next;
+    marker^.Deleted := True;
+    link^ := marker;
+    node^.Name := destName;
+    node^.Next := nil;
+    if node^.IsDirectory then node^.ReplaceDirectory := True;
+    MarkChanged(marker);
+    MarkMovedTree(node, changeVersion);
+    InsertRegistryNode(destList, node);
+    Result := eNone;
 end;
 
 type
@@ -1057,15 +1313,12 @@ var
     value : POverride;
     kind : TCBORKind;
     argument : QWord;
-    length, i : uint32;
+    length, i, offset, count : uint32;
+    bytes : array[0..511] of uint8;
 begin
     Result := False;
     value := RetainOverride(node);
-    if value = nil then begin
-        writer.Failure := 'encode persistent key without a value';
-        exit;
-    end;
-    length := value^.Length;
+    if value = nil then length := node^.Length else length := value^.Length;
     if node^.ValueType <> REGISTRY_BYTES then
         if not SnapshotHead(writer, cborTag, REGISTRY_TAG_BASE + node^.ValueType) then begin
             ReleaseOverride(value);
@@ -1076,17 +1329,37 @@ begin
             begin
                 kind := cborBytes;
                 if node^.ValueType = REGISTRY_TEXT then kind := cborText;
-                Result := SnapshotHead(writer, kind, length) and
-                          SnapshotBytes(writer, value^.Bytes, length);
+                Result := SnapshotHead(writer, kind, length);
+                if Result then begin
+                    if value <> nil then Result := SnapshotBytes(writer, value^.Bytes, length)
+                    else begin
+                        offset := 0;
+                        while (offset < length) and Result do begin
+                            count := length - offset;
+                            if count > SizeOf(bytes) then count := SizeOf(bytes);
+                            Result := ReadNode(node, offset, @bytes[0], count) = count;
+                            if Result then Result := SnapshotBytes(writer, @bytes[0], count)
+                            else writer.Failure := 'read renamed key value';
+                            Inc(offset, count);
+                        end;
+                    end;
+                end;
             end;
     else
         argument := 0;
+        if (length = 0) or (length > 8) then begin
+            ReleaseOverride(value);
+            Exit;
+        end;
+        if value = nil then begin
+            if ReadNode(node, 0, @bytes[0], length) <> length then Exit;
+        end else memcpy(uint32(value^.Bytes), uint32(@bytes[0]), length);
         for i := 0 to length - 1 do
-            argument := argument or (QWord(value^.Bytes[i]) shl (8 * i));
+            argument := argument or (QWord(bytes[i]) shl (8 * i));
         kind := cborUnsigned;
         case node^.ValueType of
             REGISTRY_INT8..REGISTRY_INT64:
-                if (value^.Bytes[length - 1] and $80) <> 0 then begin
+                if (bytes[length - 1] and $80) <> 0 then begin
                     kind := cborNegative;
                     argument := (not argument) and (High(QWord) shr (64 - 8 * length));
                 end;
@@ -1136,7 +1409,10 @@ begin
             length := stringSize(node^.Name);
             if not SnapshotHead(writer, cborText, length) or
                 not SnapshotBytes(writer, PUInt8(node^.Name), length) then Exit(False);
-            if node^.IsDirectory then begin
+            if node^.Deleted then begin
+                if not SnapshotHead(writer, cborTag, REGISTRY_DELETED_TAG) or not SnapshotHead(writer, cborNull, 0) then Exit(False);
+            end else if node^.IsDirectory then begin
+                if node^.ReplaceDirectory and not SnapshotHead(writer, cborTag, REGISTRY_REPLACEMENT_DIRECTORY_TAG) then Exit(False);
                 if not SnapshotMap(writer, node^.Children, version) then Exit(False);
             end else if not SnapshotLeaf(writer, node) then Exit(False);
         end;
@@ -1152,6 +1428,10 @@ var
 begin
     while node <> nil do begin
         node^.PersistVersion := 1;
+        if node^.Deleted then begin
+            node := node^.Next;
+            Continue;
+        end;
         if node^.IsDirectory then begin
             if not MaterializeSnapshot(node^.Children) then Exit(False);
         end else begin
@@ -1541,12 +1821,15 @@ var
     length, kind : uint32;
     path : PChar;
     change : TRegistryChange;
+    node : PNode;
+    identity : uint64;
 begin
     if count <= REGISTRY_READ_PATH_OFFSET then exit(eInvalidArgument);
     length := PUInt32(@frame[20])^;
     if length > High(uint32) - REGISTRY_FRAME_SIZE then exit(eInvalidArgument);
     kind := PUInt32(@frame[12])^;
     path := @frame[REGISTRY_READ_PATH_OFFSET];
+    identity := PUInt64(@frame[REGISTRY_ID_OFFSET])^;
     payload := PUInt8(kalloc(length + 1));
     if payload = nil then exit(eOutOfMemory);
     HandleRegistryMutation := eInvalidArgument;
@@ -1557,16 +1840,46 @@ begin
             if PUInt32(@frame[16])^ <> 0 then begin
                 if CreateKey(path, uint8(kind), payload, length) then HandleRegistryMutation := eNone;
             end else begin
-                change.Next := nil;
-                change.Path := path;
-                change.Kind := uint8(kind);
-                change.Bytes := payload;
-                change.Length := length;
-                if ApplyChanges(@change) then HandleRegistryMutation := eNone;
+                node := FindTypedKey(path, uint8(kind));
+                if (node = nil) or ((identity <> 0) and (node^.Identity <> identity)) then HandleRegistryMutation := eInvalidHandle
+                else begin
+                    change.Next := nil;
+                    change.Path := path;
+                    change.Kind := uint8(kind);
+                    change.Bytes := payload;
+                    change.Length := length;
+                    if ApplyChanges(@change) then HandleRegistryMutation := eNone;
+                end;
             end;
         end;
     end else HandleRegistryMutation := eIOCancelled;
     kfree(void(payload));
+end;
+
+function HandleRegistryRename(control : TFileHandle; frame : PChar; count : uint32) : TError;
+var
+    destination : PChar;
+    length      : uint32;
+    kind        : uint32;
+    flags       : uint32;
+    index       : uint32;
+
+begin
+    if count <= REGISTRY_READ_PATH_OFFSET + 1 then Exit(eInvalidArgument);
+    kind := PUInt32(@frame[12])^;
+    flags := PUInt32(@frame[16])^;
+    length := PUInt32(@frame[20])^;
+    if (kind > REGISTRY_BYTES) or (flags > 1) or (length < 2) or (length > 4097) then Exit(eInvalidArgument);
+    destination := PChar(kalloc(length));
+    if destination = nil then Exit(eOutOfMemory);
+    Result := eInvalidArgument;
+    if ReadFile(control, REGISTRY_FRAME_SIZE, PUInt8(destination), length) = length then begin
+        index := 0;
+        while (index < length) and (destination[index] <> #0) do Inc(index);
+        if index = length - 1 then
+            Result := RenameRegistryObject(@frame[REGISTRY_READ_PATH_OFFSET], destination, uint8(kind), flags <> 0, PUInt64(@frame[REGISTRY_ID_OFFSET])^);
+    end else Result := eIOCancelled;
+    kfree(void(destination));
 end;
 
 function AppendSnapshot(nodes : PNode; parent : PChar; buffer : PUInt8;
@@ -1578,6 +1891,10 @@ var
     status : TError;
 begin
     while nodes <> nil do begin
+        if nodes^.Deleted then begin
+            nodes := nodes^.Next;
+            Continue;
+        end;
         path := stringConcat(parent, nodes^.Name);
         if nodes^.IsDirectory then begin
             typedPath := stringCopy(path);
@@ -1717,13 +2034,18 @@ begin
     kfree(void(reply));
 end;
 
-procedure HandleRegistryRequest(control : TFileHandle; frame : PChar; count : uint32);
+procedure HandleRegistryRequest(control : TFileHandle; frame : PChar; count : uint32; var savedVersion : uint32);
 var
     reply : array[0..REGISTRY_FRAME_SIZE - 1] of Char;
     replyLength, kind, capacity : uint32;
     status : TError;
     exists : Boolean;
     size : uint32;
+    offset, expected, transferred : uint32;
+    identity : uint64;
+    node : PNode;
+    stage, savePath, key : PChar;
+    version : uint32;
     page : TRegistryListPage;
 begin
     if (count < REGISTRY_HEADER_SIZE) or (PUInt32(frame)^ <> REGISTRY_PROTOCOL) then exit;
@@ -1734,28 +2056,62 @@ begin
             REGISTRY_MKDIR:
                 if count > REGISTRY_HEADER_SIZE + 1 then
                     status := CreateRegistryDirectory(@frame[REGISTRY_HEADER_SIZE]);
+            REGISTRY_MKDIR_OPEN:
+                if count > REGISTRY_READ_PATH_OFFSET + 1 then begin
+                    status := CreateRegistryDirectory(@frame[REGISTRY_READ_PATH_OFFSET]);
+                    if status = eNone then begin
+                        node := FindKeyPath(root, @frame[REGISTRY_READ_PATH_OFFSET]);
+                        if node = nil then status := eIOError
+                        else begin
+                            PUInt64(@reply[REGISTRY_HEADER_SIZE])^ := RegistryIdentity(node);
+                            inc(replyLength, SizeOf(uint64));
+                        end;
+                    end;
+                end;
             REGISTRY_READ:
                 if count > REGISTRY_READ_PATH_OFFSET + 1 then begin
                     kind := PUInt32(@frame[12])^;
                     capacity := PUInt32(@frame[20])^;
-                    if (kind <= REGISTRY_BYTES) and (capacity <= REGISTRY_REPLY_CAPACITY) then begin
-                        inc(replyLength, ReadKey(@frame[REGISTRY_READ_PATH_OFFSET], uint8(kind),
-                            PUInt32(@frame[16])^, PUInt8(@reply[REGISTRY_HEADER_SIZE]), capacity));
-                        status := eNone;
+                    offset := PUInt32(@frame[16])^;
+                    if (kind >= REGISTRY_UINT32) and (kind <= REGISTRY_BYTES) and (capacity <= REGISTRY_REPLY_CAPACITY) then begin
+                        node := FindTypedKey(@frame[REGISTRY_READ_PATH_OFFSET], uint8(kind));
+                        identity := PUInt64(@frame[REGISTRY_ID_OFFSET])^;
+                        if (identity <> 0) and ((node = nil) or (node^.Identity <> identity)) then status := eInvalidHandle
+                        else if node <> nil then begin
+                            size := NodeSize(node);
+                            expected := 0;
+                            if offset < size then begin
+                                expected := size - offset;
+                                if expected > capacity then expected := capacity;
+                            end;
+                            transferred := ReadNode(node, offset, PUInt8(@reply[REGISTRY_HEADER_SIZE]), capacity);
+                            inc(replyLength, transferred);
+                            if transferred = expected then status := eNone else status := eIOError;
+                        end else status := eFileDoesNotExist;
                     end;
                 end;
             REGISTRY_LOOKUP:
                 if count > REGISTRY_READ_PATH_OFFSET + 1 then begin
                     kind := PUInt32(@frame[12])^;
-                    if (kind >= REGISTRY_UINT32) and (kind <= REGISTRY_BYTES) then begin
-                        exists := LookupKey(@frame[REGISTRY_READ_PATH_OFFSET], uint8(kind), size);
-                        if exists or ((PUInt32(@frame[16])^ = 1) and
+                    if kind <= REGISTRY_BYTES then begin
+                        node := FindKeyPath(root, @frame[REGISTRY_READ_PATH_OFFSET]);
+                        identity := PUInt64(@frame[REGISTRY_ID_OFFSET])^;
+                        exists := CheckRegistryKind(node, uint8(kind)) = eNone;
+                        if (identity <> 0) and (not exists or (node^.Identity <> identity)) then status := eInvalidHandle
+                        else if exists or ((kind <> 0) and (PUInt32(@frame[16])^ = 1) and
                                       CanCreateKey(@frame[REGISTRY_READ_PATH_OFFSET])) then begin
+                            size := 0;
+                            identity := 0;
+                            if exists then begin
+                                if not node^.IsDirectory then size := NodeSize(node);
+                                identity := RegistryIdentity(node);
+                            end;
                             PUInt32(@reply[REGISTRY_HEADER_SIZE])^ := Ord(exists);
                             PUInt32(@reply[REGISTRY_HEADER_SIZE + 4])^ := size;
-                            inc(replyLength, 8);
+                            PUInt64(@reply[REGISTRY_HEADER_SIZE + 8])^ := identity;
+                            inc(replyLength, 16);
                             status := eNone;
-                        end else status := eFileDoesNotExist;
+                        end else status := CheckRegistryKind(node, uint8(kind));
                     end;
                 end;
             REGISTRY_SNAPSHOT, REGISTRY_READ_BATCH:
@@ -1763,8 +2119,39 @@ begin
                     if SendRegistrySnapshot(control, frame) then exit;
                     status := eOutOfMemory;
                 end;
-            REGISTRY_WRITE, REGISTRY_BATCH:
+            REGISTRY_WRITE, REGISTRY_BATCH: begin
                 status := HandleRegistryMutation(control, frame, PUInt32(@frame[8])^, count);
+                if (status = eNone) and (PUInt32(@frame[8])^ = REGISTRY_WRITE) and (PUInt32(@frame[16])^ <> 0) then begin
+                    node := FindTypedKey(@frame[REGISTRY_READ_PATH_OFFSET], uint8(PUInt32(@frame[12])^));
+                    if node = nil then status := eIOError
+                    else begin
+                        PUInt64(@reply[REGISTRY_HEADER_SIZE])^ := RegistryIdentity(node);
+                        inc(replyLength, SizeOf(uint64));
+                    end;
+                end;
+            end;
+            REGISTRY_DELETE:
+                if count > REGISTRY_READ_PATH_OFFSET + 1 then begin
+                    kind := PUInt32(@frame[12])^;
+                    if kind <= REGISTRY_BYTES then status := DeleteRegistryObject(@frame[REGISTRY_READ_PATH_OFFSET], uint8(kind), PUInt64(@frame[REGISTRY_ID_OFFSET])^);
+                end;
+            REGISTRY_RENAME:
+                status := HandleRegistryRename(control, frame, count);
+            REGISTRY_FLUSH:
+                if count > REGISTRY_READ_PATH_OFFSET then begin
+                    identity := PUInt64(@frame[REGISTRY_ID_OFFSET])^;
+                    node := FindKeyPath(root, @frame[REGISTRY_READ_PATH_OFFSET]);
+                    if (identity <> 0) and ((node = nil) or (node^.Identity <> identity)) then status := eInvalidHandle
+                    else if (writeSource = nil) or saveBlocked then status := eReadOnly
+                    else begin
+                        version := Revision;
+                        status := eNone;
+                        if savedVersion <> version then begin
+                            status := SaveSnapshot(version, stage, savePath, key);
+                            if status = eNone then savedVersion := version;
+                        end;
+                    end;
+                end;
             REGISTRY_LIST:
                 if count > REGISTRY_READ_PATH_OFFSET then begin
                     page.Output := PUInt8(@reply[REGISTRY_HEADER_SIZE]);
@@ -1772,7 +2159,10 @@ begin
                     page.Used := 0;
                     page.Full := false;
                     page.Oversized := false;
-                    status := ListKeys(@frame[REGISTRY_READ_PATH_OFFSET], @AppendRegistryEntry, @page);
+                    identity := PUInt64(@frame[REGISTRY_ID_OFFSET])^;
+                    node := FindKeyPath(root, @frame[REGISTRY_READ_PATH_OFFSET]);
+                    if (identity <> 0) and ((node = nil) or (node^.Identity <> identity)) then status := eInvalidHandle
+                    else status := ListKeys(@frame[REGISTRY_READ_PATH_OFFSET], @AppendRegistryEntry, @page);
                     if page.Oversized then status := eFilenameTooLong;
                     if status = eNone then inc(replyLength, page.Used);
                 end;
@@ -1812,7 +2202,11 @@ begin
         case status of
             eNone: begin
                 count := ReadFile(control, 0, PUInt8(@frame[0]), SizeOf(frame));
-                HandleRegistryRequest(control, @frame[0], count);
+                HandleRegistryRequest(control, @frame[0], count, savedVersion);
+                if savedVersion = Revision then begin
+                    version := savedVersion;
+                    deadline := 0;
+                end;
             end;
             eIOTimeout: begin
                 if version <> Revision then continue;
@@ -2032,6 +2426,32 @@ begin
     ReleaseOverride(node.OverrideValue);
 end;
 
+procedure TestSnapshotNamespaceTag(context : PTestContext; deleted : Boolean; expectedTag : uint64; expectedKind : TCBORKind);
+var
+    node   : TNode;
+    writer : TSnapshotWriter;
+    offset : SizeUInt;
+    length : SizeUInt;
+    data   : PUInt8;
+    kind   : TCBORKind;
+    head   : TCBORHead;
+
+begin
+    memset(uint32(@node), 0, SizeOf(node));
+    node.Name := 'entry';
+    node.PersistVersion := 1;
+    node.Deleted := deleted;
+    node.IsDirectory := not deleted;
+    node.ReplaceDirectory := not deleted;
+    writer.Used := 0;
+    test.harness.Assert(context, SnapshotMap(writer, @node, 1), 'encode registry namespace overlay');
+    offset := 0;
+    test.harness.Assert(context, (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and (head.Kind = cborMap) and (head.Argument = 1), 'namespace overlay contains one key');
+    test.harness.Assert(context, (ReadString(@writer.Buffer[0], writer.Used, offset, data, length, kind) = cborOK) and (kind = cborText) and (length = 5), 'namespace overlay retains logical name');
+    test.harness.Assert(context, (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and (head.Kind = cborTag) and (head.Argument = expectedTag), 'persist namespace overlay tag');
+    test.harness.Assert(context, (ReadHead(@writer.Buffer[0], writer.Used, offset, head) = cborOK) and (head.Kind = expectedKind) and (head.Argument = 0) and (offset = writer.Used), 'encode expected overlay payload');
+end;
+
 procedure UnitTest;
 var
     context : TTestContext;
@@ -2094,6 +2514,8 @@ begin
     TestSnapshotEncoding(@context);
     TestSnapshotBoolean(@context, 0, cborFalse);
     TestSnapshotBoolean(@context, 1, cborTrue);
+    TestSnapshotNamespaceTag(@context, true, REGISTRY_DELETED_TAG, cborNull);
+    TestSnapshotNamespaceTag(@context, false, REGISTRY_REPLACEMENT_DIRECTORY_TAG, cborMap);
     changeVersion := versionBefore;
     test.harness.Finish(@context);
 end;
