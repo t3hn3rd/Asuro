@@ -17,7 +17,7 @@ This unit runs kernel unit tests during boot and prints their aggregate results 
 
 Builds with `UNIT_TESTS` register the boot tests. `runAllTests` calls the standard suites in sequence. Builds that also define `UNIT_TESTS_COMPLEX` run the additional suites in `runComplexTests` afterward.
 
-To register a new suite, import its unit in `test.pas` and call its `UnitTest` procedure from the appropriate runner. Follow the [test harness guide](test.harness.md) when writing the procedure.
+Place test suites beside the components they exercise. The `src/test/` directory is reserved for the test orchestrator, harness and shared supporting components. To register a new suite, import its unit in `test.pas` and call its `UnitTest` procedure from the appropriate runner. Follow the [test harness guide](test.harness.md) when writing the procedure.
 
 ## Serial reporting
 

@@ -33,9 +33,16 @@ Registered with `boot.mgr` as `io.stdio` at the `early` barrier.
 
 ```pascal
 TOutBuf = record
-    buf : pchar;
-    len : uint32;
-    cap : uint32;
+    buf           : pchar;
+    len           : uint32;
+    cap           : uint32;
+    ReadOffset    : uint32;
+    NotifyChanges : Boolean;
+    Queue         : PCircularQueue;
+    Closed        : Boolean;
+    Revision      : uint64;
+    ReadWaiter    : Pointer;
+    WriteWaiter   : Pointer;
 end;
 ```
 
@@ -77,6 +84,12 @@ THaltCallback = procedure();
 Optional callback invoked when `done` clears the halt state.
 
 ## Functions and Procedures
+
+### bufWriteBytes / bufReadInput
+
+`createStreamBuf` allocates a bounded circular FIFO for managed process streams. `bufTryWriteBytes` appends raw bytes, including embedded NULs, and reports the number accepted without blocking. `bufWriteBytes` waits for FIFO space when necessary and writes until the requested data is accepted or the stream closes or the process is cancelled. `bufReadInput` consumes bytes without blocking and `bufReadBlocking` waits for available input or closure. Growable buffers created by `createOutBuf` retain the legacy nonblocking behaviour.
+
+`bufClose` closes the producer side while retaining unread bytes. All FIFO changes protect queue access against preemption, advance the change revision and notify VFS waiters. Direct native and WASM blocking calls park the current process and wake when the queue has bytes, space or closes.
 
 ### createOutBuf / freeOutBuf / bufClear
 
@@ -140,7 +153,7 @@ function  paramCount(params: PParamList): uint32;
 function  getParam(index: uint32; params: PParamList): pchar;
 ```
 
-Split a command buffer into a linked list, free it, count non-command parameters (i.e. `paramCount` returns the argument count excluding the command name at index 0), or retrieve the parameter at a given index.
+Split a command buffer into a linked list, stopping at the first NUL or the end of the buffer, free it, count non-command parameters (i.e. `paramCount` returns the argument count excluding the command name at index 0), or retrieve the parameter at a given index.
 
 ### getWorkingDirectory / setWorkingDirectory
 

@@ -146,3 +146,7 @@ The process cleanup releases the registry tree, cached values, overrides,
 and source paths. The registry driver invalidates the mount, closes its
 descriptors, and retries invalidation if a descriptor operation is still
 draining.
+
+At startup the registry supplies environment defaults from the text values under `/cfg/asuro/system/environment/`. The service creates `PATH.txt` with `/bin/cmd:/bin/app` if absent. Defaults are loaded before application discovery and changes to the registry take effect when defaults are loaded on the next boot.
+
+The registry creates ASMODULEPATH.txt with /sys/ash/modules when absent. Like PATH, the value is inherited by processes and configurable through the system environment registry directory.

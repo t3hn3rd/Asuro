@@ -39,11 +39,13 @@ var
 
 procedure callback(scan_code : void);
 var
-    info     : TKeyInfo;
-    raw      : uint8;
-    baseCode : uint8;
-    isBreak  : boolean;
-    isDelete : boolean;
+    info          : TKeyInfo;
+    raw           : uint8;
+    baseCode      : uint8;
+    isBreak       : boolean;
+    isDelete      : boolean;
+    navigationKey : byte;
+
 begin
     raw := uint8(scan_code);
     if raw = $E0 then begin
@@ -55,9 +57,14 @@ begin
     isBreak  := (raw AND $80) <> 0;
     baseCode := raw AND $7F;
     isDelete := extended_code and (baseCode = $53);
+    navigationKey := 0;
 
     if extended_code then begin
         extended_code := false;
+        case baseCode of
+            $47: navigationKey := KEY_CODE_HOME;
+            $4F: navigationKey := KEY_CODE_END;
+        end;
         if (baseCode = $5B) or (baseCode = $5C) then begin
             if not isBreak and not windows_keys_down[baseCode] then
                 reportWindowsKey;
@@ -78,6 +85,12 @@ begin
     info.CTRL_DOWN     := driver.hid.keyboard.is_ctrl;
     info.ALT_DOWN      := driver.hid.keyboard.is_alt;
     info.is_down_code  := not isBreak;
+
+    if navigationKey <> 0 then begin
+        info.key_code := navigationKey;
+        driver.hid.keyboard.reportKeyEvent(info);
+        exit;
+    end;
 
     if isDelete then begin
         if delete_down = info.is_down_code then exit;

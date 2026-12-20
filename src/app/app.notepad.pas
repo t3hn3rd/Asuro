@@ -1067,9 +1067,7 @@ end;
   File dispatch support
   ============================================================ }
 
-function notepad_file_handler(path : pchar;
-                              params : PParamList;
-                              stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+function notepad_file_handler(path : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 var
     commandArg, fileArg : TParamList;
 begin

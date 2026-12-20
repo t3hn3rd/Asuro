@@ -8,11 +8,7 @@ uses
 
 { On success, cleanup is bound to localData for the lifetime of the process.
   On failure, the caller retains ownership of localData. }
-function launch(path, name : PChar; entry : TProcessEntryPoint;
-                localData : void; priority : uint8; params : PParamList;
-                stdin_buf, stdout_buf, stderr_buf : POutBuf;
-                requiresSingleInstance : Boolean; prepare : TProcessEntryPoint;
-                cleanup : TResourceCleanup) : uint32;
+function launch(path, name : PChar; entry : TProcessEntryPoint; localData : void; priority : uint8; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; requiresSingleInstance : Boolean; prepare : TProcessEntryPoint; cleanup : TResourceCleanup; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 
 implementation
 
@@ -143,15 +139,12 @@ begin
     CopyLaunchParams := first;
 end;
 
-function launch(path, name : PChar; entry : TProcessEntryPoint;
-                localData : void; priority : uint8; params : PParamList;
-                stdin_buf, stdout_buf, stderr_buf : POutBuf;
-                requiresSingleInstance : Boolean; prepare : TProcessEntryPoint;
-                cleanup : TResourceCleanup) : uint32;
+function launch(path, name : PChar; entry : TProcessEntryPoint; localData : void; priority : uint8; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; requiresSingleInstance : Boolean; prepare : TProcessEntryPoint; cleanup : TResourceCleanup; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 var
     ctx : PProcessContext;
     arguments : PParamList;
     singleInstance : Boolean;
+    flags          : uint32;
 begin
     launch := 0;
     singleInstance := requiresSingleInstance;
@@ -159,8 +152,10 @@ begin
     singleInstance := singleInstance or requiresSingleInstance;
     arguments := CopyLaunchParams(params);
     if (params <> nil) and (params^.Param <> nil) and (arguments = nil) then exit;
+    asm pushfd; cli; pop flags end;
     ctx := createSuspended(path, name, entry, localData, priority, singleInstance);
     if ctx = nil then begin
+        asm push flags; popfd end;
         freeParams(arguments);
         exit;
     end;
@@ -170,8 +165,10 @@ begin
     ctx^.StdErr := stderr_buf;
     if cleanup <> nil then bindResource(ctx, rkCustom, localData, cleanup);
     if prepare <> nil then prepare(ctx);
+    if observer <> nil then observer(ctx, observerData);
     launch := ctx^.ProcessID;
-    makeRunnable(ctx);
+    if not suspended then makeRunnable(ctx);
+    asm push flags; popfd end;
 end;
 
 end.

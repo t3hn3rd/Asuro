@@ -1,99 +1,25 @@
 # app.vterminal
 
-LVGL-based multi-instance visual terminal emulator.
+LVGL-based multi-instance console host registered as `/bin/app/terminal`.
 
-## Overview
+Each Terminal window owns an independent process and an independent shell session. The host reads `/cfg/asuro/app/terminal/default-shell.txt` when it opens. The default is `/bin/app/lesh`; the setting is created on first use if the registry is available. Future sessions use the configured executable path, and an invalid configured executable produces a launch error in the window.
 
-`app.vterminal` implements a full graphical terminal window that runs inside the Asuro desktop environment. Each instance is fully independent: it maintains its own scrollback buffer, input line, command history, working directory, directory stack, foreground process, and background job list. All per-instance state is stored in a heap-allocated `TVTermState` record referenced through LVGL widget `user_data`.
+Terminal launches the selected shell through the process filesystem using `proc.client`. Before resuming the shell, Terminal requests merged console output so stdout and stderr arrive through a single bounded FIFO in write order. Terminal has no command parser, working directory, history, built-ins or command jobs. Those responsibilities belong to the shell executable.
 
-The terminal handles session built-ins locally. For a bare executable name it checks `/bin/cmd/` case-insensitively, then tries that name from the current working directory. Explicit paths use file dispatch, as do command files under `/bin/cmd/`. The terminal polls foreground output and tracks background jobs started with a trailing `&`.
+## Input and rendering
 
-`help` lists only terminal built-ins. Each command executable provides its own `--help` text. The native command files now cover system information, process management, network tools, display configuration, and storage utilities.
+LVGL key callbacks enqueue standard terminal bytes in a 4 KiB circular input queue. Enter sends LF, Backspace sends byte 8, Ctrl+C sends byte 3, Ctrl+D sends byte 4, Tab sends byte 9, Shift+Tab sends `ESC [ Z`, and arrow keys send ANSI CSI sequences. Terminal opts into receiving console keyboard events through the LVGL keyboard driver. The Terminal process drains this input into the shell's stdin, retaining partial writes for retry. LVGL callbacks never operate on the process-owned VFS handles.
 
-## Dependencies
+Arrow-key scrolling is disabled on the focused Terminal content so the arrow keys reach the shell without also scrolling the console. Home, End and Delete send standard ANSI key sequences. A visible caret follows the rendered cursor, while the shell handles its own input editing. Mouse scrolling remains available.
 
-- `driver.video.lvgl`, `driver.video`, `driver.video.windows`
-- `driver.hid.keyboard`
-- `debug.tracer`
-- `core.strings`, `core.util`, `arch.x86.util`
-- `memory.heap`, `core.version`
-- `io.stdio`, `driver.storage.vfs`
-- `proc.mgr`, `proc.types`
-- `core.ds.lists`, `core.ds.hashmap`
-- `driver.storage.filedispatch`
+Left-click and drag selects text in the terminal label, including scrollback. A subsequent right-click copies the selection into [the shared clipboard](../driver/storage/fs/driver.storage.fs.clipboard.md) and clears the selection. Right-click without a selection reads the clipboard and queues its text through the shell's stdin. A left-click clears the previous selection. Selection begins only from pointer-device press events. Mouse selection temporarily disables drag scrolling and the viewport stays in place while a selection is active. Keyboard input clears the selection and restores normal scrolling.
 
-## Constants
+Terminal handles clipboard VFS operations in its owning process. Paste normalizes CRLF and CR line endings to LF and filters control bytes other than tab and newline. The input FIFO grows dynamically when necessary to hold a clipboard payload. Shells enabling ANSI bracketed paste with `CSI ?2004h` receive the text between `CSI 200~` and `CSI 201~`; other shells receive ordinary input bytes. Ash enables bracketed paste at its interactive prompt so pasted newlines form continuation rows without submitting commands.
 
-### TERM_W / TERM_H
-`640` / `400` — Terminal window dimensions in pixels.
+The owner process polls the merged console output, applies basic terminal control bytes and refreshes its LVGL text label. The 8 KiB scrollback retains recent text and allows space for Ash's maximum command length. New output scrolls to the bottom after the label and caret layout is updated, except while selecting text. Clearing the screen resets the viewport to its origin after layout. Supported display controls include carriage return, line feed, backspace, tab, clear screen, erase line, horizontal cursor movement and bracketed paste mode. Other CSI commands are ignored. Display is monochrome and the complete ANSI terminal protocol remains future work.
 
-### MAX_TEXT
-`4096` — Maximum scrollback buffer length in characters. When full, the oldest half is discarded.
+Closing the window requests shutdown from the owner process. It cancels and releases the shell session and destroys the window. If the owner process is killed, the process filesystem releases its child session and the window manager's orphan callback frees the window state. On shell exit, Terminal drains remaining output, releases the process session and leaves the window available for inspection until closed.
 
-### MAX_LINE
-`1024` — Maximum input line length.
+The output label occupies the available content width, excluding the window padding. LVGL wraps logical lines according to the current width, and existing scrollback reflows as the window grows or shrinks. Logical line breaks remain in the original text buffer, so visual wrapping does not introduce line breaks into copied text. Resizing recalculates the caret position and keeps a viewport that was following the latest output at the bottom. Vertical scrolling remains available.
 
-### HIST_SIZE
-`10` — Number of command history entries.
-
-### DRAIN_PERIOD
-`100` — Milliseconds between output-drain timer polls.
-
-## Types
-
-### TVTermState / PVTermState
-
-Per-instance state record allocated on the heap.
-
-| Field | Description |
-|---|---|
-| `win_id` | LVGL window identifier |
-| `text_label` | LVGL label widget holding the scrollback text |
-| `drain_timer` | Per-instance LVGL timer for polling foreground process output |
-| `text_buf` | Scrollback character buffer |
-| `line_buf` | Current input line being typed |
-| `hist` | Ring buffer of recent commands |
-| `ForegroundPID` | PID of the currently running foreground process, or 0 |
-| `fg_stdout/stderr/stdin` | I/O buffers for the foreground process |
-| `TerminalPID` | PID of the terminal's own idle process |
-| `cwd` | Per-terminal working directory string |
-| `dir_stack` | Stack of saved working directories for `pushd`/`popd` |
-| `bg_jobs` | Dynamic list of background job records |
-
-### TBackgroundJob / PBackgroundJob
-
-Record tracking a background process: PID, job number, command name, stdout/stderr buffers, and drain watermarks.
-
-## Functions and Procedures
-
-### init
-
-```pascal
-procedure init;
-```
-
-Registers the terminal application with `driver.video.desktop` under the name `Terminal`. Multiple independent instances can be launched from the desktop.
-
-### launch (internal)
-
-Allocates a new `TVTermState`, creates the LVGL window with a black background and green-on-black text label, registers event callbacks, creates the drain timer, spawns the terminal process, and displays the welcome prompt.
-
-### processCommand (internal)
-
-Parses the input line into a parameter list and dispatches to a built-in handler or `io.stdio.findCommand`. Supports background launch via trailing `&`. Falls through to `driver.storage.filedispatch` for file-based executables if no registered command matches.
-
-## Built-in Commands
-
-| Command | Description |
-|---|---|
-| `CLEAR` | Clears the scrollback buffer |
-| `CD` | Changes the per-terminal working directory |
-| `LS` | Lists the contents of the current directory |
-| `PUSHD` | Pushes the current directory onto the stack |
-| `POPD` | Pops and changes to the top directory on the stack |
-| `JOBS` | Lists active background jobs |
-| `FG` | Brings the first background job to the foreground |
-
-## Notes
-
-Ctrl+C terminates the foreground process, drains remaining output, and returns to the prompt. History navigation uses Up/Down arrow keys and wraps correctly on ring buffer boundaries. The scrollback buffer uses a half-discard strategy when full to avoid blocking I/O.
+See [proc.client](../proc/proc.client.md), [lesh](app.lesh.md) and the [process filesystem](../driver/storage/fs/driver.storage.fs.process.md).

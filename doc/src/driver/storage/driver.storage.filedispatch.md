@@ -34,12 +34,10 @@ This allows the kernel to support multiple executable formats (e.g., WASM) witho
 ### TFileHandler
 
 ```pascal
-TFileHandler = function(path : pchar;
-                        params : PParamList;
-                        stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+TFileHandler = function(path : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 ```
 
-Handler callback invoked when a file's magic bytes match. Receives the resolved absolute path and the I/O buffers for the spawned process. Returns the PID of the created process, or 0 on failure.
+Handler callback invoked when a file's magic bytes or supported extension match. Receives the resolved absolute path, arguments, I/O buffers, deferred execution flag and optional launch observer. Returns the PID of the created process, or 0 on failure.
 
 ## Functions and Procedures
 
@@ -78,6 +76,7 @@ Attempts to dispatch `absPath` to a registered handler. The path must be a fully
 
 ## Notes
 
+- `dispatchDeferred` accepts an observer and its data, performs magic-byte executable dispatch and leaves the new process suspended. Normal `dispatch` retains immediate execution and extension-based document handling.
+- `dispatchDocument` invokes the extension-based document handler only. The legacy shell uses it to preserve document opening when executable dispatch fails.
 - Handler matching iterates in registration order; there is no longest-match preference.
-- The dispatcher performs no extension-based fallback; only magic-byte matching is implemented.
 - All handler entries are stored in a fixed-size static array (`Handlers[0..MAX_HANDLERS-1]`); registration beyond `MAX_HANDLERS` entries is silently dropped.

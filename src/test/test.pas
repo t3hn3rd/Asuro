@@ -73,6 +73,9 @@ uses
     core.fmt.json,
     core.fmt.cbor.tests,
     driver.storage.fs.event,
+    driver.storage.fs.process,
+    driver.storage.fs.process.tests,
+    app.ash.tests,
     driver.storage.fs.layerfs,
     driver.storage.fs.registry,
     svc.cfgd,
@@ -123,6 +126,8 @@ begin
     core.enc.djb2.UnitTest;
     core.ds.bloom.UnitTest;
     driver.storage.fs.event.UnitTest;
+    driver.storage.fs.process.UnitTest;
+    app.ash.tests.UnitTest;
     driver.storage.fs.layerfs.UnitTest;
     svc.cfgd.UnitTest;
 end;
@@ -152,12 +157,14 @@ begin
     {$IFDEF TEST_ONLY}
         arch.x86.power.powerOff;
     {$ENDIF}
+    driver.storage.fs.process.tests.Start;
 end;
 
 initialization
     {$IFDEF UNIT_TESTS}
         boot.mgr.registerBoot('asuro.test.init', @init, 'Initialize Test Framework', BOOT_MGR_BARRIER_MID);
         boot.mgr.registerBoot('asuro.test.run.standard', @runAllTests, 'Run Unit Tests', BOOT_MGR_BARRIER_LATE);
+        boot.mgr.registerBoot('asuro.test.run.process', @driver.storage.fs.process.LaunchUnitTest, 'Run Process Launch Tests', 'proc.virtual');
         {$IFDEF UNIT_TESTS_COMPLEX}
             boot.mgr.registerBoot('asuro.test.run.complex', @runComplexTests, 'Run Complex Unit Tests', 'asuro.test.run.standard');
         {$ENDIF}

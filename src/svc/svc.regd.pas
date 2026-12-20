@@ -50,6 +50,7 @@ implementation
 uses
     core.panic,
     proc.mgr,
+    proc.env,
     proc.types,
     proc.virtual,
     driver.storage.vfs,
@@ -60,6 +61,7 @@ uses
     memory.heap,
     core.util,
     io.syslog,
+    io.stdio,
     test.harness;
 
 const
@@ -1845,6 +1847,63 @@ begin
     end;
 end;
 
+procedure CollectEnvironmentDefault(name : PChar; isDirectory : Boolean; kind : uint8; length : uint32; context : Pointer);
+var
+    bytes : POutBuf;
+    path  : PChar;
+    data  : PChar;
+    index : uint32;
+    zero  : char;
+
+begin
+    if isDirectory or (kind <> REGISTRY_TEXT) or (name = nil) or (length > MAX_ENVIRONMENT_BYTES) then exit;
+    index := 0;
+    while name[index] <> #0 do begin
+        if name[index] = '=' then exit;
+        inc(index);
+    end;
+    if index = 0 then exit;
+    bytes := POutBuf(context);
+    if (bytes^.len >= MAX_ENVIRONMENT_BYTES) or (length + index + 2 > MAX_ENVIRONMENT_BYTES - bytes^.len) then exit;
+    path := stringConcat('asuro/system/environment/', name);
+    if path = nil then exit;
+    data := PChar(kalloc(length + 1));
+    if data <> nil then begin
+        if ReadKey(path, REGISTRY_TEXT, 0, PUInt8(data), length) = length then begin
+            data[length] := #0;
+            if stringSize(data) = length then begin
+                zero := #0;
+                if (bufTryWriteBytes(bytes, name, index) <> index) or
+                   (bufTryWriteBytes(bytes, PChar('='), 1) <> 1) or
+                   ((length <> 0) and (bufTryWriteBytes(bytes, data, length) <> length)) or
+                   (bufTryWriteBytes(bytes, @zero, 1) <> 1) then bytes^.Closed := true;
+            end;
+        end;
+        kfree(void(data));
+    end;
+    kfree(void(path));
+end;
+
+procedure LoadEnvironmentDefaults;
+var
+    bytes  : POutBuf;
+    length : uint32;
+
+begin
+    CreateRegistryDirectory('asuro');
+    CreateRegistryDirectory('asuro/system');
+    CreateRegistryDirectory('asuro/system/environment');
+    if not LookupKey('asuro/system/environment/PATH', REGISTRY_TEXT, length) then
+        CreateKey('asuro/system/environment/PATH', REGISTRY_TEXT, PUInt8(PChar(DEFAULT_PATH)), stringSize(DEFAULT_PATH));
+    if not LookupKey('asuro/system/environment/ASMODULEPATH', REGISTRY_TEXT, length) then
+        CreateKey('asuro/system/environment/ASMODULEPATH', REGISTRY_TEXT, PUInt8(PChar(DEFAULT_ASMODULEPATH)), stringSize(DEFAULT_ASMODULEPATH));
+    bytes := createOutBuf(128);
+    if bytes = nil then exit;
+    if (ListKeys('asuro/system/environment', @CollectEnvironmentDefault, bytes) = eNone) and not bytes^.Closed then
+        ConfigureDefaults(bytes^.buf, bytes^.len);
+    freeOutBuf(bytes);
+end;
+
 procedure RegistryMain(ctx : PProcessContext);
 var
     control : TFileHandle;
@@ -1871,6 +1930,7 @@ begin
         exit;
     end;
     io.syslog.logln('registry', 'Mounted /cfg.');
+    LoadEnvironmentDefaults;
     CompleteDiscovery;
     savedVersion := 1;
     RegistryPump(ctx, control, savedVersion);

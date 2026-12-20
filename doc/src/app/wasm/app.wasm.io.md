@@ -6,7 +6,7 @@ WASI hook implementations bridging the WASURO VM to Asuro process I/O buffers.
 
 `app.wasm.io` provides concrete implementations of the WASI preview1 system call hooks that the WASURO VM calls when a WASM module performs I/O. File descriptors 0, 1, and 2 are routed to the owning Asuro process's `StdIn`, `StdOut`, and `StdErr` `POutBuf` buffers respectively.
 
-A module-level `ActiveShimPtr` variable is set to the current shim before each tick batch and cleared afterwards. Because all hook calls occur synchronously within `wasm_tick` under the preemptive scheduler, this is safe with no additional locking.
+The hook resolves its shim through the currently executing process, so preemption between concurrent WASM processes preserves the correct arguments and standard streams.
 
 ## Dependencies
 
@@ -19,22 +19,13 @@ A module-level `ActiveShimPtr` variable is set to the current shim before each t
 
 ## Functions and Procedures
 
-### setActiveShim / clearActiveShim
-
-```pascal
-procedure setActiveShim(shim: PProcessWASMShim);
-procedure clearActiveShim;
-```
-
-Must be called immediately before and after each `wasm_tick` batch to establish and remove the active shim context for hook callbacks.
-
 ### asuro_fd_write
 
 ```pascal
 function asuro_fd_write(fd: TWASMUInt32; buf: TWASMPUInt8; len: TWASMUInt32): TWASMUInt32;
 ```
 
-WASI `fd_write` hook. Routes fd 1 to `StdOut` and fd 2 to `StdErr` by calling `io.stdio.bufWriteChar` for each byte. Returns the number of bytes written, or 0 for unsupported file descriptors.
+WASI `fd_write` hook. Routes fd 1 to `StdOut` and fd 2 to `StdErr` through `io.stdio.bufWriteBytes`, preserving binary data. Returns the number of bytes written, or 0 for unsupported file descriptors.
 
 ### asuro_fd_read
 
@@ -42,7 +33,7 @@ WASI `fd_write` hook. Routes fd 1 to `StdOut` and fd 2 to `StdErr` by calling `i
 function asuro_fd_read(fd: TWASMUInt32; buf: TWASMPUInt8; len: TWASMUInt32): TWASMUInt32;
 ```
 
-WASI `fd_read` hook. Non-blocking read from fd 0 (`StdIn`). Returns whatever bytes are currently available in the stdin buffer, or 0 if empty.
+WASI `fd_read` hook. For managed process streams, consumes available FIFO bytes from fd 0 (`StdIn`) and parks the process while the stream is empty and open. It wakes when data arrives, input closes or the process is cancelled. It returns zero for EOF or cancellation once no bytes remain available. Legacy growable buffers retain nonblocking input behaviour until their callers migrate to the process-stream interface.
 
 ### asuro_proc_exit
 
@@ -99,3 +90,5 @@ Return an empty environment (count 0, buffer size 0). No environment variables a
 ## Notes
 
 The standard `asuro_args_get` hook function is never called by the WASURO preview1 glue because `asuro_wasi_args_get` is registered as a direct host function replacement and takes priority in the registry lookup.
+
+WASI environment size and data requests expose the current process environment, with one linear-memory pointer per NUL-terminated record.

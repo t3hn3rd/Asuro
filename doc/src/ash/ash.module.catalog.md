@@ -1,0 +1,9 @@
+# ash.module.catalog
+
+Portable module discovery and descriptor parsing. The catalog reads the inherited ASModulePath environment value through the host, splitting its colon-delimited roots. It recognizes native Ash modules (.asm) and descriptors (.asd), and retains support for PowerShell-compatible .psm1 and .psd1 files.
+
+Each search root can contain a module file directly, a same-name module directory, or a module directory containing numeric version subdirectories with matching descriptors. Descriptors take precedence over script files within the same location, and native extensions take precedence over their compatible counterparts. The highest suitable numeric version is selected, with search order breaking equal-version ties. Unversioned script modules use version 0.0.0. Version constraints support exact, minimum and maximum versions.
+
+Descriptor files are parsed as literal data using the existing lexer and arena-owned values. They may contain hashtables, arrays, quoted strings, integers, booleans and null. Command expressions, interpolation and other executable statements are rejected. RootModule must identify a relative module script, and ModuleVersion must be numeric. FunctionsToExport restricts public functions and RequiredModules describes prerequisite module names or specifications. Description, Author and GUID are exposed as metadata. Nested modules, executable initialization fields, assembly loading and dynamic descriptor expressions remain compatibility work.
+
+Discovery reads module source to identify top-level function declarations and literal Export-ModuleMember patterns without executing them. Unknown export expressions are conservative for automatic loading. Candidates own their paths, version, parsed descriptor and statically discovered export names in the supplied arena. FreeModuleCandidates releases the list after selection or enumeration.

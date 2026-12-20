@@ -112,6 +112,12 @@ begin
     shim := PProcessWASMShim(ctx^.Local);
     wctx := shim^.WASMCtx;
 
+    if not serializeParams(shim, ctx^.LaunchParams) then begin
+        io.stdio.bufWriteStrLn(ctx^.StdErr, 'WASM: could not prepare arguments');
+        ctx^.ExitCode := 1;
+        exit;
+    end;
+
     { Prepare the _start call frame }
     if not wasm_prepare_start(wctx) then begin
         io.stdio.bufWriteStrLn(ctx^.StdErr, 'WASM: _start export not found');
@@ -133,12 +139,23 @@ begin
             exit;
 
         { Execute a batch of opcodes }
-        app.wasm.io.setActiveShim(shim);
         for i := 1 to WASM_TICK_BUDGET do begin
+            { WASI calls can block while owning temporary transfer buffers. }
+            ctx^.DeferKill := true;
+            if ctx^.PendingMsg in [smTerminate, smKill] then begin
+                ctx^.DeferKill := false;
+                break;
+            end;
             alive := wasm_tick(wctx);
-            if not alive then break;
+            ctx^.DeferKill := false;
+            if not alive or (ctx^.PendingMsg in [smTerminate, smKill]) then break;
         end;
-        app.wasm.io.clearActiveShim;
+
+        if ctx^.PendingMsg = smKill then exit;
+        if ctx^.PendingMsg = smTerminate then begin
+            ctx^.ExitCode := 130;
+            exit;
+        end;
 
         { Yield to scheduler after each batch }
         proc.mgr.proc_yield;
@@ -166,9 +183,7 @@ begin
     PProcessWASMShim(ctx^.Local)^.ProcessCtx := ctx;
 end;
 
-function wasm_file_handler(path : pchar;
-                           params : PParamList;
-                           stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+function wasm_file_handler(path : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 var
     shim     : PProcessWASMShim;
     wctx     : PWASMProcessContext;
@@ -232,13 +247,6 @@ begin
         exit;
     end;
 
-    { 5. Serialize command-line params into the shim }
-    if not serializeParams(shim, params) then begin
-        wasm_resource_cleanup(void(shim));
-        io.stdio.bufWriteStrLn(stderr_buf, 'WASM: could not prepare arguments');
-        exit;
-    end;
-
     { 6. Wire up WASI hooks to our IO bridge }
     wasm_set_fd_write(wctx, @app.wasm.io.asuro_fd_write);
     wasm_set_fd_read(wctx, @app.wasm.io.asuro_fd_read);
@@ -256,12 +264,12 @@ begin
       the first-match registry lookup. }
     wasm_register_host_func(wctx, WASI_MODULE, 'args_get',
                             @app.wasm.io.asuro_wasi_args_get);
+    wasm_register_host_func(wctx, WASI_MODULE, 'environ_get', @app.wasm.io.asuro_wasi_environ_get);
     wasm_register_wasi_preview1(wctx);
 
-    { WASI arguments already live in the shim. }
     wasm_file_handler := proc.loader.launch(path, 'WASM', @wasm_entry,
-        void(shim), 5, nil, stdin_buf, stdout_buf, stderr_buf, false,
-        @prepare_wasm_process, @wasm_resource_cleanup);
+        void(shim), 5, params, stdin_buf, stdout_buf, stderr_buf, false,
+        @prepare_wasm_process, @wasm_resource_cleanup, suspended, observer, observerData);
     if wasm_file_handler = 0 then begin
         wasm_resource_cleanup(void(shim));
         io.stdio.bufWriteStrLn(stderr_buf, 'WASM: failed to create process');

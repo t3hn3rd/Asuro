@@ -169,10 +169,10 @@ const
         { $47 } 0,    { ScrollLock }
         { $48 } 0,    { Pause }
         { $49 } 0,    { Insert }
-        { $4A } 0,    { Home }
+        { $4A } KEY_CODE_HOME, { Home }
         { $4B } 0,    { PageUp }
         { $4C } $7F,  { Delete }
-        { $4D } 0,    { End }
+        { $4D } KEY_CODE_END, { End }
         { $4E } 0,    { PageDown }
         { $4F } $14,  { Right Arrow }
         { $50 } $13,  { Left Arrow }
@@ -277,10 +277,10 @@ const
         { $47 } 0,
         { $48 } 0,
         { $49 } 0,
-        { $4A } 0,
+        { $4A } KEY_CODE_HOME,
         { $4B } 0,
         { $4C } $7F,  { Delete }
-        { $4D } 0,
+        { $4D } KEY_CODE_END,
         { $4E } 0,
         { $4F } $14,
         { $50 } $13,
@@ -717,6 +717,10 @@ begin
     test.harness.Assert(@context, hid_usage_to_ascii($39, false) = 0, 'CapsLock no ASCII');
     test.harness.Assert(@context, hid_usage_to_ascii($3A, false) = 0, 'F1 no ASCII');
     test.harness.Assert(@context, hid_usage_to_ascii($45, false) = 0, 'F12 no ASCII');
+    test.harness.Assert(@context, hid_usage_to_ascii($4A, false) = KEY_CODE_HOME, 'Home navigation key');
+    test.harness.Assert(@context, hid_usage_to_ascii($4A, true) = KEY_CODE_HOME, 'shifted Home navigation key');
+    test.harness.Assert(@context, hid_usage_to_ascii($4D, false) = KEY_CODE_END, 'End navigation key');
+    test.harness.Assert(@context, hid_usage_to_ascii($4D, true) = KEY_CODE_END, 'shifted End navigation key');
 
     { === Keypad === }
     test.harness.Assert(@context, hid_usage_to_ascii($58, false) = $0D, 'KP Enter');

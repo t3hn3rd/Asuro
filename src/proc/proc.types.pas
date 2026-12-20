@@ -51,6 +51,13 @@ type
     { Process entry point - a procedure that IS the process.
       When this procedure returns, the process is finished. }
     TProcessEntryPoint = procedure(ctx : PProcessContext);
+    TProcessLaunchObserver = procedure(ctx : PProcessContext; data : Pointer);
+
+    PProcessIDReservation = ^TProcessIDReservation;
+    TProcessIDReservation = record
+        PID  : uint32;
+        Next : PProcessIDReservation;
+    end;
 
     { Resource binding core.types }
     TResourceKind = (
@@ -80,6 +87,7 @@ type
         { State }
         State       : TProcessState;
         ExitCode    : uint32;
+        DeferKill   : Boolean;
 
         { StdIO - per-process I/O buffers }
         StdIn       : POutBuf;
@@ -115,6 +123,9 @@ type
 
         { Per-process working directory — heap-allocated, defaults to '/' }
         Cwd         : pchar;
+        Environment : PChar;
+        EnvironmentSize : uint32;
+        EnvironmentDefined : Boolean;
 
         { User-defined state }
         Local       : void;

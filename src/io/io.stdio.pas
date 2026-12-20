@@ -16,15 +16,27 @@ interface
 
 uses
     boot.mgr,
-    memory.heap, core.strings, core.util, arch.x86.util, debug.tracer;
+    memory.heap,
+    core.strings,
+    core.util,
+    arch.x86.util,
+    debug.tracer,
+    core.ds.types;
 
 type
     { Output buffer — kalloc'd, growable }
     POutBuf = ^TOutBuf;
     TOutBuf = record
-        buf : pchar;
-        len : uint32;
-        cap : uint32;
+        buf           : pchar;
+        len           : uint32;
+        cap           : uint32;
+        ReadOffset    : uint32;
+        NotifyChanges : Boolean;
+        Queue         : PCircularQueue;
+        Closed        : Boolean;
+        Revision      : uint64;
+        ReadWaiter    : Pointer;
+        WriteWaiter   : Pointer;
     end;
 
     { Parameter linked list }
@@ -45,8 +57,14 @@ type
 
 { Output buffer management }
 function  createOutBuf(initial_cap: uint32): POutBuf;
+function createStreamBuf(capacity : uint32) : POutBuf;
 procedure freeOutBuf(buf: POutBuf);
 procedure bufClear(buf: POutBuf);
+procedure bufClose(buf : POutBuf);
+function bufTryWriteBytes(buf : POutBuf; data : Pointer; length : uint32) : uint32;
+function bufWriteBytes(buf : POutBuf; data : Pointer; length : uint32) : uint32;
+function bufReadInput(buf : POutBuf; data : Pointer; length : uint32) : uint32;
+function bufReadBlocking(buf : POutBuf; data : Pointer; length : uint32) : uint32;
 
 { Buffer write helpers }
 procedure bufWriteChar(buf: POutBuf; c: char);
@@ -70,7 +88,7 @@ procedure bufSetColor(buf: POutBuf; fg: uint8);
 procedure bufResetColor(buf: POutBuf);
 
 { Parameter parsing }
-function  getParams(var buf: TCommandBuffer): PParamList;
+function getParams(var buf : TCommandBuffer) : PParamList;
 procedure freeParams(params: PParamList);
 function  paramCount(params: PParamList): uint32;
 function  getParam(index: uint32; params: PParamList): pchar;
@@ -95,11 +113,14 @@ implementation
 
 uses
     core.version,
+    core.ds.circ,
     driver.timer.rtc,
     driver.io.serial,
     driver.storage.vfs,
     io.syslog,
-    proc.virtual;
+    proc.virtual,
+    proc.mgr,
+    proc.types;
 
 var
     echoExecutable, versionExecutable, timeExecutable, rebootExecutable : TVirtualExecutable;
@@ -113,66 +134,244 @@ var
 begin
     if initial_cap = 0 then cap := 1 else cap := initial_cap;
     ob := POutBuf(kalloc(SizeOf(TOutBuf)));
+    if ob = nil then exit(nil);
+    memset(uint32(ob), 0, SizeOf(TOutBuf));
     ob^.buf := pchar(kalloc(cap));
+    if ob^.buf = nil then begin
+        kfree(void(ob));
+        exit(nil);
+    end;
     ob^.len := 0;
     ob^.cap := cap;
+    ob^.ReadOffset := 0;
+    ob^.NotifyChanges := false;
     memset(uint32(ob^.buf), 0, cap);
     createOutBuf := ob;
+end;
+
+function createStreamBuf(capacity : uint32) : POutBuf;
+var
+    stream : POutBuf;
+
+begin
+    createStreamBuf := nil;
+    stream := POutBuf(kalloc(SizeOf(TOutBuf)));
+    if stream = nil then exit;
+    memset(uint32(stream), 0, SizeOf(TOutBuf));
+    stream^.Queue := circ_New(capacity, 1);
+    if stream^.Queue = nil then begin
+        kfree(void(stream));
+        exit;
+    end;
+    stream^.cap := capacity;
+    stream^.NotifyChanges := true;
+    createStreamBuf := stream;
 end;
 
 procedure freeOutBuf(buf: POutBuf);
 begin
     if buf = nil then exit;
+    if buf^.Queue <> nil then circ_Free(buf^.Queue);
     if buf^.buf <> nil then kfree(void(buf^.buf));
     kfree(void(buf));
 end;
 
-procedure bufClear(buf: POutBuf);
+procedure WakeWaiter(var waiter : Pointer);
+var
+    process : PProcessContext;
+
 begin
-    if buf = nil then exit;
-    buf^.len := 0;
-    if buf^.buf <> nil then
-        buf^.buf[0] := #0;
+    process := PProcessContext(waiter);
+    waiter := nil;
+    if (process <> nil) and (process^.State = psAwaiting) then process^.State := psReady;
 end;
 
-procedure bufGrow(buf: POutBuf; needed: uint32);
+procedure BufferChanged(buf : POutBuf);
+begin
+    inc(buf^.Revision);
+    if buf^.Queue <> nil then begin
+        if (buf^.len > 0) or buf^.Closed then WakeWaiter(buf^.ReadWaiter);
+        if (buf^.len < buf^.cap) or buf^.Closed then WakeWaiter(buf^.WriteWaiter);
+    end;
+    if buf^.NotifyChanges then driver.storage.vfs.NotifyChange(buf);
+end;
+
+procedure bufClose(buf : POutBuf);
+var
+    flags : uint32;
+
+begin
+    if buf = nil then exit;
+    asm pushfd; cli; pop flags end;
+    if not buf^.Closed then begin
+        buf^.Closed := true;
+        BufferChanged(buf);
+    end;
+    asm push flags; popfd end;
+end;
+
+procedure bufClear(buf : POutBuf);
+var
+    flags : uint32;
+
+begin
+    if buf = nil then exit;
+    asm pushfd; cli; pop flags end;
+    buf^.len := 0;
+    buf^.ReadOffset := 0;
+    if buf^.Queue <> nil then circ_Clear(buf^.Queue);
+    if buf^.buf <> nil then
+        buf^.buf[0] := #0;
+    BufferChanged(buf);
+    asm push flags; popfd end;
+end;
+
+function bufGrow(buf : POutBuf; needed : uint32) : Boolean;
 var
     newCap: uint32;
     newBuf: pchar;
 begin
-    if buf^.len + needed < buf^.cap then exit;
+    bufGrow := false;
+    if needed >= High(uint32) - buf^.len then exit;
+    if buf^.len + needed < buf^.cap then exit(true);
     newCap := buf^.cap;
     if newCap = 0 then newCap := 64;
-    while newCap <= buf^.len + needed do
+    while newCap <= buf^.len + needed do begin
+        if newCap > High(uint32) div 2 then exit;
         newCap := newCap * 2;
+    end;
     newBuf := pchar(kalloc(newCap));
+    if newBuf = nil then exit;
     memset(uint32(newBuf), 0, newCap);
     if buf^.len > 0 then
         memcpy(uint32(buf^.buf), uint32(newBuf), buf^.len);
     kfree(void(buf^.buf));
     buf^.buf := newBuf;
     buf^.cap := newCap;
+    bufGrow := true;
 end;
 
-procedure bufWriteChar(buf: POutBuf; c: char);
+function bufTryWriteBytes(buf : POutBuf; data : Pointer; length : uint32) : uint32;
+var
+    flags : uint32;
+    count : uint32;
+
 begin
-    if buf = nil then exit;
-    bufGrow(buf, 2);
-    buf^.buf[buf^.len] := c;
-    Inc(buf^.len);
-    buf^.buf[buf^.len] := #0;
+    bufTryWriteBytes := 0;
+    if (buf = nil) or (data = nil) or (length = 0) then exit;
+    asm pushfd; cli; pop flags end;
+    count := 0;
+    if not buf^.Closed then begin
+        if buf^.Queue <> nil then begin
+            count := circ_EnqueueMany(buf^.Queue, void(data), length);
+            buf^.len := circ_Size(buf^.Queue);
+        end else if bufGrow(buf, length) then begin
+            memcpy(uint32(data), uint32(buf^.buf) + buf^.len, length);
+            inc(buf^.len, length);
+            buf^.buf[buf^.len] := #0;
+            count := length;
+        end;
+    end;
+    if count <> 0 then BufferChanged(buf);
+    bufTryWriteBytes := count;
+    asm push flags; popfd end;
+end;
+
+function WaitForBuffer(buf : POutBuf; writing : Boolean) : Boolean;
+var
+    flags   : uint32;
+    process : PProcessContext;
+    ready   : Boolean;
+
+begin
+    WaitForBuffer := false;
+    asm pushfd; cli; pop flags end;
+    process := CurrentProcess;
+    if buf^.Closed or ((process <> nil) and (process^.PendingMsg in [smTerminate, smKill])) then begin
+        asm push flags; popfd end;
+        exit;
+    end;
+    if writing then ready := buf^.len < buf^.cap else ready := buf^.len > 0;
+    if ready then begin
+        asm push flags; popfd end;
+        exit(true);
+    end;
+    if (process = nil) or (process^.ProcessID = 0) or ((flags and $200) = 0) then begin
+        asm push flags; popfd end;
+        exit;
+    end;
+    if writing then buf^.WriteWaiter := process else buf^.ReadWaiter := process;
+    process^.State := psAwaiting;
+    asm push flags; popfd end;
+    proc.mgr.proc_await;
+    asm pushfd; cli; pop flags end;
+    if writing then begin
+        if buf^.WriteWaiter = Pointer(process) then buf^.WriteWaiter := nil;
+    end else if buf^.ReadWaiter = Pointer(process) then buf^.ReadWaiter := nil;
+    asm push flags; popfd end;
+    WaitForBuffer := true;
+end;
+
+function bufWriteBytes(buf : POutBuf; data : Pointer; length : uint32) : uint32;
+var
+    count : uint32;
+    total : uint32;
+
+begin
+    if (buf = nil) or (data = nil) or (length = 0) then exit(0);
+    if buf^.Queue = nil then exit(bufTryWriteBytes(buf, data, length));
+    total := 0;
+    while total < length do begin
+        if not WaitForBuffer(buf, true) then break;
+        count := bufTryWriteBytes(buf, Pointer(uint32(data) + total), length - total);
+        inc(total, count);
+    end;
+    bufWriteBytes := total;
+end;
+
+function bufReadInput(buf : POutBuf; data : Pointer; length : uint32) : uint32;
+var
+    flags : uint32;
+    count : uint32;
+
+begin
+    bufReadInput := 0;
+    if (buf = nil) or (data = nil) or (length = 0) then exit;
+    asm pushfd; cli; pop flags end;
+    if buf^.Queue <> nil then begin
+        count := circ_DequeueMany(buf^.Queue, void(data), length);
+        buf^.len := circ_Size(buf^.Queue);
+        if count <> 0 then BufferChanged(buf);
+        bufReadInput := count;
+    end else if buf^.ReadOffset < buf^.len then begin
+        count := buf^.len - buf^.ReadOffset;
+        if count > length then count := length;
+        memcpy(uint32(buf^.buf) + buf^.ReadOffset, uint32(data), count);
+        inc(buf^.ReadOffset, count);
+        bufReadInput := count;
+    end;
+    asm push flags; popfd end;
+end;
+
+function bufReadBlocking(buf : POutBuf; data : Pointer; length : uint32) : uint32;
+begin
+    bufReadBlocking := 0;
+    if (buf = nil) or (data = nil) or (length = 0) then exit;
+    repeat
+        bufReadBlocking := bufReadInput(buf, data, length);
+        if (bufReadBlocking <> 0) or (buf^.Queue = nil) then exit;
+    until not WaitForBuffer(buf, false);
+end;
+
+procedure bufWriteChar(buf : POutBuf; c : char);
+begin
+    bufWriteBytes(buf, @c, 1);
 end;
 
 procedure bufWriteStr(buf: POutBuf; s: pchar);
-var
-    i: uint32;
 begin
     if (buf = nil) or (s = nil) then exit;
-    i := 0;
-    while s[i] <> #0 do begin
-        bufWriteChar(buf, s[i]);
-        Inc(i);
-    end;
+    bufWriteBytes(buf, s, stringSize(s));
 end;
 
 procedure bufWriteStrLn(buf: POutBuf; s: pchar);
@@ -314,36 +513,49 @@ begin
     bufWriteChar(buf, 'm');
 end;
 
-function getParams(var buf: TCommandBuffer): PParamList;
+function getParams(var buf : TCommandBuffer) : PParamList;
 var
-    start, finish: uint32;
-    size: uint32;
-    ptr: uint32;
-    root: PParamList;
-    current: PParamList;
+    start   : uint32;
+    finish  : uint32;
+    size    : uint32;
+    ptr     : uint32;
+    root    : PParamList;
+    current : PParamList;
+
 begin
     root := PParamList(kalloc(SizeOf(TParamList)));
+    if root = nil then exit(nil);
     current := root;
     current^.next := nil;
     current^.Param := nil;
     start := 0;
     finish := 0;
-    while buf[start] <> 0 do begin
-        while (char(buf[finish]) <> ' ') and (buf[finish] <> 0) do
-            Inc(finish);
+    while (start <= High(buf)) and (buf[start] <> 0) do begin
+        while (finish <= High(buf)) and (char(buf[finish]) <> ' ') and (buf[finish] <> 0) do
+            inc(finish);
         size := finish - start;
         if size > 0 then begin
             ptr := uint32(@buf[start]);
             current^.Param := pchar(kalloc(size + 2));
+            if current^.Param = nil then begin
+                freeParams(root);
+                exit(nil);
+            end;
             memset(uint32(current^.Param), 0, size + 2);
             memcpy(uint32(ptr), uint32(current^.Param), size);
             current^.next := PParamList(kalloc(SizeOf(TParamList)));
+            if current^.next = nil then begin
+                freeParams(root);
+                exit(nil);
+            end;
             current := current^.next;
             current^.next := nil;
             current^.Param := nil;
         end;
+        { A NUL ends the command. Bytes after it may belong to an earlier line. }
+        if (finish > High(buf)) or (buf[finish] = 0) then break;
         start := finish + 1;
-        Inc(finish);
+        inc(finish);
     end;
     getParams := root;
 end;

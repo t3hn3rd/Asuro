@@ -16,7 +16,8 @@ unit driver.storage.filedispatch;
 interface
 
 uses
-    io.stdio;
+    io.stdio,
+    proc.types;
 
 const
     MAX_MAGIC_LEN  = 8;
@@ -27,9 +28,7 @@ type
     { Handler callback — receives the resolved absolute path,
       the command-line parameters, and the per-process IO buffers.
       Returns the PID of the created process, or 0 on failure. }
-    TFileHandler = function(path : pchar;
-                            params : PParamList;
-                            stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+    TFileHandler = function(path : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 
     THandlerKind = (hkMagic, hkExtension);
 
@@ -52,9 +51,9 @@ procedure registerExtHandler(extList : pchar; name : pchar;
   absPath must be a fully-resolved absolute VFS path.
   Tries magic-byte handlers first, then extension-based handlers.
   Returns the PID of the launched process, or 0 if no handler matched. }
-function dispatch(absPath : pchar;
-                  params : PParamList;
-                  stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+function dispatch(absPath : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+function dispatchDeferred(absPath : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
+function dispatchDocument(absPath : PChar; params : PParamList) : uint32;
 
 procedure init;
 
@@ -207,9 +206,25 @@ begin
     end;
 end;
 
-function dispatch(absPath : pchar;
-                  params : PParamList;
-                  stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+function DispatchExtension(absPath : PChar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+var
+    ext : PChar;
+    i   : uint32;
+    pid : uint32;
+
+begin
+    DispatchExtension := 0;
+    ext := getFileExtension(absPath);
+    if ext = nil then exit;
+    for i := 0 to MAX_HANDLERS - 1 do begin
+        if Handlers[i].Used and (Handlers[i].Kind = hkExtension) and matchExt(ext, @Handlers[i].ExtList[0]) then begin
+            pid := Handlers[i].Handler(absPath, params, stdin_buf, stdout_buf, stderr_buf, false, nil, nil);
+            if pid <> 0 then exit(pid);
+        end;
+    end;
+end;
+
+function dispatchInternal(absPath : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 var
     validity  : TIsPathValid;
     fh        : TFileHandle;
@@ -218,10 +233,9 @@ var
     bytesRead : uint32;
     i         : uint32;
     pid       : uint32;
-    ext       : pchar;
 begin
     debug.tracer.push_trace('driver.storage.filedispatch.dispatch');
-    dispatch := 0;
+    dispatchInternal := 0;
 
     { 1. Check that the path is a valid file }
     validity := driver.storage.vfs.PathValid(absPath);
@@ -243,9 +257,9 @@ begin
                 if Handlers[i].MagicLen <= bytesRead then begin
                     if matchMagic(@headerBuf[0], Handlers[i]) then begin
                         pid := Handlers[i].Handler(absPath, params,
-                                                   stdin_buf, stdout_buf, stderr_buf);
+                                                   stdin_buf, stdout_buf, stderr_buf, suspended, observer, observerData);
                         if pid > 0 then begin
-                            dispatch := pid;
+                            dispatchInternal := pid;
                             exit;
                         end;
                     end;
@@ -254,22 +268,23 @@ begin
         end;
     end;
 
-    { 4. Extension-based fallback — extract the file extension and match }
-    ext := getFileExtension(absPath);
-    if ext <> nil then begin
-        for i := 0 to MAX_HANDLERS - 1 do begin
-            if Handlers[i].Used and (Handlers[i].Kind = hkExtension) then begin
-                if matchExt(ext, @Handlers[i].ExtList[0]) then begin
-                    pid := Handlers[i].Handler(absPath, params,
-                                                  stdin_buf, stdout_buf, stderr_buf);
-                    if pid > 0 then begin
-                        dispatch := pid;
-                        exit;
-                    end;
-                end;
-            end;
-        end;
-    end;
+    if not suspended then dispatchInternal := DispatchExtension(absPath, params, stdin_buf, stdout_buf, stderr_buf);
+end;
+
+function dispatch(absPath : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+begin
+    dispatch := dispatchInternal(absPath, params, stdin_buf, stdout_buf, stderr_buf, false, nil, nil);
+end;
+
+function dispatchDeferred(absPath : pchar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
+begin
+    dispatchDeferred := dispatchInternal(absPath, params, stdin_buf, stdout_buf, stderr_buf, true, observer, observerData);
+end;
+
+function dispatchDocument(absPath : PChar; params : PParamList) : uint32;
+begin
+    dispatchDocument := 0;
+    if PathValid(absPath) = pvFile then dispatchDocument := DispatchExtension(absPath, params, nil, nil, nil);
 end;
 
 procedure init;

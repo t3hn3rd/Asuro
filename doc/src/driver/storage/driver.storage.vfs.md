@@ -243,6 +243,10 @@ function changeDirectoryFrom(Path : pchar; BaseDir : pchar; var NewDir : pchar) 
 
 Resolves `Path` relative to `BaseDir`, and if valid, sets `NewDir` to the resolved absolute path (caller-owned). Does not modify process state.
 
+### FreePath
+
+Releases paths allocated by VFS path functions such as `GetWorkingDirectory` and `MakeAbsolutePath`. This allows callers using only the VFS interface to release returned paths without a direct dependency on the kernel allocator.
+
 ### MakeAbsolutePath
 
 ```pascal

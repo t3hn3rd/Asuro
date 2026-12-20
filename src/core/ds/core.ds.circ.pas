@@ -54,6 +54,10 @@ uses
   **}
   function circ_Dequeue(Queue : PCircularQueue; Data : void) : boolean;
 
+  function circ_EnqueueMany(Queue : PCircularQueue; Data : void; Count : uint32) : uint32;
+  function circ_DequeueMany(Queue : PCircularQueue; Data : void; Count : uint32) : uint32;
+  procedure circ_Clear(Queue : PCircularQueue);
+
   {**
     @abstract Peeks at the front element without removing it.
     @param Queue Pointer to the circular queue.
@@ -98,45 +102,84 @@ uses
     io.syslog, core.strings;
 
 function circ_New(Capacity : uint32; ElementSize : uint32) : PCircularQueue;
+var
+    queue : PCircularQueue;
+
 begin
-  circ_New := PCircularQueue(kalloc(sizeof(TCircularQueue)));
-  circ_New^.Capacity    := Capacity;
-  circ_New^.ElementSize := ElementSize;
-  circ_New^.Count       := 0;
-  circ_New^.Head        := 0;
-  circ_New^.Tail        := 0;
-  circ_New^.Data        := kalloc(Capacity * ElementSize);
-  memset(uint32(circ_New^.Data), 0, Capacity * ElementSize);
+    circ_New := nil;
+    if (Capacity = 0) or (ElementSize = 0) then exit;
+    if Capacity > High(uint32) div ElementSize then exit;
+    queue := PCircularQueue(kalloc(SizeOf(TCircularQueue)));
+    if queue = nil then exit;
+    queue^.Data := kalloc(Capacity * ElementSize);
+    if queue^.Data = nil then begin
+        kfree(void(queue));
+        exit;
+    end;
+    queue^.Capacity := Capacity;
+    queue^.ElementSize := ElementSize;
+    circ_Clear(queue);
+    memset(uint32(queue^.Data), 0, Capacity * ElementSize);
+    circ_New := queue;
+end;
+
+procedure circ_Clear(Queue : PCircularQueue);
+begin
+    Queue^.Count := 0;
+    Queue^.Head := 0;
+    Queue^.Tail := 0;
+end;
+
+function circ_EnqueueMany(Queue : PCircularQueue; Data : void; Count : uint32) : uint32;
+var
+    first : uint32;
+    rest  : uint32;
+
+begin
+    circ_EnqueueMany := 0;
+    if (Queue = nil) or (Data = nil) then exit;
+    if Count > Queue^.Capacity - Queue^.Count then Count := Queue^.Capacity - Queue^.Count;
+    if Count = 0 then exit;
+    first := Queue^.Capacity - Queue^.Tail;
+    if first > Count then first := Count;
+    rest := Count - first;
+    memcpy(uint32(Data), uint32(Queue^.Data) + Queue^.Tail * Queue^.ElementSize, first * Queue^.ElementSize);
+    if rest <> 0 then memcpy(uint32(Data) + first * Queue^.ElementSize, uint32(Queue^.Data), rest * Queue^.ElementSize);
+    Queue^.Tail := (Queue^.Tail + first) mod Queue^.Capacity;
+    if rest <> 0 then Queue^.Tail := rest;
+    inc(Queue^.Count, Count);
+    circ_EnqueueMany := Count;
+end;
+
+function circ_DequeueMany(Queue : PCircularQueue; Data : void; Count : uint32) : uint32;
+var
+    first : uint32;
+    rest  : uint32;
+
+begin
+    circ_DequeueMany := 0;
+    if (Queue = nil) or (Data = nil) then exit;
+    if Count > Queue^.Count then Count := Queue^.Count;
+    if Count = 0 then exit;
+    first := Queue^.Capacity - Queue^.Head;
+    if first > Count then first := Count;
+    rest := Count - first;
+    memcpy(uint32(Queue^.Data) + Queue^.Head * Queue^.ElementSize, uint32(Data), first * Queue^.ElementSize);
+    if rest <> 0 then memcpy(uint32(Queue^.Data), uint32(Data) + first * Queue^.ElementSize, rest * Queue^.ElementSize);
+    Queue^.Head := (Queue^.Head + first) mod Queue^.Capacity;
+    if rest <> 0 then Queue^.Head := rest;
+    dec(Queue^.Count, Count);
+    circ_DequeueMany := Count;
 end;
 
 function circ_Enqueue(Queue : PCircularQueue; Data : void) : boolean;
-var
-  dst : uint32;
 begin
-  circ_Enqueue := false;
-  if Queue^.Count >= Queue^.Capacity then exit;
-
-  dst := uint32(Queue^.Data) + (Queue^.Tail * Queue^.ElementSize);
-  memcpy(uint32(Data), dst, Queue^.ElementSize);
-
-  Queue^.Tail  := (Queue^.Tail + 1) mod Queue^.Capacity;
-  Queue^.Count := Queue^.Count + 1;
-  circ_Enqueue := true;
+    circ_Enqueue := circ_EnqueueMany(Queue, Data, 1) = 1;
 end;
 
 function circ_Dequeue(Queue : PCircularQueue; Data : void) : boolean;
-var
-  src : uint32;
 begin
-  circ_Dequeue := false;
-  if Queue^.Count = 0 then exit;
-
-  src := uint32(Queue^.Data) + (Queue^.Head * Queue^.ElementSize);
-  memcpy(src, uint32(Data), Queue^.ElementSize);
-
-  Queue^.Head  := (Queue^.Head + 1) mod Queue^.Capacity;
-  Queue^.Count := Queue^.Count - 1;
-  circ_Dequeue := true;
+    circ_Dequeue := circ_DequeueMany(Queue, Data, 1) = 1;
 end;
 
 function circ_Peek(Queue : PCircularQueue) : void;
@@ -176,6 +219,9 @@ var
     ok   : boolean;
     p    : void;
     context : TTestContext;
+    values : array[0..5] of uint32;
+    results : array[0..5] of uint32;
+    i : uint32;
 
 begin
     test.harness.Start(@context, 'core.ds.circ');
@@ -229,6 +275,21 @@ begin
     circ_Dequeue(q, @r); test.harness.Assert(@context, r = 4, 'Wraparound order 4');
     test.harness.Assert(@context, circ_IsEmpty(q), 'Empty after wraparound');
 
+    circ_Free(q);
+
+    q := circ_New(4, SizeOf(uint32));
+    for i := 0 to 5 do values[i] := i + 1;
+    test.harness.Assert(@context, circ_EnqueueMany(q, @values[0], 6) = 4, 'bulk partial enqueue');
+    test.harness.Assert(@context, circ_EnqueueMany(q, @values[4], 2) = 0, 'bulk full queue');
+    test.harness.Assert(@context, circ_DequeueMany(q, @results[0], 3) = 3, 'bulk partial dequeue');
+    test.harness.Assert(@context, (results[0] = 1) and (results[1] = 2) and (results[2] = 3), 'bulk dequeue order');
+    test.harness.Assert(@context, circ_EnqueueMany(q, @values[4], 2) = 2, 'bulk wrapped enqueue');
+    test.harness.Assert(@context, circ_DequeueMany(q, @results[0], 6) = 3, 'bulk wrapped dequeue');
+    test.harness.Assert(@context, (results[0] = 4) and (results[1] = 5) and (results[2] = 6), 'bulk wrapped order');
+    test.harness.Assert(@context, circ_IsEmpty(q), 'empty after bulk dequeue');
+    circ_EnqueueMany(q, @values[0], 3);
+    circ_Clear(q);
+    test.harness.Assert(@context, circ_IsEmpty(q), 'clear queue');
     circ_Free(q);
 
     test.harness.Finish(@context);

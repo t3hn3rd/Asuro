@@ -23,6 +23,8 @@ function circ_New(Capacity : uint32; ElementSize : uint32) : PCircularQueue;
 ```
 Creates a new circular queue with exactly `Capacity` element slots. `ElementSize` is the size in bytes of each element. The buffer is zero-initialised.
 
+`circ_New` returns nil for zero-sized dimensions, overflowing allocation sizes or allocation failure.
+
 ### circ_Enqueue
 ```pascal
 function circ_Enqueue(Queue : PCircularQueue; Data : void) : boolean;
@@ -34,6 +36,10 @@ Copies `ElementSize` bytes from `Data` into the next free slot and advances the 
 function circ_Dequeue(Queue : PCircularQueue; Data : void) : boolean;
 ```
 Copies the front element into `Data` and advances the head index. Returns `false` if the queue is empty.
+
+### circ_EnqueueMany / circ_DequeueMany / circ_Clear
+
+The bulk operations transfer up to `Count` elements and return the actual number transferred. They preserve FIFO ordering across wraparound using at most two contiguous copies, without reallocating the queue. `circ_Clear` resets the head, tail and element count without releasing storage.
 
 ### circ_Peek
 ```pascal

@@ -13,6 +13,10 @@ unit driver.hid.keyboard;
 
 interface
 
+const
+    KEY_CODE_HOME = $15;
+    KEY_CODE_END  = $16;
+
 type
     TKeyInfo = packed record
         key_code     : byte;

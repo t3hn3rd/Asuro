@@ -120,6 +120,8 @@ function ChangeDirectory(Path : pchar) : TIsPathValid;
 { Returns a heap-allocated copy of the current working directory.
   Caller must kfree() the returned pchar when done. }
 function GetWorkingDirectory : pchar;
+{ Releases a path returned by a VFS path allocation function. }
+procedure FreePath(path : pchar);
 { Returns a heap-allocated absolute path. Caller must kfree(). }
 function MakeAbsolutePathFrom(Path : pchar; BaseDir : pchar) : pchar;
 function ResolvePathFrom(Path : pchar; BaseDir : pchar) : TIsPathValid;
@@ -2554,6 +2556,11 @@ begin
     else
         GetWorkingDirectory := nil;
     debug.tracer.push_trace('driver.storage.vfs.GetWorkingDirectory.exit');
+end;
+
+procedure FreePath(path : pchar);
+begin
+    if path <> nil then kfree(void(path));
 end;
 
 function MakeAbsolutePathFrom(Path : pchar; BaseDir : pchar) : pchar;

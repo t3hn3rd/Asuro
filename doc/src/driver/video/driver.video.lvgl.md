@@ -6,6 +6,8 @@ Pascal bindings for the LVGL 9.x embedded GUI library.
 
 This unit provides Free Pascal type declarations and `external` function imports for the LVGL 9.x C library. It exposes opaque pointer types for all major LVGL objects, stack-allocatable record types with known sizes for styles and animations, colour types, and the full LVGL widget and drawing API surface used by `driver.video.desktop` and `driver.video.windows`.
 
+Focused objects marked with `LV_OBJ_FLAG_CONSOLE_INPUT` receive `LV_KEY_TAB`, `LV_KEY_SHIFT_TAB` and `LV_KEY_CTRLD` events. The keyboard driver preserves the selected event code through key repeat and release. Other objects continue to receive LVGL's existing focus-navigation behavior for Tab, and Ctrl+D toggles the debug overlay.
+
 ## Dependencies
 
 - (LVGL shared library / linked object — C ABI)
@@ -52,6 +54,10 @@ LVGL state flags (`LV_STATE_*`), part selectors (`LV_PART_*`), alignment constan
 
 ## Notes
 
+The LVGL bridge registers a right-click event exposed by `lvgl_right_click_event`. Objects opting into it with `LV_OBJ_FLAG_RIGHT_CLICK` receive one event per right-button press. The bridge hit-tests the visible layers and searches the target's ancestors for an opted-in object.
+
 - All LVGL functions are imported via `external` declarations using the C calling convention. The LVGL library must be linked into the kernel binary.
 - Only the subset of the LVGL API actually used by the desktop and window manager is bound; the complete LVGL API is not fully mapped.
 - `lv_color_t` is always 32-bit in this build; LVGL is compiled with `LV_COLOR_DEPTH=32`.
+
+The keyboard hook maps the shared Home and End navigation codes to LVGL's corresponding key events. Terminal forwards these events to the shell as ANSI Home and End sequences.

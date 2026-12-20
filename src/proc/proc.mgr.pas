@@ -73,6 +73,8 @@ procedure unbindAllResources(ctx : PProcessContext);
 { Query }
 function  processCount : uint32;
 function  getProcessByIndex(idx : uint32) : PProcessContext;
+procedure reserveProcessID(var reservation : TProcessIDReservation; pid : uint32);
+procedure releaseProcessID(var reservation : TProcessIDReservation);
 
 { Scheduler - called from context switch ISR }
 function  scheduler_pick_next : PProcessContext;
@@ -103,6 +105,44 @@ var
 
 implementation
 
+uses
+    proc.env;
+
+var
+    reservedPIDs : PProcessIDReservation;
+
+{ Callers hold the scheduler lock while changing reservations. }
+procedure reserveProcessID(var reservation : TProcessIDReservation; pid : uint32);
+begin
+    reservation.PID := pid;
+    reservation.Next := reservedPIDs;
+    reservedPIDs := @reservation;
+end;
+
+procedure releaseProcessID(var reservation : TProcessIDReservation);
+var
+    link : ^PProcessIDReservation;
+
+begin
+    link := @reservedPIDs;
+    while (link^ <> nil) and (link^ <> @reservation) do link := @link^^.Next;
+    if link^ = @reservation then link^ := reservation.Next;
+    reservation.Next := nil;
+end;
+
+function PIDReserved(pid : uint32) : Boolean;
+var
+    reservation : PProcessIDReservation;
+
+begin
+    reservation := reservedPIDs;
+    while reservation <> nil do begin
+        if reservation^.PID = pid then exit(true);
+        reservation := reservation^.Next;
+    end;
+    PIDReserved := false;
+end;
+
 { ---- Internal helpers ---- }
 
 procedure copyName(dest : pchar; src : pchar; maxLen : uint32);
@@ -126,6 +166,7 @@ begin
             kfree(ctx^.StackBase);
         if ctx^.Cwd <> nil then
             kfree(void(ctx^.Cwd));
+        FreeEnvironment(ctx);
         if ctx^.FDTable <> nil then
             fd_table_free(PFDTable(ctx^.FDTable));
         if ctx^.ExecutablePath <> nil then
@@ -191,7 +232,6 @@ begin
     end;
 
     { Identity }
-    ctx^.ProcessID := rand32;
     copyName(@ctx^.Name[0], name, 32);
     ctx^.ParentID := 0;
     if CurrentProcess <> nil then
@@ -234,6 +274,10 @@ begin
     ctx^.Cwd := stringCopy('/');
     if ctx^.Cwd = nil then begin
         failProcessCreation(ctx, 'Failed to allocate working directory.');
+        exit;
+    end;
+    if not InheritEnvironment(CurrentProcess, ctx) then begin
+        failProcessCreation(ctx, 'Failed to inherit process environment.');
         exit;
     end;
 
@@ -299,6 +343,9 @@ begin
         failProcessCreation(ctx, 'Executable already has a process.');
         exit;
     end;
+    repeat
+        ctx^.ProcessID := rand32;
+    until (ctx^.ProcessID <> 0) and (findByID(ctx^.ProcessID) = nil) and not PIDReserved(ctx^.ProcessID);
     slotPtr := DL_Add(Processes);
     if slotPtr = nil then begin
         asm popf end;
@@ -436,7 +483,10 @@ begin
     if ctx <> nil then begin
         ctx^.PendingMsg := smKill;
         { A device callback can still own pointers into this process's stack. }
-        if ctx^.PendingStorageTransfers = 0 then ctx^.State := psFinished;
+        if ctx^.DeferKill then begin
+            { Let the blocking runtime operation unwind its temporary state. }
+            if ctx^.State in [psAwaiting, psSuspended] then ctx^.State := psReady;
+        end else if ctx^.PendingStorageTransfers = 0 then ctx^.State := psFinished;
         ctx^.ExitCode := $FFFFFFFF;
     end;
     asm popf end;
@@ -645,6 +695,7 @@ begin
                 kfree(void(ctx^.Cwd));
                 ctx^.Cwd := nil;
             end;
+            FreeEnvironment(ctx);
             { Clean up resources }
             unbindAllResources(ctx);
             freeParams(ctx^.LaunchParams);

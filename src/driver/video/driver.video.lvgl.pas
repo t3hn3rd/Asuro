@@ -313,6 +313,8 @@ const
     LV_OBJ_FLAG_USER_2                = (1 SHL 28);
     LV_OBJ_FLAG_USER_3                = (1 SHL 29);
     LV_OBJ_FLAG_USER_4                = (1 SHL 30);
+    LV_OBJ_FLAG_CONSOLE_INPUT         = LV_OBJ_FLAG_USER_2;
+    LV_OBJ_FLAG_RIGHT_CLICK            = LV_OBJ_FLAG_USER_3;
 
     { Alignment }
     LV_ALIGN_DEFAULT          = 0;
@@ -468,6 +470,9 @@ const
     LV_KEY_HOME      = 2;
     LV_KEY_END       = 3;
     LV_KEY_CTRLC     = 128;   { Ctrl+C — terminal interrupt }
+    LV_KEY_TAB       = 129;
+    LV_KEY_SHIFT_TAB = 130;
+    LV_KEY_CTRLD     = 131;
 
     { Arc mode }
     LV_ARC_MODE_NORMAL      = 0;
@@ -996,6 +1001,7 @@ function  lv_obj_get_event_dsc(obj: Plv_obj; index: uint32): Plv_event_dsc; cdec
 function  lv_obj_remove_event(obj: Plv_obj; index: uint32): boolean; cdecl; external;
 function  lv_obj_remove_event_cb(obj: Plv_obj; event_cb: lv_event_cb_t): boolean; cdecl; external;
 function  lv_event_get_code(e: Plv_event): lv_event_code_t; cdecl; external;
+function  lv_event_register_id: lv_event_code_t; cdecl; external;
 function  lv_event_get_target(e: Plv_event): Plv_obj; cdecl; external;
 function  lv_event_get_target_obj(e: Plv_event): Plv_obj; cdecl; external;
 function  lv_event_get_current_target_obj(e: Plv_event): Plv_obj; cdecl; external;
@@ -1675,6 +1681,7 @@ function  lvgl_get_display: Plv_display;
 procedure lvgl_set_mouse_cursor(cursor: Plv_obj);
 function  lvgl_get_ticks: uint32;
 function  lvgl_get_kb_group: Plv_group;
+function lvgl_right_click_event : lv_event_code_t;
 procedure lvgl_update_resolution(screen_w, screen_h: uint32);
 
 { LVGL mutex — protects all lv_* calls from concurrent access.
@@ -1726,6 +1733,8 @@ var
     mouse_indev : Plv_indev;
     kb_indev    : Plv_indev;
     kb_group    : Plv_group;
+    right_event : lv_event_code_t;
+    right_held  : Boolean;
 
     { Tick counter — incremented by 1024Hz timer ISR }
     tick_accumulator : uint32;
@@ -1735,6 +1744,7 @@ var
     kb_head     : uint32;  { next write slot (hook side) }
     kb_tail     : uint32;  { next read slot (LVGL poll side) }
     kb_current_key : uint32;   { key currently reported as pressed to LVGL, 0 = none }
+    kb_event_key   : uint32;   { key delivered to LVGL for the current press }
     kb_key_held    : boolean;  { true while physical key is down }
     kb_held_code   : uint32;   { the LVGL key code of the held key }
 
@@ -1920,11 +1930,14 @@ end;
   Keyboard read callback — LVGL polls this for key state
   ============================================================ }
 procedure lvgl_kb_read_cb(indev: Plv_indev; data: Plv_indev_data); cdecl;
+var
+    focused : Plv_obj;
+
 begin
     if (kb_current_key <> 0) and
        ((not kb_key_held) or (kb_held_code <> kb_current_key) or (kb_tail <> kb_head)) then begin
         { Release current key: physical key released, different key now held, or new keys queued }
-        data^.key   := kb_current_key;
+        data^.key   := kb_event_key;
         data^.state := LV_INDEV_STATE_RELEASED;
         kb_current_key := 0;
         data^.continue_reading := (kb_tail <> kb_head);
@@ -1932,12 +1945,28 @@ begin
         { Consume next key from ring buffer — press }
         kb_current_key := kb_buf[kb_tail];
         kb_tail := (kb_tail + 1) mod KB_BUF_SIZE;
-        data^.key   := kb_current_key;
+        kb_event_key := kb_current_key;
+        if kb_current_key in [LV_KEY_TAB, LV_KEY_SHIFT_TAB, LV_KEY_CTRLD] then begin
+            focused := lv_group_get_focused(kb_group);
+            if (focused = nil) or not lv_obj_has_flag(focused, LV_OBJ_FLAG_CONSOLE_INPUT) then begin
+                if kb_current_key = LV_KEY_CTRLD then begin
+                    app.uidebug.toggle;
+                    kb_current_key := 0;
+                    kb_event_key := 0;
+                    data^.key := 0;
+                    data^.state := LV_INDEV_STATE_RELEASED;
+                    data^.continue_reading := (kb_tail <> kb_head);
+                    exit;
+                end;
+                kb_event_key := LV_KEY_NEXT;
+            end;
+        end;
+        data^.key   := kb_event_key;
         data^.state := LV_INDEV_STATE_PRESSED;
         data^.continue_reading := false; { one press per timer cycle for proper long-press timing }
     end else if (kb_current_key <> 0) and kb_key_held then begin
         { Key still physically held — keep reporting pressed for LVGL long-press repeat }
-        data^.key   := kb_current_key;
+        data^.key   := kb_event_key;
         data^.state := LV_INDEV_STATE_PRESSED;
         data^.continue_reading := false;
     end else begin
@@ -1956,17 +1985,12 @@ var
     k: uint32;
     next_head: uint32;
 begin
-    { Ctrl+D toggles debug overlay (press only) }
-    if key_info.is_down_code and key_info.CTRL_DOWN and (key_info.key_code = ord('d')) then begin
-        app.uidebug.toggle;
-        exit;
-    end;
-
-    { Ctrl+C — inject custom key code so focused terminal can handle it }
-    if key_info.is_down_code and key_info.CTRL_DOWN and (key_info.key_code = ord('c')) then begin
+    { Console control keys are delivered as custom events to the focused object. }
+    if key_info.is_down_code and key_info.CTRL_DOWN and (key_info.key_code in [ord('c'), ord('d')]) then begin
         next_head := (kb_head + 1) mod KB_BUF_SIZE;
         if next_head <> kb_tail then begin
-            kb_buf[kb_head] := LV_KEY_CTRLC;
+            if key_info.key_code = ord('c') then kb_buf[kb_head] := LV_KEY_CTRLC
+            else kb_buf[kb_head] := LV_KEY_CTRLD;
             kb_head := next_head;
         end;
         exit;
@@ -1977,11 +2001,16 @@ begin
         $1B: k := LV_KEY_ESC;
         $08: k := LV_KEY_BACKSPACE;
         $0D: k := LV_KEY_ENTER;
-        $09: k := LV_KEY_NEXT;
+        $09: begin
+            if key_info.SHIFT_DOWN then k := LV_KEY_SHIFT_TAB else k := LV_KEY_TAB;
+            if not key_info.is_down_code and (kb_held_code in [LV_KEY_TAB, LV_KEY_SHIFT_TAB]) then k := kb_held_code;
+        end;
         $10: k := LV_KEY_UP;
         $12: k := LV_KEY_DOWN;
         $13: k := LV_KEY_LEFT;
         $14: k := LV_KEY_RIGHT;
+        KEY_CODE_HOME: k := LV_KEY_HOME;
+        KEY_CODE_END: k := LV_KEY_END;
         else k := uint32(key_info.key_code);
     end;
 
@@ -2028,11 +2057,14 @@ begin
     kb_head := 0;
     kb_tail := 0;
     kb_current_key := 0;
+    kb_event_key := 0;
     kb_key_held := false;
     kb_held_code := 0;
 
     { Initialize LVGL core }
     lv_init;
+    right_event := lv_event_register_id;
+    right_held := false;
 
     { Register log callback }
     lv_log_register_print_cb(@lvgl_log_cb);
@@ -2116,12 +2148,30 @@ var
     mx, my: sint32;
     pt: lv_point_t;
     target, walk: Plv_obj;
+    right_pressed : Boolean;
 begin
     { Feed accumulated ticks to LVGL }
     elapsed := tick_accumulator;
     tick_accumulator := 0;
     if elapsed > 0 then
         lv_tick_inc(elapsed);
+
+    right_pressed := driver.hid.mouse.getMouseRMB;
+    if right_pressed and not right_held then begin
+        pt.x := driver.hid.mouse.getMouseX;
+        pt.y := driver.hid.mouse.getMouseY;
+        target := lv_indev_search_obj(lv_layer_top, @pt);
+        if target = nil then target := lv_indev_search_obj(lv_screen_active, @pt);
+        walk := target;
+        while walk <> nil do begin
+            if lv_obj_has_flag(walk, LV_OBJ_FLAG_RIGHT_CLICK) then begin
+                lv_obj_send_event(walk, right_event, nil);
+                break;
+            end;
+            walk := lv_obj_get_parent(walk);
+        end;
+    end;
+    right_held := right_pressed;
 
     { Process scroll wheel }
     scroll_delta := driver.hid.mouse.getMouseScroll;
@@ -2146,6 +2196,11 @@ begin
 
     { Run LVGL timer handler }
     lvgl_handler := lv_timer_handler;
+end;
+
+function lvgl_right_click_event : lv_event_code_t;
+begin
+    lvgl_right_click_event := right_event;
 end;
 
 function lvgl_get_display: Plv_display;

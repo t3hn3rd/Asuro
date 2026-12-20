@@ -63,6 +63,10 @@ TProcessEntryPoint = procedure(ctx: PProcessContext);
 
 Entry point signature. When the procedure returns, `process_trampoline` in `proc.mgr` transitions the process to `psFinished`.
 
+`TProcessLaunchObserver` is an optional loader callback receiving the prepared process context and opaque caller data before the process is runnable. The process filesystem uses it to attach lifetime resources to a deferred child.
+
+`DeferKill` allows a process running a blocking runtime operation to finish unwinding temporary state before reaping. The WASM runner sets this flag around individual VM ticks so a blocked WASI transfer can return after cancellation and free its temporary buffers.
+
 ### TResourceKind
 
 ```pascal
@@ -149,3 +153,5 @@ end;
 ## Notes
 
 `TProcessContext` uses `void` (untyped pointer) for `Resources`, `FDTable`, `MsgData`, and `Local` to avoid circular unit dependencies with `core.ds.lists` and `driver.storage.fdtable`. Callers cast these fields to their concrete types.
+
+Process contexts own an optional environment block and its byte length. The defined flag distinguishes an explicitly empty environment from a process using startup defaults.

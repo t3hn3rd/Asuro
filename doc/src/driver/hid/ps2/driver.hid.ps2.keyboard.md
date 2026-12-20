@@ -40,3 +40,5 @@ Internal ISR. Reads a byte from the PS/2 data port (`$60`). Translates the byte 
 - Scan codes `$E0` (extended) and `$E1` (pause/break) prefixes are detected and handled separately from single-byte codes.
 - Release codes (scan code OR `$80`) set `is_down_code := false` on the `TKeyInfo`.
 - This driver is automatically disabled when the USB HID keyboard driver successfully loads a USB keyboard, to prevent duplicate key events.
+
+Dedicated Home and End keys use the extended scan codes E0 47 and E0 4F. The driver reports shared navigation codes for their make and break events.

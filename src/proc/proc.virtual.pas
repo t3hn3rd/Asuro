@@ -97,8 +97,7 @@ begin
     RegisterExecutable(executable);
 end;
 
-function LaunchBuiltin(path : PChar; params : PParamList;
-                       stdin_buf, stdout_buf, stderr_buf : POutBuf) : uint32;
+function LaunchBuiltin(path : PChar; params : PParamList; stdin_buf, stdout_buf, stderr_buf : POutBuf; suspended : Boolean; observer : TProcessLaunchObserver; observerData : Pointer) : uint32;
 var
     identity : Pointer;
     item : PVirtualExecutable;
@@ -118,7 +117,7 @@ begin
             if item^.Command <> nil then launchData := void(item);
             exit(proc.loader.launch(path, item^.DisplayName, item^.EntryPoint,
                 launchData, item^.DefaultPriority, params, stdin_buf, stdout_buf, stderr_buf,
-                item^.RequiresSingleInstance, nil, nil));
+                item^.RequiresSingleInstance, nil, nil, suspended, observer, observerData));
         end;
         item := item^.Next;
     end;

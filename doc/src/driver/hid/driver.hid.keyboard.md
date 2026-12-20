@@ -18,11 +18,13 @@ Describes a single key event.
 
 | Field | Type | Description |
 |---|---|---|
-| `key_code` | `char` | ASCII character produced by this key |
+| `key_code` | `byte` | ASCII character or shared navigation key code |
 | `is_down_code` | `boolean` | `true` if the key was pressed, `false` if released |
 | `SHIFT_DOWN` | `boolean` | State of the Shift modifier at event time |
 | `CTRL_DOWN` | `boolean` | State of the Ctrl modifier at event time |
 | `ALT_DOWN` | `boolean` | State of the Alt modifier at event time |
+
+Home and End use the shared `KEY_CODE_HOME` and `KEY_CODE_END` navigation codes. Both keyboard drivers report them on press and release, and the LVGL keyboard hook translates them into its Home and End events.
 
 ## Functions and Procedures
 

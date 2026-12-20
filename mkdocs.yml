@@ -152,6 +152,8 @@ nav:
       - Types: src/proc/proc.types.md
       - Manager: src/proc/proc.mgr.md
       - Loader: src/proc/proc.loader.md
+      - Process Client: src/proc/proc.client.md
+      - Environment: src/proc/proc.env.md
       - Virtual Executables: src/proc/proc.virtual.md
       - Test Processes: src/proc/proc.testprocs.md
     - I/O:
@@ -202,6 +204,9 @@ nav:
           - ISO 9660: src/driver/storage/fs/driver.storage.fs.iso9660.md
           - AsFS: src/driver/storage/fs/driver.storage.fs.asfs.md
           - Event Bus: src/driver/storage/fs/driver.storage.fs.event.md
+          - Process: src/driver/storage/fs/driver.storage.fs.process.md
+          - Clipboard: src/driver/storage/fs/driver.storage.fs.clipboard.md
+          - Process Stream Tests: src/driver/storage/fs/driver.storage.fs.process.tests.md
           - LayerFS: src/driver/storage/fs/driver.storage.fs.layerfs.md
           - Service Mailbox: src/driver/storage/fs/driver.storage.fs.service.md
           - Registry: src/driver/storage/fs/driver.storage.fs.registry.md
@@ -290,6 +295,38 @@ nav:
       - VBE Info: src/app/app.vbeinfo.md
       - Volume Commands: src/app/app.volcmd.md
       - Virtual Terminal: src/app/app.vterminal.md
+      - Legacy Shell: src/app/app.lesh.md
+      - Ash:
+        - Executable Bootstrap: src/app/ash/app.ash.md
+        - Ash Tests: src/app/ash/app.ash.tests.md
+        - Interpreter: src/ash/ash.md
+        - Version: src/ash/ash.version.md
+        - Memory Arena: src/ash/ash.memory.md
+        - Command History: src/ash/ash.history.md
+        - Values and Objects: src/ash/ash.values.md
+        - Decimal Arithmetic: src/ash/ash.decimal.md
+        - Value Methods: src/ash/ash.methods.md
+        - Regular Expressions: src/ash/ash.regex.md
+        - Regex Values: src/ash/ash.regex.values.md
+        - Output Formatting: src/ash/ash.format.md
+        - Lexer: src/ash/ash.lexer.md
+        - Strings: src/ash/ash.strings.md
+        - Parser: src/ash/ash.parser.md
+        - Runtime: src/ash/ash.runtime.md
+        - Process Pipelines: src/ash/ash.processes.md
+        - Background Jobs: src/ash/ash.jobs.md
+        - Modules: src/ash/ash.modules.md
+        - Module Catalog: src/ash/ash.module.catalog.md
+        - Help Metadata: src/ash/ash.help.md
+        - Core Help Topics: src/ash/ash.help.core.md
+        - Core Module: src/ash/modules/ash.modules.core.md
+        - Help Commands: src/ash/modules/ash.modules.help.md
+        - Object Pipeline Commands: src/ash/modules/ash.modules.pipeline.md
+        - Data and Text Commands: src/ash/modules/ash.modules.data.md
+        - Job Commands: src/ash/modules/ash.modules.jobs.md
+        - Host Contract: src/ash/ash.host.md
+        - Environment: src/ash/ash.environment.md
+        - Asuro Host: src/ash/host/asuro/ash.host.asuro.md
       - WebAssembly:
         - Init: src/app/wasm/app.wasm.md
         - Runner: src/app/wasm/app.wasm.runner.md
@@ -308,6 +345,7 @@ nav:
     - Automatic Boot Units: toolchain/boot-units.md
 
   - Planning:
+    - Ash - Asuro Shell: planning/Ash - Asuro Shell.md
     - Architecture: planning/architecture.md
     - USB: planning/USB.md
     - XHCI: planning/XHCI.md
