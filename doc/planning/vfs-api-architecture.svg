@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="950" viewBox="0 0 1200 950" role="img" aria-labelledby="title description">
+  <title id="title">Asuro VFS public API architecture</title>
+  <desc id="description">Eight layers showing the application API, filesystem and volume management, future system calls, VFS dispatch, virtual and block-backed providers, backing services and storage dispatch, controllers, and block storage devices.</desc>
+  <defs>
+    <marker id="request" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L9 4.5 L0 9 Z" fill="#426581"/>
+    </marker>
+    <marker id="support" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L9 4.5 L0 9 Z" fill="#90714b"/>
+    </marker>
+    <style>
+      text { font-family: 'Segoe UI', Arial, sans-serif; fill: #203448; }
+      .layer { fill: #66788a; font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+      .heading { font-size: 17px; font-weight: 600; text-anchor: middle; }
+      .unit { font-family: 'Cascadia Code', Consolas, monospace; font-size: 15px; font-weight: 600; text-anchor: middle; }
+      .detail { fill: #53687b; font-size: 13px; text-anchor: middle; }
+      .note { fill: #52677b; font-size: 12px; }
+      .small { fill: #52677b; font-size: 12px; text-anchor: middle; }
+      .band { fill: #edf2f7; }
+      .node { fill: #ffffff; stroke: #9db0c2; stroke-width: 1.4; }
+      .public { fill: #e5f0fe; stroke: #7da5d5; stroke-width: 1.5; }
+      .manager { fill: #fff6e6; stroke: #c1a36c; stroke-width: 1.4; }
+      .kernel { fill: #e7eefb; stroke: #8199ce; stroke-width: 1.5; }
+      .virtual { fill: #e4f4ef; stroke: #76ad9f; stroke-width: 1.4; }
+      .storage { fill: #e6f0fa; stroke: #86a6c6; stroke-width: 1.4; }
+      .request { fill: none; stroke: #426581; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; marker-end: url(#request); }
+      .support { fill: none; stroke: #90714b; stroke-width: 1.6; stroke-dasharray: 5 5; stroke-linejoin: round; stroke-linecap: round; marker-end: url(#support); }
+      .future { fill: none; stroke: #426581; stroke-width: 1.6; stroke-dasharray: 5 5; stroke-linejoin: round; stroke-linecap: round; marker-end: url(#request); }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="948" rx="14" fill="#f8fafc" stroke="#aebdcb"/>
+  <text x="30" y="33" font-size="18" font-weight="600">Asuro VFS architecture</text>
+  <path class="request" d="M738 28 H773"/>
+  <text class="note" x="782" y="32">Operation flow</text>
+  <path class="support" d="M921 28 H956"/>
+  <text class="note" x="965" y="32">Registration / geometry</text>
+
+  <!-- Eight horizontal responsibility layers. -->
+  <g>
+    <rect class="band" x="20" y="50" width="1160" height="88" rx="8"/>
+    <rect class="band" x="20" y="162" width="1160" height="88" rx="8"/>
+    <rect class="band" x="20" y="274" width="1160" height="88" rx="8"/>
+    <rect class="band" x="20" y="386" width="1160" height="88" rx="8"/>
+    <rect class="band" x="20" y="498" width="1160" height="88" rx="8"/>
+    <rect class="band" x="20" y="610" width="1160" height="88" rx="8"/>
+    <rect class="band" x="20" y="722" width="1160" height="88" rx="8"/>
+    <rect class="band" x="20" y="834" width="1160" height="88" rx="8"/>
+    <text class="layer" x="40" y="99">L1</text>
+    <text class="layer" x="40" y="211">L2</text>
+    <text class="layer" x="40" y="323">L3</text>
+    <text class="layer" x="40" y="435">L4</text>
+    <text class="layer" x="40" y="547">L5</text>
+    <text class="layer" x="40" y="659">L6</text>
+    <text class="layer" x="40" y="771">L7</text>
+    <text class="layer" x="40" y="883">L8</text>
+  </g>
+
+  <!-- Requests and supporting dependencies are drawn behind the nodes. -->
+  <g>
+    <path class="request" d="M600 126 V174"/>
+    <path class="future" d="M600 238 V286"/>
+    <path class="future" d="M600 350 V398"/>
+    <path class="request" d="M765 206 H840 V430 H820"/>
+    <text class="small" x="909" y="319">Current direct calls</text>
+    <path class="support" d="M250 238 V430 H380"/>
+    <text class="small" x="309" y="417">Provider registration</text>
+    <path class="support" d="M980 238 V510"/>
+    <text class="note" x="991" y="377">Volume</text>
+    <text class="note" x="991" y="392">geometry</text>
+    <path class="request" d="M1095 206 H1140 V654 H1060"/>
+    <text class="note" x="1129" y="481" transform="rotate(-90 1129 481)">Partition-table I/O</text>
+    <path class="request" d="M490 462 V486 H370 V510"/>
+    <path class="request" d="M710 462 V486 H880 V510"/>
+    <path class="request" d="M370 574 V622"/>
+    <path class="request" d="M880 574 V622"/>
+    <path class="request" d="M880 686 V734"/>
+    <path class="request" d="M880 798 V846"/>
+  </g>
+
+  <!-- L1 -->
+  <rect class="node" x="380" y="62" width="440" height="64" rx="9"/>
+  <text class="heading" x="600" y="90">Applications &amp; Services</text>
+  <text class="detail" x="600" y="109">Ash, system applications and service consumers</text>
+
+  <!-- L2 -->
+  <rect class="manager" x="100" y="174" width="300" height="64" rx="9"/>
+  <text class="unit" x="250" y="201">driver.storage.fs.mgr</text>
+  <text class="detail" x="250" y="221">Filesystem registration and detection</text>
+  <rect class="public" x="435" y="174" width="330" height="64" rx="9"/>
+  <text class="unit" x="600" y="201">core.vfs.api</text>
+  <text class="detail" x="600" y="221">Public object operations and types</text>
+  <rect class="manager" x="865" y="174" width="230" height="64" rx="9"/>
+  <text class="unit" x="980" y="201">driver.storage.vol.*</text>
+  <text class="detail" x="980" y="221">Volume and partition geometry</text>
+
+  <!-- L3 -->
+  <rect class="node" x="435" y="286" width="330" height="64" rx="9" stroke-dasharray="5 4"/>
+  <text class="heading" x="600" y="313">INT / SYSENTER</text>
+  <text class="detail" x="600" y="333">Future system call boundary</text>
+
+  <!-- L4 -->
+  <rect class="kernel" x="380" y="398" width="440" height="64" rx="9"/>
+  <text class="unit" x="600" y="425">driver.storage.vfs</text>
+  <text class="detail" x="600" y="445">Namespace, handles and provider dispatch</text>
+
+  <!-- L5 -->
+  <rect class="virtual" x="170" y="510" width="400" height="64" rx="9"/>
+  <text class="heading" x="370" y="537">Virtual Filesystem &amp; Device Providers</text>
+  <text class="detail" x="370" y="557">Registry, process, event and other objects</text>
+  <rect class="storage" x="700" y="510" width="360" height="64" rx="9"/>
+  <text class="unit" x="880" y="537">driver.storage.fs.*</text>
+  <text class="detail" x="880" y="557">Disk-backed filesystems and data mapping</text>
+
+  <!-- L6 -->
+  <rect class="virtual" x="170" y="622" width="400" height="64" rx="9"/>
+  <text class="heading" x="370" y="649">Provider-specific service</text>
+  <text class="detail" x="370" y="669">or in-memory state</text>
+  <rect class="storage" x="700" y="622" width="360" height="64" rx="9"/>
+  <text class="unit" x="880" y="649">driver.storage.mgr</text>
+  <text class="detail" x="880" y="669">Block I/O dispatch and request lifecycle</text>
+
+  <!-- L7 -->
+  <rect class="storage" x="700" y="734" width="360" height="64" rx="9"/>
+  <text class="unit" x="880" y="761">driver.storage.ctl.*</text>
+  <text class="detail" x="880" y="781">Controller and transport drivers</text>
+
+  <!-- L8 -->
+  <rect class="node" x="700" y="846" width="360" height="64" rx="9"/>
+  <text class="heading" x="880" y="873">Block Storage Devices</text>
+  <text class="detail" x="880" y="893">Physical or emulated storage media</text>
+</svg>

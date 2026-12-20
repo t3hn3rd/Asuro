@@ -33,6 +33,8 @@ function Transfer(volume : PStorage_Volume; fileCtx : PExt2File; offset : uint32
 function OpenFile(volume : PStorage_Volume; directory, name : pchar;
                   allowCreate : boolean; var size : uint32) : pointer;
 procedure CloseFile(ctx : pointer);
+function ClearFileContents(fileCtx : PExt2File) : TError;
+function GetOpenFileSize(fileCtx : PExt2File; var size : uint32) : TError;
 procedure FreeEntries(entries : PLinkedListBase);
 
 implementation
@@ -849,6 +851,59 @@ begin
         end;
         prev:=cur; cur:=cur^.Next;
     end;
+    EndOp(op);
+end;
+
+function ClearFileContents(fileCtx : PExt2File) : TError;
+var
+    op        : PExt2Op;
+    inode     : TExt2Inode;
+    oldBlocks : array[0..14] of uint32;
+    index     : uint32;
+    level     : uint32;
+    budget    : uint32;
+
+begin
+    if fileCtx = nil then exit(eInvalidHandle);
+    op := BeginOp(fileCtx^.Volume^.Volume);
+    if op = nil then exit(eOutOfMemory);
+    if ReadInode(op, fileCtx^.Inode, inode) then begin
+        if inode.ACL <> 0 then op^.Error := eNotSupported
+        else if CanModify(op, inode) and BeginMutation(op) then begin
+            for index := 0 to 14 do begin
+                oldBlocks[index] := inode.Blocks[index];
+                inode.Blocks[index] := 0;
+            end;
+            inode.Size := 0;
+            inode.Sectors := 0;
+            { Detach the blocks before releasing them, so a failed release cannot leave live references to freed blocks. }
+            if WriteInode(op, fileCtx^.Inode, inode) then begin
+                budget := op^.V^.BlockCount;
+                for index := 0 to 14 do begin
+                    level := 0;
+                    if index >= 12 then level := index - 11;
+                    if not FreeTree(op, oldBlocks[index], level, budget) then break;
+                end;
+                if op^.Error = eNone then FinishMutation(op);
+            end;
+        end;
+    end;
+    ClearFileContents := op^.Error;
+    EndOp(op);
+end;
+
+function GetOpenFileSize(fileCtx : PExt2File; var size : uint32) : TError;
+var
+    op    : PExt2Op;
+    inode : TExt2Inode;
+
+begin
+    size := 0;
+    if fileCtx = nil then exit(eInvalidHandle);
+    op := BeginOp(fileCtx^.Volume^.Volume);
+    if op = nil then exit(eOutOfMemory);
+    if ReadInode(op, fileCtx^.Inode, inode) then size := inode.Size;
+    GetOpenFileSize := op^.Error;
     EndOp(op);
 end;
 

@@ -146,3 +146,11 @@ The process cleanup releases the registry tree, cached values, overrides,
 and source paths. The registry driver invalidates the mount, closes its
 descriptors, and retries invalidation if a descriptor operation is still
 draining.
+
+## Persistent namespace mutations
+
+Registry namespaces support deleting typed values and empty directories, and renaming entries within the registry while preserving their types. The service's delete and rename requests apply a single logical namespace mutation and advance the registry revision on success. Directory moves into their own descendants, type changes and replacement of nonempty directories are rejected. Existing path-based VFS rename callers supply a new entry name in the same parent directory.
+
+The writable snapshot preserves its existing `[generation, overlay-map, generation]` representation and adds two internal CBOR tags. `65014(null)` marks a deleted logical key so it suppresses a corresponding entry from lower-priority registry sources. `65015(map)` represents a replacement directory whose subtree replaces the lower-priority directory at that path. The tags are interpreted during loading and omitted from ordinary listings, lookups and VFS snapshots. A directory recreated after deletion will therefore remain empty until new keys are added, even if an older source contains children at that path.
+
+Renaming an inherited directory marks the original path as deleted and persists its moved subtree as a replacement directory. Inherited values that have no in-memory override are encoded from their backing values in bounded chunks. Older snapshot formats without the new tags remain readable. Implementations predating these tags cannot read a snapshot that contains them.

@@ -32,10 +32,34 @@ uses
     driver.storage.fs.fat32.vol,
     driver.storage.fs.fat32.labels,
     driver.storage.fs.fat32.core,
+    driver.storage.fs.fat32.types,
     driver.storage.fs.fat32.transfer;
 
 var
     filesystem : TFilesystem;
+
+function ClearFAT32File(volume : PStorage_Volume; directory, name : PChar; context : Pointer) : TError;
+begin
+    ClearFAT32File := FAT32ClearFileContents(context);
+end;
+
+function FlushFAT32File(volume : PStorage_Volume; directory, name : PChar; context : Pointer) : TError;
+begin
+    FlushFAT32File := FAT32FlushFileContents(context);
+end;
+
+function FAT32FileSizeStatus(volume : PStorage_Volume; directory, name : PChar; context : Pointer; var size : uint32) : TError;
+begin
+    size := 0;
+    if context = nil then exit(eInvalidHandle);
+    size := PFATOpenFile(context)^.ByteSize;
+    FAT32FileSizeStatus := eNone;
+end;
+
+function FAT32PendingCreate(volume : PStorage_Volume; context : Pointer) : Boolean;
+begin
+    FAT32PendingCreate := (context <> nil) and not PFATOpenFile(context)^.Exists;
+end;
 
 procedure init;
 begin
@@ -55,11 +79,16 @@ begin
     filesystem.readOffsetAsyncCallback := @FAT32ReadFileAtOffsetAsync;
     filesystem.writeOffsetAsyncCallback := @FAT32WriteFileAtOffsetAsync;
     filesystem.fileSizeCallback := @FAT32GetFileSize;
+    filesystem.positionedIO := true;
+    filesystem.clearFileCallback := @ClearFAT32File;
+    filesystem.flushFileCallback := @FlushFAT32File;
+    filesystem.fileSizeStatusCallback := @FAT32FileSizeStatus;
+    filesystem.pendingCreateCallback := @FAT32PendingCreate;
     filesystem.identifyCallback := @identify_volume;
     filesystem.deleteFileCallback := @FAT32DeleteFile;
     filesystem.deleteDirCallback := @FAT32DeleteDir;
     filesystem.renameFileCallback := @FAT32RenameFile;
-    filesystem.openFileCallback := @FAT32OpenFile;
+    filesystem.openFileAccessCallback := @FAT32OpenFileAccess;
     filesystem.closeFileCallback := @FAT32CloseFile;
     filesystem.createDirAsyncCallback := nil;
     filesystem.readDirAsyncCallback := nil;

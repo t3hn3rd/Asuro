@@ -329,9 +329,10 @@ type
 
 procedure MergeEntry(key : PChar; data, context : void);
 var
-    merge : PMergeContext;
+    merge           : PMergeContext;
     original, entry : PVFSObject;
-    storedKey : PChar;
+    targetSize      : uint32;
+
 begin
     merge := PMergeContext(context);
     if (merge^.Status <> eNone) or (data = nil) or
@@ -343,16 +344,27 @@ begin
         exit;
     end;
     entry^ := original^;
-    entry^.ObjectName := stringCopy(key);
-    storedKey := stringCopy(key);
-    if (entry^.ObjectName = nil) or (storedKey = nil) then begin
-        kfree(void(entry^.ObjectName));
-        kfree(void(storedKey));
+    entry^.ObjectName := PChar(kalloc(stringSize(key) + 1));
+    if entry^.ObjectName = nil then begin
         kfree(void(entry));
         merge^.Status := eOutOfMemory;
         exit;
     end;
-    core.ds.hashmap.add(merge^.Entries, storedKey, void(entry));
+    memcpy(uint32(key), uint32(entry^.ObjectName), stringSize(key) + 1);
+    { A listing owns its symbolic link target. The source listing is released
+      immediately after merging, so the merged entry must own a separate copy. }
+    if (original^.ObjectType = otSYMLINK) and (original^.Reference <> nil) then begin
+        targetSize := stringSize(PChar(original^.Reference)) + 1;
+        entry^.Reference := void(kalloc(targetSize));
+        if entry^.Reference = nil then begin
+            kfree(void(entry^.ObjectName));
+            kfree(void(entry));
+            merge^.Status := eOutOfMemory;
+            exit;
+        end;
+        memcpy(uint32(original^.Reference), uint32(entry^.Reference), targetSize);
+    end;
+    core.ds.hashmap.add(merge^.Entries, key, void(entry));
 end;
 
 procedure MergeVirtualEntries(const view : TLayerView; path : PChar;
@@ -744,43 +756,63 @@ begin
     kfree(void(context));
 end;
 
-function ReadLayerFile(volume : PStorage_Volume; directory, name : PChar;
-                       offset : uint32; buffer : PUInt32; length : uint32;
-                       context : Pointer) : uint32;
+function ReadLayerFileStatus(volume : PStorage_Volume; directory, name : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer; var transferred : uint32) : TError;
 var
     handle : TFileHandle;
-    state : PLayerHandle;
-    item : PLayerFile;
+    state  : PLayerHandle;
+    item   : PLayerFile;
+    status : TError;
+
 begin
-    ReadLayerFile := 0;
-    if context = nil then exit;
+    transferred := 0;
+    if context = nil then exit(eInvalidHandle);
     state := PLayerHandle(context);
     item := state^.VirtualFile;
     if item <> nil then begin
-        if (offset >= item^.Length) or (length = 0) then exit;
+        if length = 0 then exit(eNone);
+        if offset >= item^.Length then exit(eEndOfData);
         if length > item^.Length - offset then length := item^.Length - offset;
         memcpy(uint32(item^.Data) + offset, uint32(buffer), length);
-        exit(length);
+        transferred := length;
+        exit(eNone);
     end;
-    handle := OpenFile(state^.Backing, omRead, nil);
-    if handle = 0 then exit;
-    ReadLayerFile := ReadFile(handle, offset, PUInt8(buffer), length);
+    handle := OpenFile(state^.Backing, omRead, @status);
+    if handle = 0 then exit(status);
+    ReadLayerFileStatus := ReadFileEx(handle, offset, PUInt8(buffer), length, transferred);
     CloseFile(handle);
 end;
 
-function WriteLayerFile(volume : PStorage_Volume; directory, name : PChar;
-                        offset : uint32; buffer : PUInt32; length : uint32;
-                        context : Pointer) : uint32;
+function ReadLayerFile(volume : PStorage_Volume; directory, name : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer) : uint32;
+var
+    transferred : uint32;
+
+begin
+    ReadLayerFile := 0;
+    if ReadLayerFileStatus(volume, directory, name, offset, buffer, length, context, transferred) = eNone then ReadLayerFile := transferred;
+end;
+
+function WriteLayerFileStatus(volume : PStorage_Volume; directory, name : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer; var transferred : uint32) : TError;
 var
     handle : TFileHandle;
+    status : TError;
+
+begin
+    transferred := 0;
+    if context = nil then exit(eInvalidHandle);
+    if PLayerHandle(context)^.Backing = nil then exit(eReadOnly);
+    handle := OpenFile(PLayerHandle(context)^.Backing, omReadWrite, @status);
+    if handle = 0 then exit(status);
+    WriteLayerFileStatus := WriteFileEx(handle, offset, PUInt8(buffer), length, transferred);
+    CloseFile(handle);
+end;
+
+function WriteLayerFile(volume : PStorage_Volume; directory, name : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer) : uint32;
+var
+    transferred : uint32;
+
 begin
     WriteLayerFile := 0;
-    if context = nil then exit;
-    if PLayerHandle(context)^.Backing = nil then exit;
-    handle := OpenFile(PLayerHandle(context)^.Backing, omReadWrite, nil);
-    if handle = 0 then exit;
-    WriteLayerFile := WriteFile(handle, offset, PUInt8(buffer), length);
-    CloseFile(handle);
+    if WriteLayerFileStatus(volume, directory, name, offset, buffer, length, context, transferred) = eNone then WriteLayerFile := transferred;
 end;
 
 function LayerFileSize(volume : PStorage_Volume; directory, name : PChar) : uint32;
@@ -794,6 +826,54 @@ begin
     LayerFileSize := size;
 end;
 
+function LayerFileSizeStatus(volume : PStorage_Volume; directory, name : PChar; context : Pointer; var size : uint32) : TError;
+var
+    state  : PLayerHandle;
+    handle : TFileHandle;
+    status : TError;
+
+begin
+    size := 0;
+    if context = nil then exit(eInvalidHandle);
+    state := PLayerHandle(context);
+    if state^.VirtualFile <> nil then begin
+        size := state^.VirtualFile^.Length;
+        exit(eNone);
+    end;
+    handle := OpenFile(state^.Backing, omRead, @status);
+    if handle = 0 then exit(status);
+    LayerFileSizeStatus := GetFileSizeEx(handle, size);
+    CloseFile(handle);
+end;
+
+function ClearLayerFile(volume : PStorage_Volume; directory, name : PChar; context : Pointer) : TError;
+var
+    handle : TFileHandle;
+    status : TError;
+
+begin
+    if context = nil then exit(eInvalidHandle);
+    if PLayerHandle(context)^.Backing = nil then exit(eReadOnly);
+    handle := OpenFile(PLayerHandle(context)^.Backing, omReadWrite, @status);
+    if handle = 0 then exit(status);
+    ClearLayerFile := ClearFile(handle);
+    CloseFile(handle);
+end;
+
+function FlushLayerFile(volume : PStorage_Volume; directory, name : PChar; context : Pointer) : TError;
+var
+    handle : TFileHandle;
+    status : TError;
+
+begin
+    if context = nil then exit(eInvalidHandle);
+    if PLayerHandle(context)^.Backing = nil then exit(eReadOnly);
+    handle := OpenFile(PLayerHandle(context)^.Backing, omReadWrite, @status);
+    if handle = 0 then exit(status);
+    FlushLayerFile := FlushFile(handle);
+    CloseFile(handle);
+end;
+
 function MountView(path : PChar; var volume : TStorage_Volume;
                    var view : TLayerView) : TRegError;
 begin
@@ -803,7 +883,13 @@ begin
     layerFilesystem.closeFileCallback := @CloseLayerFile;
     layerFilesystem.readOffsetCallback := @ReadLayerFile;
     layerFilesystem.writeOffsetCallback := @WriteLayerFile;
+    layerFilesystem.readOffsetStatusCallback := @ReadLayerFileStatus;
+    layerFilesystem.writeOffsetStatusCallback := @WriteLayerFileStatus;
     layerFilesystem.fileSizeCallback := @LayerFileSize;
+    layerFilesystem.fileSizeStatusCallback := @LayerFileSizeStatus;
+    layerFilesystem.positionedIO := true;
+    layerFilesystem.clearFileCallback := @ClearLayerFile;
+    layerFilesystem.flushFileCallback := @FlushLayerFile;
     volume.filesystem := @layerFilesystem;
     volume.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
     volume.fsPrivate := @view;
@@ -1058,6 +1144,8 @@ var
     selected : PChar;
     kind : TIsPathValid;
     entries : PHashMap;
+    linkEntry : PVFSObject;
+    createdLink : Boolean;
     status : TError;
 begin
     Start(@testContext, 'driver.storage.fs.layerfs');
@@ -1070,10 +1158,21 @@ begin
     Assert(@testContext, (status = eNone) and (kind = pvFile) and
         stringEquals(selected, '/dev/null'), 'resolve a virtual backing file');
     kfree(void(selected));
+    createdLink := CreateSymlink('/utest_layerfs_link', '/dev') = eNone;
+    Assert(@testContext, createdLink, 'create a symbolic link backing entry');
     status := ListEntries(view, '/', entries);
     Assert(@testContext, (status = eNone) and
         (core.ds.hashmap.get(entries, 'null') <> nil) and
         (core.ds.hashmap.get(entries, 'dev') <> nil), 'merge both backing directory listings');
+    if createdLink then begin
+        RemoveVirtualTree('/utest_layerfs_link');
+        linkEntry := nil;
+        if entries <> nil then
+            linkEntry := PVFSObject(core.ds.hashmap.get(entries, 'utest_layerfs_link'));
+        Assert(@testContext, (linkEntry <> nil) and (linkEntry^.ObjectType = otSYMLINK) and
+            (linkEntry^.Reference <> nil) and stringEquals(PChar(linkEntry^.Reference), '/dev'),
+            'merged listing owns the symbolic link target after backing listings are freed');
+    end;
     FreeDirectoryListing(entries);
     status := ResolveEntry(view, '/null/child', selected, kind);
     Assert(@testContext, (status = eNotADirectory) and (selected = nil),

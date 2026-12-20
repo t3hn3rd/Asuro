@@ -942,6 +942,7 @@ begin
     filesystem.readDirCallback:= @readDirectoryEntries;
     filesystem.fileSizeCallback:= @getFileSize;
     filesystem.readOffsetCallback:= @readFileAtOffset;
+    filesystem.positionedIO := true;
     // filesystem.createDirCallback:= @writeDirectoryGen;
     filesystem.createcallback:= @create_volume;
     filesystem.validateFormat := @validate_format;

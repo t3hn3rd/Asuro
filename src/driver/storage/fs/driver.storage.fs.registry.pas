@@ -31,7 +31,7 @@ const
 
     REGISTRY_CONTROL = '/dev/service/regd/control';
     REGISTRY_FRAME_SIZE = 1024;
-    REGISTRY_PROTOCOL = 1;
+    REGISTRY_PROTOCOL = 2;
     REGISTRY_READY = 0;
     REGISTRY_MKDIR = 1;
     REGISTRY_READ = 2;
@@ -41,9 +41,14 @@ const
     REGISTRY_BATCH = 6;
     REGISTRY_SNAPSHOT = 7;
     REGISTRY_READ_BATCH = 8;
+    REGISTRY_DELETE = 9;
+    REGISTRY_RENAME = 10;
+    REGISTRY_MKDIR_OPEN = 11;
+    REGISTRY_FLUSH = 12;
     REGISTRY_SNAPSHOT_CAPACITY = 64 * 1024;
     REGISTRY_HEADER_SIZE = 12;
-    REGISTRY_READ_PATH_OFFSET = 24;
+    REGISTRY_ID_OFFSET = 24;
+    REGISTRY_READ_PATH_OFFSET = 32;
     REGISTRY_REPLY_CAPACITY = REGISTRY_FRAME_SIZE - REGISTRY_HEADER_SIZE;
 
 function ApplyFileChanges(changes : PRegistryFileChange) : Boolean;
@@ -75,6 +80,7 @@ type
         Path : PChar;
         Kind : uint8;
         Pending : Boolean;
+        Identity : uint64;
     end;
 
 var
@@ -88,6 +94,7 @@ var
     cachedKeyKind : uint8;
     cachedKeySize : uint32;
     cachedKeyRevision : uint64;
+    cachedKeyIdentity : uint64;
     requestID, requestOwner, requestLength : uint32;
     requestPending, requestDone, requestMutates : Boolean;
     requestStatus : TError;
@@ -147,10 +154,7 @@ begin
     if (process <> nil) and (process^.State = psAwaiting) then process^.State := psReady;
 end;
 
-function ExchangeRegistry(operation : uint32; path : PChar; kind : uint8;
-                         offset, capacity : uint32; output : PUInt8;
-                         var received : uint32; payload : PUInt8;
-                         payloadLength : uint32) : TError;
+function ExchangeRegistryIdentity(operation : uint32; path : PChar; kind : uint8; offset, capacity : uint32; output : PUInt8; var received : uint32; payload : PUInt8; payloadLength : uint32; identity : uint64; outputCapacity : uint32) : TError;
 var
     flags, length, pathOffset : uint32;
     process : PProcessContext;
@@ -175,10 +179,10 @@ begin
         flags := LockControl;
     end;
     if not controlReady or (controlOwner^.PendingMsg = smKill) then
-        ExchangeRegistry := eDeviceNotReady
+        ExchangeRegistryIdentity := eDeviceNotReady
     else if ((flags and $200) = 0) or stringEquals(@process^.Name[0], 'regd') then
-        ExchangeRegistry := eNotSupported
-    else if RequestProcess <> nil then ExchangeRegistry := eQueueFull
+        ExchangeRegistryIdentity := eNotSupported
+    else if RequestProcess <> nil then ExchangeRegistryIdentity := eQueueFull
     else begin
         inc(requestID);
         if requestID = 0 then inc(requestID);
@@ -191,14 +195,15 @@ begin
             PUInt32(@requestFrame[12])^ := kind;
             PUInt32(@requestFrame[16])^ := offset;
             PUInt32(@requestFrame[20])^ := capacity;
+            PUInt64(@requestFrame[REGISTRY_ID_OFFSET])^ := identity;
         end;
         replyLength := 0;
         replyBuffer := output;
-        replyCapacity := capacity;
+        replyCapacity := outputCapacity;
         requestPayload := payload;
         requestPayloadLength := payloadLength;
         memcpy(uint32(path), uint32(@requestFrame[pathOffset]), length + 1);
-        requestMutates := operation in [REGISTRY_MKDIR, REGISTRY_WRITE, REGISTRY_BATCH];
+        requestMutates := operation in [REGISTRY_MKDIR, REGISTRY_WRITE, REGISTRY_BATCH, REGISTRY_DELETE, REGISTRY_RENAME, REGISTRY_MKDIR_OPEN];
         requestPending := true;
         requestDone := false;
         NotifyChange(@controlVolume);
@@ -208,8 +213,8 @@ begin
             proc_await;
             flags := LockControl;
         end;
-        ExchangeRegistry := requestStatus;
-        if requestStatus = eNone then received := replyLength;
+        ExchangeRegistryIdentity := requestStatus;
+        received := replyLength;
         replyBuffer := nil;
         replyCapacity := 0;
         requestPayload := nil;
@@ -217,6 +222,11 @@ begin
         requestOwner := 0;
     end;
     UnlockControl(flags);
+end;
+
+function ExchangeRegistry(operation : uint32; path : PChar; kind : uint8; offset, capacity : uint32; output : PUInt8; var received : uint32; payload : PUInt8; payloadLength : uint32) : TError;
+begin
+    ExchangeRegistry := ExchangeRegistryIdentity(operation, path, kind, offset, capacity, output, received, payload, payloadLength, 0, capacity);
 end;
 
 
@@ -260,6 +270,7 @@ begin
     directory := RelativeDirectory(directory);
     if directory^ = #0 then exit(stringCopy(name));
     prefix := stringConcat(directory, '/');
+    if prefix = nil then exit(nil);
     JoinKey := stringConcat(prefix, name);
     kfree(void(prefix));
 end;
@@ -315,6 +326,7 @@ var
 begin
     path := JoinKey(directory, filename);
     kind := REGISTRY_BYTES;
+    if path = nil then exit(nil);
     for candidate := REGISTRY_UINT32 to REGISTRY_BOOLEAN do begin
         suffix := TypeSuffix(candidate);
         if stringEndsWith(filename, suffix) then begin
@@ -343,8 +355,7 @@ begin
     end;
 end;
 
-function ReadDirectory(volume : PStorage_Volume; directory : PChar;
-                       status : PUInt32) : PLinkedListBase;
+function ReadDirectoryIdentity(volume : PStorage_Volume; directory : PChar; identity : uint64; status : PUInt32) : PLinkedListBase;
 var
     entries : PLinkedListBase;
     error : TError;
@@ -356,8 +367,8 @@ begin
     if entries = nil then exit(nil);
     cursor := 0;
     repeat
-        error := RequestRegistry(REGISTRY_LIST, RelativeDirectory(directory), 0, cursor,
-                                 SizeOf(page), PUInt8(@page[0]), received);
+        error := ExchangeRegistryIdentity(REGISTRY_LIST, RelativeDirectory(directory), 0, cursor,
+                                 SizeOf(page), PUInt8(@page[0]), received, nil, 0, identity, SizeOf(page));
         if (error <> eNone) or (received = 0) then break;
         position := 0;
         while received - position >= 13 do begin
@@ -384,35 +395,57 @@ begin
         LL_Free(entries);
         exit(nil);
     end;
-    ReadDirectory := entries;
+    ReadDirectoryIdentity := entries;
 end;
 
-function LookupRegistryKey(path : PChar; kind : uint8; allowCreate : Boolean;
-                           var exists : Boolean; var size : uint32) : Boolean;
+function ReadDirectory(volume : PStorage_Volume; directory : PChar; status : PUInt32) : PLinkedListBase;
+begin
+    ReadDirectory := ReadDirectoryIdentity(volume, directory, 0, status);
+end;
+
+function ReadDirectoryHandle(volume : PStorage_Volume; path : PChar; context : Pointer; status : PUInt32) : PLinkedListBase;
 var
-    reply : array[0..1] of uint32;
-    received, flags : uint32;
+    handle : POpenKey;
+
+begin
+    handle := POpenKey(context);
+    if (handle = nil) or (handle^.Kind <> 0) then begin
+        if status <> nil then status^ := Ord(eInvalidHandle);
+        exit(nil);
+    end;
+    ReadDirectoryHandle := ReadDirectoryIdentity(volume, handle^.Path, handle^.Identity, status);
+end;
+
+function LookupRegistryKeyIdentity(path : PChar; kind : uint8; allowCreate : Boolean; expectedIdentity : uint64; var exists : Boolean; var size : uint32; var identity : uint64) : TError;
+var
+    reply            : array[0..3] of uint32;
+    received, flags  : uint32;
     observedRevision : uint64;
+    status           : TError;
 begin
     exists := false;
     size := 0;
+    identity := 0;
     flags := LockControl;
     observedRevision := controlRevision;
     if controlReady and (controlOwner^.PendingMsg <> smKill) and
        (cachedKey <> nil) and (cachedKeyRevision = observedRevision) and
-       (cachedKeyKind = kind) and stringEquals(cachedKey, path) then begin
+       (cachedKeyKind = kind) and stringEquals(cachedKey, path) and
+       ((expectedIdentity = 0) or (expectedIdentity = cachedKeyIdentity)) then begin
         exists := true;
         size := cachedKeySize;
+        identity := cachedKeyIdentity;
         UnlockControl(flags);
-        exit(true);
+        exit(eNone);
     end;
     UnlockControl(flags);
 
-    if RequestRegistry(REGISTRY_LOOKUP, path, kind, Ord(allowCreate), SizeOf(reply),
-                       PUInt8(@reply[0]), received) <> eNone then exit(false);
-    if received <> SizeOf(reply) then exit(false);
+    status := ExchangeRegistryIdentity(REGISTRY_LOOKUP, path, kind, Ord(allowCreate), SizeOf(reply), PUInt8(@reply[0]), received, nil, 0, expectedIdentity, SizeOf(reply));
+    if status <> eNone then exit(status);
+    if received <> SizeOf(reply) then exit(eIOError);
     exists := reply[0] <> 0;
     size := reply[1];
+    identity := PUInt64(@reply[2])^;
     if exists then begin
         flags := LockControl;
         if controlReady and (controlOwner^.PendingMsg <> smKill) and
@@ -421,11 +454,25 @@ begin
             cachedKey := stringCopy(path);
             cachedKeyKind := kind;
             cachedKeySize := size;
+            cachedKeyIdentity := identity;
             cachedKeyRevision := observedRevision;
         end;
         UnlockControl(flags);
     end;
-    LookupRegistryKey := true;
+    LookupRegistryKeyIdentity := eNone;
+end;
+
+function LookupRegistryKeyStatus(path : PChar; kind : uint8; allowCreate : Boolean; var exists : Boolean; var size : uint32) : TError;
+var
+    identity : uint64;
+
+begin
+    LookupRegistryKeyStatus := LookupRegistryKeyIdentity(path, kind, allowCreate, 0, exists, size, identity);
+end;
+
+function LookupRegistryKey(path : PChar; kind : uint8; allowCreate : Boolean; var exists : Boolean; var size : uint32) : Boolean;
+begin
+    LookupRegistryKey := LookupRegistryKeyStatus(path, kind, allowCreate, exists, size) = eNone;
 end;
 
 procedure MakeDirectory(volume : PStorage_Volume; directory, name : PChar;
@@ -445,6 +492,73 @@ begin
     if status <> nil then status^ := Ord(error);
 end;
 
+procedure DeleteRegistryFile(volume : PStorage_Volume; filePath : PChar; status : PUInt32);
+var
+    path     : PChar;
+    kind     : uint8;
+    received : uint32;
+    error    : TError;
+
+begin
+    path := DecodeKey('', filePath, kind);
+    if path = nil then error := eOutOfMemory
+    else begin
+        error := RequestRegistry(REGISTRY_DELETE, path, kind, 0, 0, nil, received);
+        kfree(void(path));
+    end;
+    if status <> nil then status^ := Ord(error);
+end;
+
+procedure DeleteRegistryDirectory(volume : PStorage_Volume; path : PChar; status : PUInt32);
+var
+    received : uint32;
+    error    : TError;
+
+begin
+    error := RequestRegistry(REGISTRY_DELETE, RelativeDirectory(path), 0, 0, 0, nil, received);
+    if status <> nil then status^ := Ord(error);
+end;
+
+procedure RenameRegistryFile(volume : PStorage_Volume; filePath, newName : PChar; status : PUInt32);
+var
+    source, destination, directory : PChar;
+    kind, destKind                 : uint8;
+    index, split, received, length : uint32;
+    error                          : TError;
+
+begin
+    error := eInvalidFileName;
+    if (filePath <> nil) and (newName <> nil) and (newName^ <> #0) then begin
+        split := 0;
+        index := 0;
+        while filePath[index] <> #0 do begin
+            if filePath[index] = '/' then split := index + 1;
+            Inc(index);
+        end;
+        index := 0;
+        while (newName[index] <> #0) and (newName[index] <> '/') do Inc(index);
+        if newName[index] = #0 then begin
+            if split > 0 then Dec(split);
+            directory := stringNew(split);
+            if directory = nil then error := eOutOfMemory
+            else begin
+                memcpy(uint32(filePath), uint32(directory), split);
+                source := DecodeKey('', filePath, kind);
+                destination := DecodeKey(directory, newName, destKind);
+                if (source = nil) or (destination = nil) then error := eOutOfMemory
+                else if kind = destKind then begin
+                    length := stringSize(destination) + 1;
+                    error := ExchangeRegistry(REGISTRY_RENAME, source, kind, 0, length, nil, received, PUInt8(destination), length);
+                end;
+                if source <> nil then kfree(void(source));
+                if destination <> nil then kfree(void(destination));
+                kfree(void(directory));
+            end;
+        end;
+    end;
+    if status <> nil then status^ := Ord(error);
+end;
+
 function OpenKey(volume : PStorage_Volume; directory, filename : PChar;
                  allowCreate : Boolean; var fileSize : uint32) : Pointer;
 var
@@ -452,16 +566,23 @@ var
     kind : uint8;
     exists : Boolean;
     handle : POpenKey;
+    identity : uint64;
 begin
     path := DecodeKey(directory, filename, kind);
-    if not LookupRegistryKey(path, kind, allowCreate, exists, fileSize) then begin
+    if path = nil then exit(nil);
+    if LookupRegistryKeyIdentity(path, kind, allowCreate, 0, exists, fileSize, identity) <> eNone then begin
         kfree(void(path));
         exit(nil);
     end;
     handle := POpenKey(kalloc(SizeOf(TOpenKey)));
+    if handle = nil then begin
+        kfree(void(path));
+        exit(nil);
+    end;
     handle^.Path := path;
     handle^.Kind := kind;
     handle^.Pending := not exists;
+    handle^.Identity := identity;
     OpenKey := handle;
 end;
 
@@ -487,58 +608,132 @@ begin
     KeySize := length;
 end;
 
-function ReadRegistryKey(path : PChar; kind : uint8; offset : uint32;
-                         buffer : PUInt8; length : uint32) : uint32;
+function KeySizeStatus(volume : PStorage_Volume; directory, filename : PChar; context : Pointer; var size : uint32) : TError;
 var
-    count, received, total : uint32;
+    handle : POpenKey;
+    exists : Boolean;
+    status : TError;
+    identity : uint64;
+
 begin
-    total := 0;
-    while total < length do begin
-        if offset > High(uint32) - total then break;
-        count := length - total;
-        if count > REGISTRY_REPLY_CAPACITY then count := REGISTRY_REPLY_CAPACITY;
-        if RequestRegistry(REGISTRY_READ, path, kind, offset + total, count,
-                           buffer + total, received) <> eNone then break;
-        inc(total, received);
-        if received < count then break;
-    end;
-    ReadRegistryKey := total;
+    size := 0;
+    handle := POpenKey(context);
+    if handle = nil then exit(eInvalidHandle);
+    if handle^.Pending then exit(eNone);
+    status := LookupRegistryKeyIdentity(handle^.Path, handle^.Kind, false, handle^.Identity, exists, size, identity);
+    if (status = eNone) and not exists then status := eFileDoesNotExist;
+    KeySizeStatus := status;
 end;
 
-function ReadKey(volume : PStorage_Volume; directory, filename : PChar;
-                 offset : uint32; buffer : PUInt32; length : uint32;
-                 context : Pointer) : uint32;
+function ReadRegistryKey(path : PChar; kind : uint8; identity : uint64; offset : uint32; buffer : PUInt8; length : uint32; var transferred : uint32) : TError;
+var
+    count    : uint32;
+    received : uint32;
+    status   : TError;
+
+begin
+    transferred := 0;
+    while transferred < length do begin
+        if offset > High(uint32) - transferred then exit(eOutOfRange);
+        count := length - transferred;
+        if count > REGISTRY_REPLY_CAPACITY then count := REGISTRY_REPLY_CAPACITY;
+        status := ExchangeRegistryIdentity(REGISTRY_READ, path, kind, offset + transferred, count,
+                           buffer + transferred, received, nil, 0, identity, count);
+        if received > count then exit(eIOError);
+        inc(transferred, received);
+        if status <> eNone then exit(status);
+        if received < count then break;
+    end;
+    if (transferred = 0) and (length <> 0) then exit(eEndOfData);
+    ReadRegistryKey := eNone;
+end;
+
+function ReadKeyStatus(volume : PStorage_Volume; directory, filename : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer; var transferred : uint32) : TError;
 var
     handle : POpenKey;
     path : PChar;
     kind : uint8;
 begin
-    if (registryVolume.lifecycleFlags and STORAGE_VOLUME_FLAG_REMOVED) <> 0 then exit(0);
+    transferred := 0;
+    if (registryVolume.lifecycleFlags and STORAGE_VOLUME_FLAG_REMOVED) <> 0 then exit(eDeviceRemoved);
     handle := POpenKey(context);
     if handle <> nil then begin
-        if handle^.Pending then exit(0);
-        exit(ReadRegistryKey(handle^.Path, handle^.Kind, offset, PUInt8(buffer), length));
+        if handle^.Pending then exit(eFileDoesNotExist);
+        exit(ReadRegistryKey(handle^.Path, handle^.Kind, handle^.Identity, offset, PUInt8(buffer), length, transferred));
     end;
     path := DecodeKey(directory, filename, kind);
-    ReadKey := ReadRegistryKey(path, kind, offset, PUInt8(buffer), length);
+    if path = nil then exit(eOutOfMemory);
+    ReadKeyStatus := ReadRegistryKey(path, kind, 0, offset, PUInt8(buffer), length, transferred);
     kfree(void(path));
 end;
 
-function WriteKey(volume : PStorage_Volume; directory, filename : PChar;
-                  offset : uint32; buffer : PUInt32; length : uint32;
-                  context : Pointer) : uint32;
+function ReadKey(volume : PStorage_Volume; directory, filename : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer) : uint32;
 var
-    handle : POpenKey;
-    received : uint32;
+    transferred : uint32;
+
 begin
-    WriteKey := 0;
+    ReadKeyStatus(volume, directory, filename, offset, buffer, length, context, transferred);
+    ReadKey := transferred;
+end;
+
+function WriteKeyStatus(volume : PStorage_Volume; directory, filename : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer; var transferred : uint32) : TError;
+var
+    handle   : POpenKey;
+    received : uint32;
+    status   : TError;
+    identity : uint64;
+
+begin
+    transferred := 0;
+    if (registryVolume.lifecycleFlags and STORAGE_VOLUME_FLAG_REMOVED) <> 0 then exit(eDeviceRemoved);
     handle := POpenKey(context);
-    if (handle = nil) or (offset <> 0) then exit;
-    if ExchangeRegistry(REGISTRY_WRITE, handle^.Path, handle^.Kind, Ord(handle^.Pending),
-                        length, nil, received, PUInt8(buffer), length) = eNone then begin
+    if handle = nil then exit(eInvalidHandle);
+    if offset <> 0 then exit(eInvalidArgument);
+    identity := 0;
+    if handle^.Pending then
+        status := ExchangeRegistryIdentity(REGISTRY_WRITE, handle^.Path, handle^.Kind, 1,
+            length, PUInt8(@identity), received, PUInt8(buffer), length, 0, SizeOf(identity))
+    else status := ExchangeRegistryIdentity(REGISTRY_WRITE, handle^.Path, handle^.Kind, 0,
+            length, nil, received, PUInt8(buffer), length, handle^.Identity, 0);
+    if status = eNone then begin
+        if handle^.Pending then begin
+            if (received <> SizeOf(identity)) or (identity = 0) then exit(eIOError);
+            handle^.Identity := identity;
+        end;
         handle^.Pending := false;
-        WriteKey := length;
+        transferred := length;
     end;
+    WriteKeyStatus := status;
+end;
+
+function WriteKey(volume : PStorage_Volume; directory, filename : PChar; offset : uint32; buffer : PUInt32; length : uint32; context : Pointer) : uint32;
+var
+    transferred : uint32;
+
+begin
+    WriteKeyStatus(volume, directory, filename, offset, buffer, length, context, transferred);
+    WriteKey := transferred;
+end;
+
+function ClearKey(volume : PStorage_Volume; directory, filename : PChar; context : Pointer) : TError;
+var
+    empty       : uint32;
+    transferred : uint32;
+
+begin
+    empty := 0;
+    ClearKey := WriteKeyStatus(volume, directory, filename, 0, @empty, 0, context, transferred);
+end;
+
+function FlushKey(volume : PStorage_Volume; directory, filename : PChar; context : Pointer) : TError;
+var
+    handle   : POpenKey;
+    received : uint32;
+
+begin
+    handle := POpenKey(context);
+    if (handle = nil) or handle^.Pending then exit(eInvalidHandle);
+    FlushKey := ExchangeRegistryIdentity(REGISTRY_FLUSH, handle^.Path, handle^.Kind, 0, 0, nil, received, nil, 0, handle^.Identity, 0);
 end;
 
 function ApplyFileChanges(changes : PRegistryFileChange) : Boolean;
@@ -588,32 +783,126 @@ end;
 
 function OpenDirectory(volume : PStorage_Volume; path : PChar; var context : Pointer) : TError;
 var
-    absolute : PChar;
-    validity : TIsPathValid;
+    handle   : POpenKey;
+    exists   : Boolean;
+    size     : uint32;
+    identity : uint64;
+    status   : TError;
+
 begin
     context := nil;
     path := RelativeDirectory(path);
-    if path^ = #0 then begin
-        context := volume;
-        exit(eNone);
+    identity := 0;
+    if path^ <> #0 then begin
+        status := LookupRegistryKeyIdentity(path, 0, false, 0, exists, size, identity);
+        if status <> eNone then exit(status);
+        if not exists then exit(eDirectoryDoesNotExist);
     end;
-    absolute := stringConcat('/cfg/', path);
-    validity := PathValid(absolute);
-    kfree(void(absolute));
-    if validity = pvDirectory then exit(eNone);
-    if validity = pvFile then exit(eNotADirectory);
-    OpenDirectory := eDirectoryDoesNotExist;
+    handle := POpenKey(kalloc(SizeOf(TOpenKey)));
+    if handle = nil then exit(eOutOfMemory);
+    handle^.Path := stringCopy(path);
+    if handle^.Path = nil then begin
+        kfree(void(handle));
+        exit(eOutOfMemory);
+    end;
+    handle^.Kind := 0;
+    handle^.Pending := false;
+    handle^.Identity := identity;
+    context := handle;
+    OpenDirectory := eNone;
+end;
+
+function CreateRegistryDirectoryHandle(volume : PStorage_Volume; directory, name : PChar; var context : Pointer) : TError;
+var
+    handle   : POpenKey;
+    identity : uint64;
+    received : uint32;
+    status   : TError;
+
+begin
+    context := nil;
+    handle := POpenKey(kalloc(SizeOf(TOpenKey)));
+    if handle = nil then exit(eOutOfMemory);
+    handle^.Path := JoinKey(directory, name);
+    if handle^.Path = nil then begin
+        kfree(void(handle));
+        exit(eOutOfMemory);
+    end;
+    identity := 0;
+    status := ExchangeRegistryIdentity(REGISTRY_MKDIR_OPEN, handle^.Path, 0, 0, SizeOf(identity), PUInt8(@identity), received, nil, 0, 0, SizeOf(identity));
+    if (status = eNone) and ((received <> SizeOf(identity)) or (identity = 0)) then status := eIOError;
+    if status = eNone then begin
+        handle^.Kind := 0;
+        handle^.Pending := false;
+        handle^.Identity := identity;
+        context := handle;
+    end else CloseKey(handle);
+    CreateRegistryDirectoryHandle := status;
 end;
 
 function QueryChange(volume : PStorage_Volume; directory : Boolean; context : Pointer;
                      scope : TChangeScope; var source : Pointer; var revision : uint64;
                      var readable : Boolean) : TError;
 begin
-    if not directory or (context <> Pointer(volume)) or (scope <> csSubtree) then exit(eNotSupported);
+    if not directory or (context = nil) or (scope <> csSubtree) then exit(eNotSupported);
+    if (POpenKey(context)^.Kind <> 0) or (POpenKey(context)^.Path^ <> #0) then exit(eNotSupported);
     if not controlReady or (controlOwner^.PendingMsg = smKill) then exit(eDeviceRemoved);
     source := volume;
     revision := controlRevision;
     QueryChange := eNone;
+end;
+
+function DeleteRegistryHandle(volume : PStorage_Volume; context : Pointer) : TError;
+var
+    handle   : POpenKey;
+    received : uint32;
+
+begin
+    handle := POpenKey(context);
+    if (handle = nil) or handle^.Pending or (handle^.Identity = 0) then exit(eInvalidHandle);
+    DeleteRegistryHandle := ExchangeRegistryIdentity(REGISTRY_DELETE, handle^.Path, handle^.Kind, 0, 0, nil, received, nil, 0, handle^.Identity, 0);
+end;
+
+function RenameRegistryHandle(volume : PStorage_Volume; directory, name : PChar; context : Pointer; replace : Boolean) : TError;
+var
+    handle      : POpenKey;
+    destination : PChar;
+    kind        : uint8;
+    length      : uint32;
+    received    : uint32;
+    status      : TError;
+
+begin
+    handle := POpenKey(context);
+    if (handle = nil) or handle^.Pending or (handle^.Identity = 0) then exit(eInvalidHandle);
+    if handle^.Kind = 0 then begin
+        destination := JoinKey(directory, name);
+        kind := 0;
+    end else destination := DecodeKey(directory, name, kind);
+    if destination = nil then exit(eOutOfMemory);
+    status := eInvalidFileName;
+    if kind = handle^.Kind then begin
+        length := stringSize(destination) + 1;
+        status := ExchangeRegistryIdentity(REGISTRY_RENAME, handle^.Path, kind, Ord(replace), length, nil, received,
+            PUInt8(destination), length, handle^.Identity, 0);
+    end;
+    if status = eNone then begin
+        kfree(void(handle^.Path));
+        handle^.Path := destination;
+    end else kfree(void(destination));
+    RenameRegistryHandle := status;
+end;
+
+function RegistryExclusiveCreate(volume : PStorage_Volume; context : Pointer) : TError;
+begin
+    if context = nil then exit(eInvalidHandle);
+    if not POpenKey(context)^.Pending then exit(eAlreadyExists);
+    RegistryExclusiveCreate := eNone;
+end;
+
+function RegistryPendingCreate(volume : PStorage_Volume; context : Pointer) : Boolean;
+begin
+    RegistryPendingCreate := (context <> nil) and POpenKey(context)^.Pending;
 end;
 
 procedure FinishUnmount(context : PProcessContext);
@@ -637,12 +926,29 @@ begin
     filesystem.sName := 'registry';
     filesystem.readDirCallback := @ReadDirectory;
     filesystem.createDirCallback := @MakeDirectory;
+    filesystem.deleteFileCallback := @DeleteRegistryFile;
+    filesystem.deleteDirCallback := @DeleteRegistryDirectory;
+    filesystem.renameFileCallback := @RenameRegistryFile;
     filesystem.openFileModeCallback := @OpenKey;
     filesystem.closeFileCallback := @CloseKey;
     filesystem.fileSizeCallback := @KeySize;
+    filesystem.fileSizeStatusCallback := @KeySizeStatus;
     filesystem.readOffsetCallback := @ReadKey;
     filesystem.writeOffsetCallback := @WriteKey;
+    filesystem.readOffsetStatusCallback := @ReadKeyStatus;
+    filesystem.writeOffsetStatusCallback := @WriteKeyStatus;
+    filesystem.positionedIO := true;
+    filesystem.clearFileCallback := @ClearKey;
+    filesystem.flushFileCallback := @FlushKey;
+    filesystem.wholeValueReplacement := true;
     filesystem.openDirectoryCallback := @OpenDirectory;
+    filesystem.closeDirectoryCallback := @CloseKey;
+    filesystem.readDirectoryHandleCallback := @ReadDirectoryHandle;
+    filesystem.deleteHandleCallback := @DeleteRegistryHandle;
+    filesystem.renameHandleCallback := @RenameRegistryHandle;
+    filesystem.createExclusiveCallback := @RegistryExclusiveCreate;
+    filesystem.pendingCreateCallback := @RegistryPendingCreate;
+    filesystem.createDirectoryHandleCallback := @CreateRegistryDirectoryHandle;
     filesystem.queryChangeCallback := @QueryChange;
     registryVolume.filesystem := @filesystem;
     registryVolume.lifecycleFlags := STORAGE_VOLUME_FLAG_DEVICELESS;
@@ -824,6 +1130,7 @@ begin
         replyLength := length - REGISTRY_HEADER_SIZE;
         if replyLength <> 0 then begin
             if (RequestProcess = nil) or (replyBuffer = nil) or (replyLength > replyCapacity) then begin
+                replyLength := 0;
                 CompleteRequest(eIOCancelled);
                 UnlockControl(flags);
                 exit;

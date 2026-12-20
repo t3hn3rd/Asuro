@@ -131,7 +131,12 @@ type
         eNotMounted,              { unmount target is not a mount point }
         eUnsupportedFilesystem,   { no FS driver could identify the volume }
         eInvalidPartitionTable,   { GPT/mbr signature or CRC validation failed }
-        eVolumeNotFound           { volume ID/path does not match any known volume }
+        eVolumeNotFound,          { volume ID/path does not match any known volume }
+        eEndOfData,
+        eWouldBlock,
+        eTransferUnknown,
+        eOutOfRange,
+        eBufferTooSmall
     );
     PError = ^TError;
     TChangeScope = (csObject, csChildren, csSubtree);
@@ -211,6 +216,7 @@ type
       Filesystems that do not implement this leave the field nil; VFS returns 0
       for stream-mode writes on volume FDs. }
     PPWriteOffsetHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar; offset : uint32; buffer : puint32; byteCount : uint32; ctx : pointer) : uint32;
+    PPTransferStatusHook = function(volume : PStorage_Volume; directory, fileName : PChar; offset : uint32; buffer : PUInt32; byteCount : uint32; ctx : Pointer; var transferred : uint32) : TError;
     { Async offset-based read/write hooks. Implementations must return immediately
       and fire callback when the transfer completes. BytesRead/BytesWritten may be
       nil; if provided, implementations store the actual completed byte count. }
@@ -219,6 +225,14 @@ type
     { File size query: returns the size in bytes of the named file.
       Returns 0 if the file does not exist or has zero length. }
     PPFileSizeHook = function(volume : PStorage_Volume; directory : pchar; fileName : pchar) : uint32;
+    PPFileSizeStatusHook = function(volume : PStorage_Volume; directory, fileName : PChar; ctx : Pointer; var size : uint32) : TError;
+    PPClearFileHook = function(volume : PStorage_Volume; directory, fileName : PChar; ctx : Pointer) : TError;
+    PPReadDirectoryHandleHook = function(volume : PStorage_Volume; path : PChar; ctx : Pointer; status : PUInt32) : PLinkedListBase;
+    PPDeleteHandleHook = function(volume : PStorage_Volume; ctx : Pointer) : TError;
+    PPRenameHandleHook = function(volume : PStorage_Volume; directory, name : PChar; ctx : Pointer; replace : Boolean) : TError;
+    PPCreateExclusiveHook = function(volume : PStorage_Volume; ctx : Pointer) : TError;
+    PPPendingCreateHook = function(volume : PStorage_Volume; ctx : Pointer) : Boolean;
+    PPCreateDirectoryHandleHook = function(volume : PStorage_Volume; directory, name : PChar; var context : Pointer) : TError;
     { Per-file open hook: called by VFS on OpenFile to create FS-level cached
       metadata.  Returns an opaque pointer stored in the FD and passed as ctx
       to read/write hooks.  Also returns the current file size through the
@@ -348,6 +362,20 @@ type
         setLabelCallback        : PPSetLabelHook;
         { Optional teardown after handles close, before the volume is freed. }
         releaseVolumeCallback   : PPReleaseVolumeHook;
+        { Optional status-preserving synchronous transfers and byte-position support. }
+        readOffsetStatusCallback  : PPTransferStatusHook;
+        writeOffsetStatusCallback : PPTransferStatusHook;
+        fileSizeStatusCallback   : PPFileSizeStatusHook;
+        positionedIO              : Boolean;
+        clearFileCallback         : PPClearFileHook;
+        flushFileCallback         : PPClearFileHook;
+        wholeValueReplacement     : Boolean;
+        readDirectoryHandleCallback : PPReadDirectoryHandleHook;
+        deleteHandleCallback      : PPDeleteHandleHook;
+        renameHandleCallback      : PPRenameHandleHook;
+        createExclusiveCallback   : PPCreateExclusiveHook;
+        pendingCreateCallback     : PPPendingCreateHook;
+        createDirectoryHandleCallback : PPCreateDirectoryHandleHook;
     end;
 
     { Generic storage volume }

@@ -116,6 +116,7 @@ nav:
       - Utilities: src/core/core.util.md
       - Strings: src/core/core.strings.md
       - Random: src/core/core.rand.md
+      - VFS Public API: src/core/core.vfs.api.md
       - Panic: src/core/core.panic.md
       - Data Structures:
         - Types: src/core/ds/core.ds.types.md
@@ -319,6 +320,7 @@ nav:
     - Network Stack Overhaul: planning/network-stack.md
     - Tracer: planning/tracer.md
     - VFS: planning/vfs.md
+    - VFS Public API Proposal: planning/vfs-api.md
     - VFS Event Bus: planning/event-bus.md
     - Executable Namespace and Service Boot: planning/executable-services.md
     - WASM: planning/wasm.md
