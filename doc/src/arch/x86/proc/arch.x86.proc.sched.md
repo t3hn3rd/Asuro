@@ -68,3 +68,7 @@ Execution sequence:
 - The idle process (PID 0) is a formal process entry in the process table with its own `SavedESP`, managed like any other process. There is no separate idle stack variable.
 - This unit does not interact with `arch.x86.isr.tmr0` directly; timer hooks from tmr0 are fired via the `dispatchHooks(32)` call in `do_context_switch_work`.
 - `init` must be called after the process manager is initialised and at least one process (the idle process) has been created.
+
+IRQ0 captures the interrupted execution state with the saved stack pointer. Timer hooks run in Interrupt mode, while scheduler and reaper work run in System mode. The selected continuation restores its saved state after the assembly handler switches ESP and before returning to it.
+
+`abandon_faulted_process` selects a runnable replacement in System mode and shares the normal IRET restoration sequence. The faulted stack remains allocated until the next ordinary scheduler reaping pass. This path performs no timer-hook dispatch or interrupt acknowledgement.

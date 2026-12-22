@@ -83,6 +83,8 @@ uses
     memory.heap,
     driver.video.lvgl,
     core.version,
+    core.fault,
+    proc.execution,
     proc.mgr,
     proc.types,
     core.fmt.targa,
@@ -236,14 +238,16 @@ var
 
 procedure syslogDump(fault : pchar; info : pchar; regs : PRegisterSnapshot);
 var
-    trace    : pchar;
-    i        : uint32;
-    ctx      : PProcessContext;
-    stateStr : pchar;
-    heapFree : uint32;
-    heapPages: uint32;
-    procs    : uint32;
-    ticks    : uint32;
+    trace     : pchar;
+    i         : uint32;
+    ctx       : PProcessContext;
+    stateStr  : pchar;
+    heapFree  : uint32;
+    heapPages : uint32;
+    procs     : uint32;
+    ticks     : uint32;
+    execution : TExecutionState;
+
 begin
     io.syslog.writestringln('=== KERNEL PANIC ===');
     io.syslog.writestringln('ASURO DID A WHOOPSIE!  :(');
@@ -257,6 +261,33 @@ begin
     io.syslog.writestringln(fault);
     io.syslog.writestring('Fault Info: ');
     io.syslog.writestringln(info);
+    GetExecutionState(execution);
+    io.syslog.writestring('Execution mode: ');
+    io.syslog.writestringln(ExecutionModeName(execution.Mode));
+    if execution.Fault.Kind <> fkNone then begin
+        io.syslog.writestring('Fault origin: ');
+        io.syslog.writestringln(ExecutionModeName(execution.FaultOrigin));
+        io.syslog.writestring('Fault kind: ');
+        io.syslog.writestringln(FaultName(execution.Fault.Kind));
+        io.syslog.writestring('Fault code: ');
+        io.syslog.writehexln(FaultExitCode(execution.Fault.Kind));
+        if execution.Fault.Vector <> FAULT_VECTOR_UNKNOWN then begin
+            io.syslog.writestring('Exception vector: ');
+            io.syslog.writeintln(execution.Fault.Vector);
+        end;
+        if execution.Fault.HasErrorCode then begin
+            io.syslog.writestring('Exception error: ');
+            io.syslog.writehexln(execution.Fault.ErrorCode);
+        end;
+        if execution.Fault.HasAddress then begin
+            io.syslog.writestring('Fault address: ');
+            io.syslog.writehexln(execution.Fault.Address);
+        end;
+        if execution.Fault.HasInstruction then begin
+            io.syslog.writestring('Fault instruction: ');
+            io.syslog.writehexln(execution.Fault.Instruction);
+        end;
+    end;
     io.syslog.writestringln(' ');
 
     { Register dump }
@@ -472,11 +503,25 @@ end;
   or 'None' if no process was active / proc.mgr not initialized. }
 procedure formatProcessInfo;
 var
-    offset : uint32;
-    ctx    : PProcessContext;
-    stateStr : pchar;
+    offset    : uint32;
+    ctx       : PProcessContext;
+    stateStr  : pchar;
+    execution : TExecutionState;
+
 begin
     offset := 0;
+    GetExecutionState(execution);
+    offset := writeStrToBuffer(processTextBuf, offset, 'Mode     : ');
+    offset := writeStrToBuffer(processTextBuf, offset, ExecutionModeName(execution.Mode));
+    offset := writeCharToBuffer(processTextBuf, offset, #10);
+    if execution.Fault.Kind <> fkNone then begin
+        offset := writeStrToBuffer(processTextBuf, offset, 'Origin   : ');
+        offset := writeStrToBuffer(processTextBuf, offset, ExecutionModeName(execution.FaultOrigin));
+        offset := writeCharToBuffer(processTextBuf, offset, #10);
+        offset := writeStrToBuffer(processTextBuf, offset, 'Fault    : ');
+        offset := writeStrToBuffer(processTextBuf, offset, FaultName(execution.Fault.Kind));
+        offset := writeCharToBuffer(processTextBuf, offset, #10);
+    end;
     ctx := proc.mgr.CurrentProcess;
 
     if ctx = nil then begin
@@ -588,16 +633,17 @@ end;
 
 { Render the full panic screen directly to the VESA framebuffer,
   bypassing LVGL entirely.  Used when gfxd has crashed. }
-procedure showVESAFallbackScreen(fault : pchar; info : pchar;
-                                 regs : PRegisterSnapshot);
+procedure showVESAFallbackScreen(fault : pchar; info : pchar; regs : PRegisterSnapshot);
 var
     bgColor, textColor, headerColor, dimColor : TRGB32;
-    cy, cx       : uint32;
-    screenW, screenH : uint32;
-    i, count     : uint32;
-    trace        : pchar;
-    ctx          : PProcessContext;
-    stateStr     : pchar;
+    cy, cx                                    : uint32;
+    screenW, screenH                          : uint32;
+    i, count                                  : uint32;
+    trace                                     : pchar;
+    ctx                                       : PProcessContext;
+    stateStr                                  : pchar;
+    execution                                 : TExecutionState;
+
 begin
     screenW := driver.video.frontBufferWidth;
     screenH := driver.video.frontBufferHeight;
@@ -651,6 +697,18 @@ begin
     { ---- Process Info ---- }
     driver.video.DrawString(16, cy, '--- Process Info ---', headerColor);
     cy := cy + 20;
+    GetExecutionState(execution);
+    cx := driver.video.DrawString(16, cy, 'Mode     : ', textColor);
+    driver.video.DrawString(cx, cy, ExecutionModeName(execution.Mode), textColor);
+    cy := cy + 18;
+    if execution.Fault.Kind <> fkNone then begin
+        cx := driver.video.DrawString(16, cy, 'Origin   : ', textColor);
+        driver.video.DrawString(cx, cy, ExecutionModeName(execution.FaultOrigin), textColor);
+        cy := cy + 18;
+        cx := driver.video.DrawString(16, cy, 'Fault    : ', textColor);
+        driver.video.DrawString(cx, cy, FaultName(execution.Fault.Kind), textColor);
+        cy := cy + 18;
+    end;
     ctx := proc.mgr.CurrentProcess;
     if ctx <> nil then begin
         cx := driver.video.DrawString(16, cy, 'Name     : ', textColor);
@@ -814,6 +872,8 @@ procedure panic(fault : pchar; info : pchar; regs : PRegisterSnapshot);
 var
     isGfxdCrash : boolean;
     ctx         : PProcessContext;
+    previous    : TExecutionState;
+
 begin
     { Re-entrancy guard: if we fault during panic, halt immediately }
     if PanicInProgress then begin
@@ -823,6 +883,8 @@ begin
     PanicInProgress := true;
 
     if not BSOD_ENABLE then exit;
+
+    if GetExecutionMode <> emFault then EnterFault(FAULT_VECTOR_UNKNOWN, previous);
 
     { Freeze the tracer so the call stack is preserved }
     debug.tracer.freeze;

@@ -6,6 +6,8 @@ Fault handler registration coordinator.
 
 This unit is the single entry point for registering all x86 CPU exception handlers. Its `init` procedure calls the `register` procedure of every individual fault unit, which in turn registers each handler with `arch.x86.isr.mgr`. This design keeps fault registration centralised while allowing each exception type to be managed in its own unit.
 
+The independent exception-stack unit subsequently replaces vectors 8 and 14 with task gates once the heap and primary TSS are available. The individual legacy handlers remain registered for earlier boot.
+
 ## Dependencies
 
 - `arch.x86.fault.ace`
@@ -67,3 +69,7 @@ The following CPU exception vectors are covered by this unit's registrations:
 | 16 | arch.x86.fault.cfe   | Coprocessor Fault |
 | 17 | arch.x86.fault.ace   | Alignment Check |
 | 18 | arch.x86.fault.mce   | Machine Check |
+
+`IsX86Fault`, `ClassifyX86Fault` and `CaptureX86Fault` provide the shared exception classification used by the ISR manager. CPU vectors map to Asuro `TFaultKind` values. Page faults distinguish unmapped addresses from protection failures using the error code. Available error, instruction and faulting addresses are captured before dispatch to the existing panic handlers.
+
+`TryTerminateX86Fault` passes the active stack pointer to the process-manager termination policy, then transfers control to the scheduler when the process is eligible. When the policy declines termination, the existing fault hook supplies the panic behaviour.

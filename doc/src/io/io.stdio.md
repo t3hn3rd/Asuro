@@ -195,3 +195,5 @@ Initializes the halt state.
 `getParam(0, params)` returns the first argument after the command name. `paramCount` excludes the command name.
 
 All nil-pointer guards are present on buffer write helpers; passing a nil buffer is a silent no-op, making it safe to discard stdout or stderr by passing nil.
+
+`bufTryWriteStrLn` appends a complete newline-terminated message to already allocated buffer capacity without growing it or blocking. It preserves the existing buffer or FIFO on failure, reserves room for the newline (and the NUL terminator for a linear buffer), rejects closed streams and returns false for missing or insufficient storage. A successful append updates the existing stream revision and wakes waiting readers. The process fault dispatcher uses this operation with the CPU interrupt state already masked.

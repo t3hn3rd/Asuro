@@ -70,6 +70,7 @@ function bufReadBlocking(buf : POutBuf; data : Pointer; length : uint32) : uint3
 procedure bufWriteChar(buf: POutBuf; c: char);
 procedure bufWriteStr(buf: POutBuf; s: pchar);
 procedure bufWriteStrLn(buf: POutBuf; s: pchar);
+function bufTryWriteStrLn(buf : POutBuf; s : PChar) : Boolean;
 procedure bufWriteInt(buf: POutBuf; i: integer);
 procedure bufWriteIntLn(buf: POutBuf; i: integer);
 procedure bufWriteHexPair(buf: POutBuf; b: uint8);
@@ -378,6 +379,47 @@ procedure bufWriteStrLn(buf: POutBuf; s: pchar);
 begin
     bufWriteStr(buf, s);
     bufWriteChar(buf, #10);
+end;
+
+function bufTryWriteStrLn(buf : POutBuf; s : PChar) : Boolean;
+var
+    flags   : uint32;
+    length  : uint32;
+    space   : uint32;
+    newline : char;
+    written : Boolean;
+
+begin
+    bufTryWriteStrLn := false;
+    if (buf = nil) or (s = nil) then exit;
+    asm pushfd; cli; pop flags end;
+    written := false;
+    if not buf^.Closed then begin
+        length := stringSize(s);
+        if buf^.Queue <> nil then begin
+            space := buf^.Queue^.Capacity - circ_Size(buf^.Queue);
+            if length < space then begin
+                circ_EnqueueMany(buf^.Queue, void(s), length);
+                newline := #10;
+                circ_Enqueue(buf^.Queue, void(@newline));
+                buf^.len := circ_Size(buf^.Queue);
+                written := true;
+            end;
+        end else if (buf^.buf <> nil) and (buf^.len < buf^.cap) then begin
+            space := buf^.cap - buf^.len;
+            if (space >= 2) and (length <= space - 2) then begin
+                memcpy(uint32(s), uint32(buf^.buf) + buf^.len, length);
+                inc(buf^.len, length);
+                buf^.buf[buf^.len] := #10;
+                inc(buf^.len);
+                buf^.buf[buf^.len] := #0;
+                written := true;
+            end;
+        end;
+    end;
+    if written then BufferChanged(buf);
+    bufTryWriteStrLn := written;
+    asm push flags; popfd end;
 end;
 
 procedure bufWriteNewLine(buf: POutBuf);

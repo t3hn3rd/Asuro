@@ -8,7 +8,7 @@ This unit implements a Virtual 8086 mode monitor that allows the kernel to call 
 
 The implementation works by writing a two-instruction thunk (`INT n` / `INT 0xFF`) into low physical memory at address 0x7C00, building an IRET frame with VM=1 set in EFLAGS to switch the CPU into V86 mode, and executing the thunk. Every privileged instruction executed by the BIOS handler in V86 mode causes a General Protection Fault. The unit installs a custom naked GPF handler (`v86_gpf_isr`) that inspects the faulting instruction and emulates it: `INT`, `IRET`, `CLI`, `STI`, `PUSHF/PUSHFD`, `POPF/POPFD`, all `IN`/`OUT` variants (with and without operand-size prefix), and `HLT`. When the sentinel `INT 0xFF` is encountered, results are copied out of the saved register frame and control returns to the Pascal caller.
 
-A minimal TSS is installed in GDT gate 5 so the CPU can locate the ring-0 stack pointer (ESP0) when transitioning from V86 ring 3 to ring 0 on a GPF.
+The shared primary TSS is installed in GDT entry 5 by `arch.x86.tss`. V86 temporarily changes its ESP0 so the CPU can find the dedicated ring-0 stack during V86 traps.
 
 ## Dependencies
 
@@ -18,7 +18,7 @@ A minimal TSS is installed in GDT gate 5 so the CPU can locate the ring-0 stack 
 - `io.syslog`
 - `debug.tracer`
 - `arch.x86.memory.virtual`
-- `arch.x86.gdt`
+- `arch.x86.tss`
 - `arch.x86.idt`
 - `arch.x86.isr.types`
 
@@ -36,9 +36,6 @@ Registered with `boot.mgr` as `arch.x86.v86` at the `early` barrier.
 | V86_STACK_PTR     | `$8000`  | Real-mode stack pointer (SP), grows downward |
 | V86_EXIT_INT      | `$FF`    | Sentinel interrupt number signalling V86 exit |
 | V86_R0_STACK_SIZE | `4096`   | Size in bytes of the dedicated ring-0 stack used during V86 GPF handling |
-| V86_TSS_GDT_GATE  | `5`      | GDT gate index for the TSS descriptor |
-| V86_TSS_SELECTOR  | `40`     | TSS segment selector (gate 5 * 8) |
-| V86_TSS_SIZE      | `104`    | Minimum x86 TSS size in bytes |
 
 ## Types
 
@@ -81,7 +78,7 @@ The CPU exception frame pushed on the ring-0 stack when a GPF occurs from V86 mo
 procedure init;
 ```
 
-Initialises the V86 subsystem. Sets up a minimal TSS in `V86TSS`, installs a GDT descriptor for it at gate 5 (access `$89`, present, DPL 0, TSS available), reloads the GDT, loads the task register (`LTR`), identity-maps the first 4 MiB with the user bit set (so V86 code can access the IVT, BDA, and VGA memory), and replaces IDT gate 13 (`#GP`) with the custom naked handler `v86_gpf_isr`. Must be called once during kernel initialisation before any BIOS calls are made.
+Initialises the V86 subsystem. Initializes the shared primary TSS through `arch.x86.tss.init_primary`, identity-maps the first 4 MiB with the user bit set (so V86 code can access the IVT, BDA and VGA memory), and replaces IDT gate 13 (`#GP`) with the custom naked handler `v86_gpf_isr`. Must be called once during kernel initialization before BIOS calls are made.
 
 ### v86_int
 
@@ -106,3 +103,7 @@ The function disables interrupts for the duration of the call and re-enables the
 - The operand-size prefix (`$66`) is handled for `IRETD`, `PUSHFD`, `POPFD`, and 32-bit `IN`/`OUT` variants.
 - Non-V86 GPFs that arrive at the patched gate 13 handler are forwarded to `core.panic.panic` via `v86_chain_gpf`.
 - Only one V86 call may be in progress at a time; the global state variables are not reentrant.
+
+The custom GPF handler enters Fault mode for both the V86 emulation path and the non-V86 panic path. The emulator wrapper records the V86 error code and instruction address and restores the previous execution state on both continuation and return to the caller. The legacy non-V86 software GPF panic path does not assume a hardware-pushed error code.
+
+The GPF entry distinguishes the 16-bit hardware selector error code from a higher-half software INT 13 return address. A genuine non-V86 protection fault captures its error code and instruction address and may terminate a scheduled process. The legacy software panic request remains fatal, and V86 emulation retains its existing continuation path.

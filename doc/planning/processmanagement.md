@@ -689,3 +689,208 @@ Timer hooks already run with interrupts disabled (TMR_0_ISR calls `CLI` first), 
 | VTerminal multi-instance memory | Each instance is ~10 KB (4 KB scrollback + 1 KB input + 5 KB history). 10 terminals = ~100 KB — acceptable |
 | LVGL user_data lifetime | State pointer must outlive the LVGL objects — guaranteed by `kfree` only in `onClose` after widget destruction |
 
+## Process recovery and dynamically backed stacks
+
+The `feature/process-recovery` branch starts from `feature/app-svc-execution-rework`. User testing on `feature/ash` identified corruption of a process stack allocation header following nested network diagnostics. Increasing the stack allocation from 8,192 to 8,000,000 bytes resolved the reproduction. The temporary allocation increase and allocator diagnostic were discarded from Ash, with the investigation and interpreter improvements retained in commit `81ac43be`. The earlier 8 KiB stack assumption in this document requires revision as part of the recovery milestone.
+
+This branch implements fault attribution, best-effort process recovery and dynamically backed stacks on the existing x86 architecture. Keep process policy independent of CPU register layouts where practical and use native-width pointer and size types in new interfaces. The multi-architecture directory restructuring, shared public includes, broad pointer-width migration and additional architecture targets remain independent work. They are not prerequisites for this branch.
+
+### Execution context and fault attribution
+
+The agreed execution model has four modes, Scheduled Process, System, Interrupt and Fault. The execution mode belongs to the CPU, independently of `CurrentProcess` and the process lifecycle state. Preserve the previous mode on entry to each interrupt or exception and restore it on normal return. A fault must record the mode it interrupted before entering Fault mode. The CPU starts in System mode during boot and uses System mode for idle execution and scheduler decisions. IRQ0 runs its timer hooks in Interrupt mode, enters System mode for scheduling and cleanup, then restores the selected execution context at the context-switch boundary. The scheduled process identity remains separately available for diagnostics.
+
+In a future branch, a dedicated System process will consume queued system work. Interrupt handlers can defer suitable work to this process to reduce interrupt latency. The worker will execute in System mode even though it has a process identity and is scheduled like other processes. The same mode tracking and fault attribution will apply. The queued system worker is deferred beyond this branch.
+
+| Origin | Initial disposition |
+| --- | --- |
+| Scheduled process | Resolve known recoverable faults, such as legitimate stack growth. For an unrecoverable application fault, attempt process termination when the existing resource and execution state permit it. |
+| System | Escalate scheduler, idle, boot or future system-worker faults to the existing kernel panic path unless an explicitly supported recovery mechanism is available. |
+| Interrupt | Escalate to the existing kernel panic path unless the fault has an explicitly supported recovery path. |
+| Fault | Treat as a nested exception and escalate through the emergency fault path. |
+
+Ring 0 process execution can invoke shared kernel routines directly. The initial fault recovery policy is best effort, using known protections and preserving the panic path if recovery is unsafe. Comprehensive auditing of every kernel operation for safe abandonment is deferred. The base branch has `PendingStorageTransfers` and resource cleanup callbacks. The later `DeferKill` mechanism exists on the Ash branch and must be reconciled during integration. Fault disposition must never free a process stack or asynchronous buffers while another execution context still owns them.
+
+### Initial implementation review
+
+| Unit | Required consideration |
+| --- | --- |
+| `arch.x86.isr.mgr` | Ordinary interrupt vectors share `ISR_N`, which also currently dispatches CPU exception hooks and sends interrupt-controller acknowledgements. Separate context classification and ensure equivalent acknowledgement for hardware IRQs. |
+| `arch.x86.proc.sched` | The custom IRQ0 assembly handler bypasses ordinary ISR dispatch and must enter Interrupt mode before timer hooks, then System mode before scheduler work. Restore the resumed execution mode at the actual context-switch boundary. |
+| `arch.x86.v86` | V86 replaces the general protection fault IDT gate with its own assembly handler. Include that entry path in fault context tracking and retain the existing V86 emulation behaviour. |
+| `arch.x86.isr.types` | Saved interrupt registers currently use global pointers. Capture the interrupted execution context and fault metadata before another nested entry can overwrite the diagnostic information. |
+| `arch.x86.fault.*` and `arch.x86.panic` | Initially report origin context and process identity. Fault recovery and termination become enabled after safe return and scheduling paths are established. |
+| `proc.mgr` and `proc.types` | Keep scheduling policy, process state, resource cleanup and deferred exit ownership portable. Reuse `psError` where safe for faulted processes. |
+
+### Proposed files for execution mode tracking
+
+| Action | File | Scope |
+| --- | --- | --- |
+| Add | `src/proc/proc.execution.pas` | Define `TExecutionMode`, the current CPU execution state, previous-state capture and restoration, fault origin attribution and mode names. Use allocation-free state, initialized to System before boot work, with an interface suitable for future CPU-local storage. |
+| Modify | `src/proc/proc.types.pas` | Store the saved execution state alongside each process's saved CPU context so resumed continuations retain the correct mode. |
+| Modify | `src/proc/proc.mgr.pas` | Initialize newly created processes as Scheduled Process and the idle process as System. Preserve the existing scheduler and lifecycle policy during the tracking milestone. |
+| Modify | `src/arch/x86/isr/arch.x86.isr.mgr.pas` | Track interrupt and exception entry in the common `ISR_N` dispatch path, and restore the interrupted state on return. Distinguish CPU exceptions from hardware IRQs, including NMI handling. Preserve existing interrupt acknowledgement behaviour. |
+| Modify | `src/arch/x86/proc/arch.x86.proc.sched.pas` | Track the separate IRQ0 entry path, run hooks in Interrupt mode, run scheduler and reaper work in System mode, and save and restore the execution state of the selected continuation. |
+| Modify | `src/arch/x86/arch.x86.v86.pas` | Track the overridden GPF entry path, including successful V86 emulation and the special return to the caller, as well as the fatal non-V86 GPF path. |
+| Modify | `src/core/core.panic.pas` | Include current execution mode and captured fault origin in panic reports, alongside the scheduled process identity. Direct kernel panic calls must obtain their attribution from the same shared state. |
+| Add | `src/proc/proc.execution.tests.pas` | Test nested mode transitions, original fault attribution, and restoration of the interrupted state through the existing `test.harness`. |
+| Modify | `src/test/test.pas` | Register the adjacent execution mode test suite with the existing test orchestrator. |
+| Add | `doc/src/proc/proc.execution.md` and `doc/src/proc/proc.execution.tests.md` | Document the new unit and its test suite. |
+| Modify | Mirroring Markdown pages for the changed Pascal units and `mkdocs.yml` | Document the entry paths and expose the new unit pages in the documentation navigation. |
+
+This first change does not require rewriting every individual CPU fault handler. The common dispatch path and the two custom IDT overrides cover the active entry points. The existing x86 panic bridge and interrupt-register record layout can be retained as long as the shared mode state supplies the origin. Changes to `arch.x86.isr.types`, individual fault handlers, physical and virtual memory managers, heap allocation, and emergency stack/TSS infrastructure belong to subsequent recovery and stack-growth milestones. The unfinished legacy IDE unit contains old IRQ registration calls for vectors 14 and 15, but is excluded from the active boot-unit graph. Its legacy migration is outside the execution mode work.
+
+### Fault taxonomy and process diagnostics (proposed)
+
+Use a common Asuro `TFaultKind` enumeration with descriptive, stable names. CPU exception numbers and architecture-specific error details are retained separately in the fault record for diagnostics and recovery. The common kind describes the condition that the kernel understands, so a recoverable missing stack page can be classified differently from an exhausted stack after the growth decision. Reserve exit codes `$1000`–`$10FF` (4096–4351) for operating-system fault termination. Assign the enum members their exit-code values explicitly and store `uint32(Ord(kind))` as the process exit code when a fault terminates the process. These assignments remain stable across architectures. The existing success code `0`, ordinary application exit codes, and forced-kill status `$FFFFFFFF` retain their existing semantics. `fkNone` denotes the absence of a fault.
+
+| Fault kind | Exit code (hex) | Exit code (decimal) | Meaning |
+| --- | ---: | ---: | --- |
+| `fkNone` | `$0000` | 0 | No fault recorded. |
+| `fkUnknown` | `$1000` | 4096 | Unrecognized or unclassified processor exception. |
+| `fkDivisionError` | `$1001` | 4097 | Integer division could not complete, including division by zero. |
+| `fkInvalidInstruction` | `$1002` | 4098 | The processor rejected an instruction. |
+| `fkUnmappedAddress` | `$1003` | 4099 | Access to an address that has no valid mapping. |
+| `fkMemoryPermission` | `$1004` | 4100 | A mapped address was accessed in a way prohibited by its protection. |
+| `fkStackExhausted` | `$1005` | 4101 | The process stack has reached its growth limit or cannot be backed with more memory. |
+| `fkMisalignedAccess` | `$1006` | 4102 | A memory access violates alignment requirements. |
+| `fkBoundsViolation` | `$1007` | 4103 | A processor bounds check failed. |
+| `fkProtectionViolation` | `$1008` | 4104 | Another processor privilege or protection rule was violated. |
+| `fkSegmentAccess` | `$1009` | 4105 | A segment, stack segment or descriptor could not be accessed. |
+| `fkNumericError` | `$100A` | 4106 | A numeric processor exception, such as a floating-point error or arithmetic overflow. |
+| `fkProcessorState` | `$100B` | 4107 | Required processor state or facility is unavailable or invalid. |
+| `fkBreakpoint` | `$100C` | 4108 | An explicit breakpoint instruction was executed. |
+| `fkDebugTrap` | `$100D` | 4109 | A processor debugging condition was raised. |
+| `fkControlFlowViolation` | `$100E` | 4110 | A processor control-flow protection rule was violated. |
+| `fkHardwareFailure` | `$100F` | 4111 | A processor or platform hardware error was reported. |
+| `fkNestedFault` | `$1010` | 4112 | A new fault occurred during fault handling. |
+
+For an unrecoverable Scheduled Process fault, the eventual recovery dispatcher should emit a concise diagnostic to that process's existing stderr before changing its state to `psError` and transferring execution to a safe scheduler context. For example, `Asuro: DivisionError (integer division failed).` The message uses the common fault name, with additional details such as an address where available. Recovered faults produce no process error output. Fault handling must use a bounded, allocation-free, nonblocking stderr append and also retain a system log record. If stderr is absent, full or unsafe to access, the system log remains the fallback. The base branch's growable `io.stdio` buffer helpers require a safe append operation during the termination milestone. The later bounded process stream implementation can supply its equivalent when integrated.
+
+### Fault generation executable
+
+Add `/bin/cmd/fault` using the existing diagnostic command registration in `src/app/app.divzero.pas`, retaining `div0`, `pf` and `crashgfxd` for compatibility. The executable accepts one named fault operation and executes it in its own scheduled process. An empty invocation or `--help` lists the available operations.
+
+| Command | Expected fault kind |
+| --- | --- |
+| `fault divide-by-zero` | `fkDivisionError` |
+| `fault invalid-instruction` | `fkInvalidInstruction` |
+| `fault unmapped-read` | `fkUnmappedAddress` |
+| `fault protection` | `fkProtectionViolation` |
+| `fault stack-overflow` | `fkStackExhausted`, after guarded stacks are implemented. |
+
+Generate actual processor exceptions, using an address verified to be unmapped for the memory-access test and avoiding a write to an arbitrary address. The stack exhaustion case is enabled only when protected stack mappings and recovery are available. Before recovery is implemented, deliberate faults will exercise the panic attribution output. After recovery is implemented, the same commands should print the expected fault on stderr, terminate only the test process with its defined exit code and return the parent shell to its prompt. For example, `fault divide-by-zero` must return 4097, which Ash can expose through `$LASTEXITCODE` when the branches are integrated. The user will perform the fault reproduction and reboot testing.
+
+| Action | Additional file | Scope |
+| --- | --- | --- |
+| Add | `src/core/core.fault.pas` | Own the common fault enumeration, stable names and fault descriptor used by all execution modes. |
+| Modify | `src/arch/x86/fault/arch.x86.fault.pas` | Translate x86 exception vectors and error data into the common fault kinds through the shared exception path, including the custom GPF entry. |
+| Modify | `src/app/app.divzero.pas` | Register the new `fault` command, reuse existing fault generators and add controlled exception cases. |
+| Modify later | `src/io/io.stdio.pas` | Provide the safe diagnostic append used before terminating a process. |
+| Add | `doc/src/core/core.fault.md`, `doc/src/app/app.divzero.md` | Describe the fault model, executable arguments and user-run verification. Add both pages to the documentation navigation. |
+
+The first implementation milestone should be execution context tracking and diagnostic attribution while retaining current panic behaviour. The next milestones are safe fault disposition, 4 KiB physical and virtual page support alongside existing large pages, virtual stack reservation and automatic growth through validated page faults. An independent exception stack is required for reliable recovery when the interrupted ring 0 stack is exhausted. The [multi-architecture proposal](architecture-portability.md) provides context for future portability work and informs the boundaries of newly implemented code.
+
+### Implementation status
+
+The initial tracking implementation introduces `proc.execution` and `core.fault`, saves execution state alongside each scheduled continuation, and tracks the common ISR path, IRQ0 scheduler and V86 GPF override. Panic output reports execution mode, fault origin, common kind and code, and available raw exception data. The `fault` executable and adjacent execution-state unit test suite are registered. The user built and booted the kernel on 22 December 2026, and `fault divide-by-zero` correctly reported Fault mode, Scheduled Process origin, DivisionError and `$1001`. The serial log records 19 execution-state assertions passing and all 2,735 assertions across 43 units passing. The existing fault handlers retain their panic behaviour while process termination and guarded stack recovery are developed.
+
+### Process fault termination
+
+Eligible synchronous faults with Scheduled Process origin are now offered to `proc.mgr.markCurrentFault` before the legacy panic handler runs. The process must be running, have no pending storage transfers, own the current stack with at least 1 KiB of remaining stack space, and have a valid idle scheduler continuation available. Division, invalid instruction, unmapped address, memory protection, alignment, bounds, genuine general protection, numeric and control-flow faults are eligible. Hardware failures, nested faults, processor-state/segment failures, debugging traps, stack exhaustion and unknown faults retain the panic path initially.
+
+The process diagnostic is appended to the existing stderr buffer using the allocation-free `bufTryWriteStrLn` helper when capacity permits. A `PROCFAULT` serial record includes the process identity and defined exit code. The process is marked `psError` and its exit code cannot be overwritten by a subsequent kill request. The immediate scheduler handoff selects another saved continuation and restores it with the same IRET path used for IRQ0, without dispatching timer hooks or reaping the old stack. The next regular scheduling pass reaps the faulted process through existing resource cleanup and parent notification.
+
+The V86 GPF override distinguishes the hardware exception frame from the legacy higher-half software `INT 13` panic request before examining the V86 flag. Genuine scheduled-process protection faults can use the same termination path. Deliberate memory-manager GPF calls retain their kernel panic behaviour so that existing allocator invariant checks cannot be reinterpreted as ordinary application faults. No change to `arch.x86.util` or the underlying memory managers is required for this distinction. An explicit invariant-failure API and finer-grained recovery remain subject to separate review.
+
+The user built and booted the second milestone on 22 December 2026 and successfully exercised `fault divide-by-zero`, `fault invalid-instruction`, `fault unmapped-read` and `fault protection`, followed by `echo alive`. The serial log confirms the corresponding `PROCFAULT` exit codes `$1001`, `$1002`, `$1003` and `$1008`. All 24 execution-state assertions and all 2,740 assertions across 43 units passed. The second milestone is verified for these scheduled-process faults. Guarded-stack recovery remains outstanding.
+
+
+### Mixed 4 KiB and 4 MiB memory management
+
+The approved third milestone introduces a physical frame allocator and 4 KiB virtual mappings within the existing shared x86 address space. The physical manager exclusively acquires existing 4 MiB blocks as frame pools. Its fixed 128 KiB frame bitmap and 2 KiB allocation-count table remove the need for heap-backed metadata during future stack growth. An empty pool returns to the existing whole-block allocator. Physical allocation operations preserve interrupt state and serialize access on the current single CPU. The Multiboot range calculation admits only complete available blocks and treats their end addresses as exclusive.
+
+The x86 VMM reserves directory entry 1023 for recursive page-table access, reducing the ordinary higher-half kernel mapping range to `$C0000000-$FFBFFFFF`. The uppermost 4 MiB are for paging structures. Page tables are accessible through the recursive window only when their directory entry is present and uses 4 KiB pages. Existing 4 MiB mappings remain supported, with allocation and mapping operations rejecting collisions with owned page tables and the recursive entry. New small data pages and page tables are zeroed, and empty owned tables return their frames to the physical allocator. Recursive mapping remains internal to the x86 VMM implementation.
+
+The user approved the following file scope.
+
+| Action | File | Scope |
+| --- | --- | --- |
+| Modify | `src/arch/x86/memory/arch.x86.memory.physical.pas` | Physical frame pools and serialized allocation operations. |
+| Modify | `src/arch/x86/memory/arch.x86.memory.virtual.pas` | Recursive window, small-page lifecycle, mixed-size translation and collision checks. |
+| Add | `src/arch/x86/memory/arch.x86.memory.tests.pas` | Adjacent frame and virtual mapping tests. |
+| Modify | `src/test/test.pas` | Register the test suite. |
+| Add or modify | Mirrored unit documentation, `mkdocs.yml`, this planning document | Public contracts, implementation notes and test registration. |
+
+The heap and scheduler continue using their existing interfaces. The 4 KiB APIs are implemented. The user reported successful boot and verification of the memory and process recovery milestone. Future milestones will reserve stack address ranges, commit initial stack backing, introduce a reliable exception stack and implement validated stack-growth faults. PCI/MMIO mappings must avoid the paging window, and future independent address spaces must provide their own recursive entry and account for page-table ownership.
+
+### Virtual stack reservation and initial backing (implemented)
+
+The approved fourth milestone reserves an 8 MiB virtual range for each non-idle process, comprising two adjacent 4 MiB directory regions wholly within free higher-half address space. The lowest 4 KiB remains permanently unmapped as a guard, and the highest 16 KiB is initially backed by zeroed physical frames. The intervening address space is reserved for later growth. Allocation scans downward from the approved stack ceiling at `$E0000000`, avoiding existing mappings and reservations. This leaves a theoretical maximum of 64 simultaneous 8 MiB reservations within the lower 512 MiB of the higher half, reduced further by kernel, heap and device mappings.
+
+The VMM owns reservation metadata through software-available directory bits. Both legacy large-page mapping and ordinary small-page allocation must exclude reserved stack ranges. Stack-specific allocation and release retain the reservation marker as page tables are created and reclaimed. A failed allocation rolls back every committed frame and releases its virtual range. Release occurs only when the process is unpublished or eligible for reaping, after its resource cleanup and after another stack is active.
+
+`StackLimit` records the lowest address of the reservation and identifies the permanent guard. `StackBase` remains the lowest committed address and `StackTop` remains the exclusive upper boundary. Existing task display and fault headroom checks therefore continue using the committed stack size. The idle process retains its boot stack. Automatic growth, exhausted-stack fault disposition and the independent exception stack remain the following milestone.
+
+| Action | File | Scope |
+| --- | --- | --- |
+| Modify | `src/arch/x86/memory/arch.x86.memory.virtual.pas` | Reserve, back and release stack ranges, protecting reservations from other mapping operations. |
+| Modify | `src/arch/x86/memory/arch.x86.memory.tests.pas` | Verify reservation isolation, initial physical backing, unmapped guard, release and reuse. |
+| Modify | `src/proc/proc.types.pas` | Define initial and reserved stack sizes and store the reservation boundary. |
+| Modify | `src/proc/proc.mgr.pas` | Integrate the stack lifecycle into creation, failure cleanup and reaping. |
+| Modify | Mirrored documentation and this planning document | Document the new APIs, process lifecycle and milestone status. |
+
+The reservation and initial backing implementation is integrated with process creation, failure cleanup and reaping. Adjacent memory tests exercise the reservation lifecycle, including collision and partial-release rejection. The user confirmed successful verification after the stack-ceiling correction described below.
+
+The first boot with stack reservations failed during AHCI initialization when the IOAPIC driver attempted to identity-map physical address `$FEC00000` (directory entry 1019, also covering the LAPIC at `$FEE00000`). The serial log shows that `ext2.io`, `usb.storage` and `usb.attach` were created before this mapping. Their top-down stack reservations occupied the entry, so the VMM correctly rejected the device mapping, and the IOAPIC's first register write produced an UnmappedAddress fault in System mode. The approved correction constrains the stack search to addresses below `$E0000000`, leaving the observed high PCI and APIC mappings available. The user confirmed successful boot and verification after this correction. This is a temporary layout policy for the current architecture pending a general device-address reservation mechanism.
+
+### Independent exception stacks (implemented, verification pending)
+
+The user verified successful boot after the stack-ceiling correction. The next milestone addresses exception delivery when the interrupted ring-0 stack cannot accept an interrupt frame. A conventional interrupt gate pushes the exception frame onto the current stack before executing software, even if the handler subsequently switches ESP. On 32-bit x86, a task gate can instead load a separate Task State Segment (TSS) and stack before pushing the exception's error code. The task-gate implementation is specific to IA-32, with the scheduling and stack-growth policy remaining independent of its register layout. See the [Intel System Programming Guide, task management chapter](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=279).
+
+The existing primary TSS at GDT entry 5, currently owned by the V86 monitor, becomes a shared architecture-owned TSS. V86 continues to temporarily set its ESP0 and restore it on return. GDT entries 6 and 7 host independent page fault and double fault tasks. Each uses a permanently allocated 64 KiB exception stack, acquired during normal boot after heap initialization. IDT vectors 14 and 8 switch to their respective tasks, while other exception and interrupt gates retain their current handling. Existing early-boot fault handling remains until these stacks and descriptors are ready.
+
+The page fault task captures CR2, the hardware error code and the register state hardware saved into the interrupted TSS. This supplies the existing fault taxonomy, execution-origin attribution and panic diagnostics. For the initial verification milestone, ordinary eligible page faults retain the existing process termination policy, using the interrupted ESP for headroom validation. The handler exits through a nested-task IRET to the primary TSS with a safe continuation and interrupt delivery disabled. The primary continuation invokes the existing scheduler handoff, ensuring the exception task is no longer busy before another process resumes. The task entry is rearmed for repeated faults. Faults that are ineligible for process termination retain the fatal path. The independent double fault task always panics and is never resumed.
+
+Hardware task switching sets CR0.TS and EFLAGS.NT. The exception entry and primary return continuation must explicitly handle TS so that the current non-lazy FPU behaviour remains usable, and nested-task return must keep NT intact until the hardware task return. The return continuation runs with interrupts disabled until the existing software context restore executes IRET. This does not introduce hardware scheduling of normal processes. A later milestone will validate stack growth against the interrupted process reservation, commit the necessary pages, restore the original CPU state and retry the faulting instruction. Exhaustion and allocation failure will be handled from the independent exception stack under the agreed recovery policy.
+
+| Action | File | Scope |
+| --- | --- | --- |
+| Add | `src/arch/x86/arch.x86.tss.pas` | Own the packed 32-bit TSS layout, primary TSS and task descriptors. |
+| Modify | `src/arch/x86/arch.x86.v86.pas` | Use the shared primary TSS while preserving V86 ESP0 behaviour and GPF emulation. |
+| Add | `src/arch/x86/fault/arch.x86.fault.stack.pas` | Allocate independent exception stacks, install task gates, capture saved state and return through the primary task. |
+| Modify | `src/arch/x86/fault/arch.x86.fault.pas` | Link and initialize the new fault-stack mechanism at the appropriate boot phase. |
+| Add or modify | Mirrored unit documentation, `mkdocs.yml`, this planning document | Document the x86-specific mechanism and verification. |
+
+Verification starts with successful boot and repeated `fault unmapped-read` executions, confirming that page fault task return rearms the task gate and the software scheduler resumes normally. The other existing fault commands and V86-dependent graphics path are regression checks. Deliberate stack exhaustion and growth tests follow once the growth policy is implemented.
+
+The approved first stage installs the two task-gate handlers during the middle boot phase. The V86 monitor initializes the shared primary TSS and continues to redirect ESP0 for BIOS calls. The primary TSS and both exception TSSs use an I/O bitmap offset beyond the segment limit. The page fault task records the interrupted hardware state, then returns to an interrupt-disabled primary-task continuation on its permanently backed exception stack before the software scheduler handoff. Build and runtime verification remain pending the user's test run.
+
+The first page fault task test reached the independent stack, captured the fault address `$00400000` and marked the process for termination with exit code `$1003`. VirtualBox then reported a triple fault on task return, with TR restored to `$28` but CR3 equal to zero. CR3 is loaded from the task's static TSS field and is not saved there automatically when switching away from it. The primary TSS now initializes CR3 explicitly from the current page directory, as the exception TSSs already do. The user confirmed successful verification after this correction.
+
+### Automatic stack growth and exhaustion (verified)
+
+The user confirmed successful boot and repeated page fault recovery after the primary CR3 correction. The next milestone handles legitimate stack-growth faults from the independent page fault stack. A recoverable request must originate from a running scheduled process with an owned stack reservation, be a supervisor non-present data access, and have an interrupted stack pointer and fault address consistent with downward stack growth. An access below the committed base must be within the reservation and close to the interrupted ESP; a large local allocation can also place ESP farther below the faulting access. The lowest reserved 4 KiB remain a permanent guard.
+
+The process manager validates the fault and requests contiguous commitment downwards through the VMM. The approved increment is 64 KiB, increased as necessary to cover the faulting address, interrupted ESP and space for a saved interrupt frame and initial interrupt headroom. Growth is capped at the first usable page above the permanent guard. Each page is zeroed on commitment. If allocation fails, any newly committed pages from the attempt are rolled back and the old committed boundary is preserved. The process manager updates StackBase only after successful commitment. Ordinary mappings remain excluded from the reserved range.
+
+After commitment, the page fault handler reconstructs the interrupted register and IRET frame below the original ESP in the newly backed stack. Hardware task return runs an interrupt-disabled primary-task continuation, clears CR0.TS, restores the interrupted execution mode, then restores the saved registers and EFLAGS through a normal IRET. Execution retries the original instruction with its original ESP. A genuine guard or commitment failure is classified as StackExhausted (`$1005`). The independent-stack termination path may terminate an otherwise eligible process even when its interrupted ESP lacks committed stack headroom; previous fatal conditions and pending-storage-transfer protections remain applicable.
+
+The physical and virtual memory allocators maintain allocation-free modification-depth counters. The independent fault path checks those counters before attempting growth or termination; a fault during modification of allocator metadata remains fatal, avoiding allocation re-entry or abandonment of an inconsistent operation. This focuses on the two memory managers used by the growth path. Comprehensive critical-region tracking remains future work.
+
+| Action | File | Scope |
+| --- | --- | --- |
+| Modify | `src/arch/x86/memory/arch.x86.memory.physical.pas` | Track active physical-memory operations to guard against fault-time allocator re-entry. |
+| Modify | `src/arch/x86/memory/arch.x86.memory.virtual.pas` | Commit contiguous pages within an existing stack reservation, roll back failures and track active VMM operations. |
+| Modify | `src/arch/x86/memory/arch.x86.memory.tests.pas` | Verify commitment, guard protection, preservation of existing backing and reclamation. |
+| Modify | `src/proc/proc.mgr.pas` | Attribute stack faults, update committed bounds and support independent-stack termination with the existing fault code. |
+| Modify | `src/arch/x86/fault/arch.x86.fault.stack.pas` | Retry a grown stack fault or terminate the exhausted process through the verified task return. |
+| Modify | `src/app/app.divzero.pas` | Add `fault stack-grow` and enable guarded `fault stack-overflow` using bounded page-by-page stack probes. |
+| Modify | Mirrored unit documentation and this planning document | Document the policies and verification. |
+
+The user-run verification will check successful growth, preservation of the original registers and stack after retry, the reported committed size, StackExhausted termination at the permanent guard and continued shell operation after repeated growth and exhaustion tests.
+
+The approved growth path now commits pages transactionally and preserves the original hardware-saved EIP, EFLAGS, ESP and general-purpose registers through the reconstructed IRET frame. A faulting data store retries as a CPU instruction after the destination is backed. The new stack probe checks this explicitly by storing a nonzero register value and verifying both its contents and the condition flags after each retry. The adjacent memory suite exercises growth across two directory entries, and the fault executable supports bounded growth and exhaustion probes. The user reported successful growth, exhaustion and ordinary fault recovery. The serial log confirms all 2,825 assertions across 44 units passed, along with process termination codes `$1005` for stack exhaustion and `$1003` for an unrelated unmapped-address fault.
+
+### Ash integration
+
+The process-recovery branch was merged into feature/ash with its existing bounded FIFO stdin/stdout/stderr implementation and per-process environments retained. Fault diagnostics now append atomically to either existing FIFO capacity or preallocated linear buffer storage, without allocation or waiting, and notify the existing stream readers. The existing DeferKill flag excludes protected operations from fault termination alongside pending storage transfers. The merged execution test suite covers bounded diagnostic writes and closed/full stream rejection. Verification of the merged build is pending.

@@ -62,6 +62,7 @@ nav:
     - Architecture (x86):
       - CPU: src/arch/x86/arch.x86.cpu.md
       - GDT: src/arch/x86/arch.x86.gdt.md
+      - TSS: src/arch/x86/arch.x86.tss.md
       - IDT: src/arch/x86/arch.x86.idt.md
       - IRQ: src/arch/x86/arch.x86.irq.md
       - ISR: src/arch/x86/arch.x86.isr.md
@@ -73,6 +74,7 @@ nav:
       - System: src/arch/x86/system.md
       - Fault Handlers:
         - Overview: src/arch/x86/fault/arch.x86.fault.md
+        - Exception Stacks: src/arch/x86/fault/arch.x86.fault.stack.md
         - Divide by Zero: src/arch/x86/fault/arch.x86.fault.dbz.md
         - Debug: src/arch/x86/fault/arch.x86.fault.dbge.md
         - NMI: src/arch/x86/fault/arch.x86.fault.nmie.md
@@ -102,6 +104,7 @@ nav:
       - Memory:
         - Physical: src/arch/x86/memory/arch.x86.memory.physical.md
         - Virtual: src/arch/x86/memory/arch.x86.memory.virtual.md
+        - Memory Tests: src/arch/x86/memory/arch.x86.memory.tests.md
       - Processes:
         - Loader: src/arch/x86/proc/arch.x86.proc.loader.md
         - Scheduler: src/arch/x86/proc/arch.x86.proc.sched.md
@@ -118,6 +121,7 @@ nav:
       - Random: src/core/core.rand.md
       - VFS Public API: src/core/core.vfs.api.md
       - Panic: src/core/core.panic.md
+      - Fault Types: src/core/core.fault.md
       - Data Structures:
         - Types: src/core/ds/core.ds.types.md
         - Bloom Filter: src/core/ds/core.ds.bloom.md
@@ -152,6 +156,8 @@ nav:
     - Processes:
       - Types: src/proc/proc.types.md
       - Manager: src/proc/proc.mgr.md
+      - Execution Modes: src/proc/proc.execution.md
+      - Execution Mode Tests: src/proc/proc.execution.tests.md
       - Loader: src/proc/proc.loader.md
       - Process Client: src/proc/proc.client.md
       - Environment: src/proc/proc.env.md
@@ -292,6 +298,7 @@ nav:
       - Network Information: src/app/app.netinfo.md
       - Set Resolution: src/app/app.setres.md
       - Test Commands: src/app/app.testcmd.md
+      - Fault Diagnostics: src/app/app.divzero.md
       - UI Debug: src/app/app.uidebug.md
       - VBE Info: src/app/app.vbeinfo.md
       - Volume Commands: src/app/app.volcmd.md
@@ -351,6 +358,8 @@ nav:
   - Planning:
     - Ash - Asuro Shell: planning/Ash - Asuro Shell.md
     - Architecture: planning/architecture.md
+    - Multi-Architecture Design: planning/architecture-portability.md
+    - Architecture Portability Audit: planning/architecture-portability-audit.md
     - USB: planning/USB.md
     - XHCI: planning/XHCI.md
     - FlatFS: planning/flatfs.md

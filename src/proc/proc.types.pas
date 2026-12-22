@@ -12,11 +12,13 @@ unit proc.types;
 interface
 
 uses
-    io.stdio;
+    io.stdio,
+    proc.execution;
 
 const
-    { 8 KB per-process core.version stack }
-    PROCESS_STACK_SIZE = 8192;
+    { Per-process virtual stack reservation and initial physical backing. }
+    PROCESS_STACK_RESERVE_SIZE = 8 * 1024 * 1024;
+    PROCESS_STACK_SIZE = 16 * 1024;
 
     { Base quantum multiplier: quantum = Priority * BASE_QUANTUM ticks }
     BASE_QUANTUM = 5;
@@ -100,9 +102,11 @@ type
         EntryPoint  : TProcessEntryPoint;
 
         { Context switch state }
-        SavedESP    : uint32;
-        StackBase   : void;
-        StackTop    : uint32;
+        SavedESP            : uint32;
+        SavedExecutionState : TExecutionState;
+        StackLimit          : PtrUInt; { Lowest reserved address, including guard }
+        StackBase           : void;    { Lowest committed address }
+        StackTop            : uint32;
 
         { Scheduling }
         Priority    : uint8;

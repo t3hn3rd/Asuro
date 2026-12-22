@@ -22,8 +22,12 @@ unit arch.x86.isr.mgr;
 interface
 
 uses
-		boot.mgr,
-    arch.x86.isr, arch.x86.idt, arch.x86.isr.types, core.util, arch.x86.util;
+    boot.mgr,
+    arch.x86.isr,
+    arch.x86.idt,
+    arch.x86.isr.types,
+    core.util,
+    arch.x86.util;
 
 type
     TISRHook = procedure();
@@ -35,8 +39,12 @@ procedure registerISR(INT_N : uint8; callback : TISRHook);
 procedure dispatchHooks(INT_N : uint8);
 
 implementation
-uses 
-io.syslog, arch.x86.isr.ioapic;
+uses
+    io.syslog,
+    arch.x86.isr.ioapic,
+    arch.x86.fault,
+    core.fault,
+    proc.execution;
 
 var
     Hooks : TISRHookArray;
@@ -66,25 +74,26 @@ end;
 
 procedure ISR_N(INT_N : uint8);
 var
-    i : uint8;
+    previous : TExecutionState;
+    fault    : TFaultDescriptor;
 
 begin
-
-	// if int_n <> $20 then begin
-	// 	console.writestring('ISR: ');
-	// 	console.writehexpair(Int_N);
-	// 	console.writestringln(' called');
-	// end;
-
-    for i:=0 to MAX_HOOKS do begin
-        if Hooks[INT_N][i] <> nil then Hooks[INT_N][i]();
+    if IsX86Fault(INT_N) then begin
+        EnterFault(INT_N, previous);
+        CaptureX86Fault(INT_N, fault);
+        RecordFault(fault);
+        TryTerminateX86Fault;
+    end else begin
+        EnterExecutionMode(emInterrupt, previous);
     end;
+    dispatchHooks(INT_N);
     { Send EOI to Local APIC (needed for IOAPIC-delivered interrupts).
       Safe no-op when IOAPIC is not present. }
     arch.x86.isr.ioapic.lapic_eoi();
     { Send EOI to 8259 PIC (slave then master) }
     if (INT_N >= 40) then outb($A0, $20);
     outb($20, $20);
+    RestoreExecutionState(previous);
 end;
 
 procedure ISR_0; interrupt;
