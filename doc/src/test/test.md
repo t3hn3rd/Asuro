@@ -29,3 +29,7 @@ The boot runner calls `test.harness.Init` before the suites and `test.harness.Pr
 ```
 
 CI reads the final `tests run` line for the aggregate assertion result. With `--testonly`, the x86 kernel requests power-off after printing both summaries.
+
+The standard test runner invokes the adjacent `proc.execution.tests` suite to verify nested execution states, fault origin and stable fault codes without generating hardware exceptions.
+
+The standard runner also invokes `arch.x86.memory.tests` to exercise the physical frame allocator and both virtual page sizes.

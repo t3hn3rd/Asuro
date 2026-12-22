@@ -14,8 +14,13 @@ The central type is `TProcessContext`, which holds everything the scheduler and 
 
 ## Constants
 
+### PROCESS_STACK_RESERVE_SIZE
+
+`8388608` bytes (8 MiB), including the permanently unmapped bottom guard.
+
 ### PROCESS_STACK_SIZE
-`8192` — Per-process kernel stack size in bytes (8 KiB).
+
+`16384` bytes (16 KiB), the initial committed stack size.
 
 ### BASE_QUANTUM
 `5` — Base quantum multiplier. A process's time slice in timer ticks is `Priority * BASE_QUANTUM`.
@@ -110,6 +115,7 @@ TProcessContext = record
     StdErr      : POutBuf;
     EntryPoint  : TProcessEntryPoint;
     SavedESP    : uint32;
+    StackLimit  : PtrUInt;
     StackBase   : void;
     StackTop    : uint32;
     Priority    : uint8;
@@ -134,8 +140,9 @@ end;
 | `StdIn/StdOut/StdErr` | Per-process I/O buffers; may be shared with a terminal instance |
 | `EntryPoint` | Procedure called when the process is first scheduled |
 | `SavedESP` | Stack pointer saved by the context switch ISR |
-| `StackBase` | Base of the heap-allocated kernel stack |
-| `StackTop` | Top (high address) of the kernel stack |
+| `StackLimit` | Lowest virtual address in the reservation, where the bottom guard begins |
+| `StackBase` | Lowest committed stack address |
+| `StackTop` | Exclusive upper address of the reserved and committed stack |
 | `Priority` | Scheduling priority (1–255); determines quantum length |
 | `Quantum` | Total ticks allocated per time slice (`Priority * BASE_QUANTUM`) |
 | `TicksUsed` | Ticks consumed in the current time slice |
@@ -149,3 +156,5 @@ end;
 ## Notes
 
 `TProcessContext` uses `void` (untyped pointer) for `Resources`, `FDTable`, `MsgData`, and `Local` to avoid circular unit dependencies with `core.ds.lists` and `driver.storage.fdtable`. Callers cast these fields to their concrete types.
+
+`SavedExecutionState` stores the execution mode and active fault snapshot alongside `SavedESP`. Newly created processes start in Scheduled Process mode and the idle continuation starts in System mode.

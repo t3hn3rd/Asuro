@@ -35,6 +35,8 @@ uses
     {$ENDIF}
     core.strings,
     core.strings.helpers,
+    proc.execution.tests,
+    arch.x86.memory.tests,
     app.diskutil,
     driver.bus.usb.types,
     driver.bus.usb.core,
@@ -91,6 +93,8 @@ begin
     { Run unit tests }
     core.strings.UnitTest;
     core.strings.helpers.UnitTest;
+    proc.execution.tests.UnitTest;
+    arch.x86.memory.tests.UnitTest;
     app.diskutil.UnitTest;
     driver.bus.usb.types.UnitTest;
     driver.bus.usb.core.UnitTest;

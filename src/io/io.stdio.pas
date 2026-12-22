@@ -16,7 +16,11 @@ interface
 
 uses
     boot.mgr,
-    memory.heap, core.strings, core.util, arch.x86.util, debug.tracer;
+    memory.heap,
+    core.strings,
+    core.util,
+    arch.x86.util,
+    debug.tracer;
 
 type
     { Output buffer — kalloc'd, growable }
@@ -52,6 +56,7 @@ procedure bufClear(buf: POutBuf);
 procedure bufWriteChar(buf: POutBuf; c: char);
 procedure bufWriteStr(buf: POutBuf; s: pchar);
 procedure bufWriteStrLn(buf: POutBuf; s: pchar);
+function bufTryWriteStrLn(buf : POutBuf; s : PChar) : Boolean;
 procedure bufWriteInt(buf: POutBuf; i: integer);
 procedure bufWriteIntLn(buf: POutBuf; i: integer);
 procedure bufWriteHexPair(buf: POutBuf; b: uint8);
@@ -179,6 +184,31 @@ procedure bufWriteStrLn(buf: POutBuf; s: pchar);
 begin
     bufWriteStr(buf, s);
     bufWriteChar(buf, #10);
+end;
+
+function bufTryWriteStrLn(buf : POutBuf; s : PChar) : Boolean;
+var
+    length : SizeUInt;
+    index  : SizeUInt;
+    offset : SizeUInt;
+
+begin
+    bufTryWriteStrLn := false;
+    if (buf = nil) or (s = nil) then exit;
+    if (buf^.buf = nil) or (buf^.len >= buf^.cap) then exit;
+    length := stringSize(s);
+    if buf^.cap - buf^.len < 2 then exit;
+    if length > buf^.cap - buf^.len - 2 then exit;
+    offset := buf^.len;
+    index := 0;
+    while index < length do begin
+        buf^.buf[offset + index] := s[index];
+        inc(index);
+    end;
+    buf^.buf[offset + length] := #10;
+    buf^.buf[offset + length + 1] := #0;
+    buf^.len := offset + length + 1;
+    bufTryWriteStrLn := true;
 end;
 
 procedure bufWriteNewLine(buf: POutBuf);

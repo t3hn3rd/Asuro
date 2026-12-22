@@ -86,3 +86,7 @@ Iterates through all `MAX_HOOKS` slots for vector `INT_N` and calls each non-nil
 - The internal `ISR_N` procedure dispatches all hooks for a given vector, sends a Local APIC EOI via `arch.x86.isr.ioapic.lapic_eoi`, and then sends an 8259 EOI. For slave PIC interrupts (vectors 40–47), the slave EOI (`$A0`) is sent before the master EOI (`$20`).
 - The context switch ISR (`arch.x86.proc.sched.context_switch_isr`) replaces IDT gate 32 after `init` is called and manages its own EOI, bypassing `ISR_N` for the timer vector.
 - The `interrupt` procedure directive on each ISR stub causes Free Pascal to generate the correct PUSHAD/POPAD frame and IRETD. The EBP register at the start of this frame is saved to `IntReg` so that fault handlers can locate the saved register state.
+
+The common `ISR_N` dispatcher saves and restores execution state. CPU exception vectors enter Fault mode and capture a common fault descriptor before dispatch. Hardware interrupt vectors and NMI enter Interrupt mode. Existing hook dispatch and controller acknowledgement behaviour are preserved.
+
+After capturing the fault descriptor, `ISR_N` offers eligible scheduled-process faults to the termination dispatcher before calling the existing panic hook. An accepted termination transfers to another saved context without returning to the exception frame.

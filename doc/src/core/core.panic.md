@@ -115,3 +115,5 @@ All five diagnostic sections are written to syslog in every panic, regardless of
 3. **Process Info** — name, PID, parent PID, state, and priority of the current process
 4. **System Info** — kernel version, build date, compiler, revision, heap status, process count, uptime
 5. **Call Stack** — frozen tracer output
+
+Panic reports now include the CPU execution mode, captured fault origin, common fault name and defined fault code. Serial output also includes available raw exception vector, error code, fault address and instruction address. The LVGL and framebuffer fallback displays show mode, origin and fault kind alongside scheduled process information. Direct panic calls enter Fault mode and preserve their original execution mode.

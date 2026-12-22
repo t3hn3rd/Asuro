@@ -21,7 +21,14 @@ interface
 
 uses
     boot.mgr,
-    core.util, arch.x86.util, core.panic, io.syslog, debug.tracer, arch.x86.memory.virtual, arch.x86.gdt, arch.x86.idt, arch.x86.isr.types;
+    core.util,
+    arch.x86.util,
+    core.panic,
+    io.syslog,
+    debug.tracer,
+    arch.x86.memory.virtual,
+    arch.x86.idt,
+    arch.x86.isr.types;
 
 const
     { Trap BIOS interrupts and I/O to the monitor. Keep hardware IRQs off. }
@@ -35,12 +42,6 @@ const
     V86_EXIT_INT    = $FF;
     { Size of the ring-0 stack used for V86 arch.x86.fault.gpf handling }
     V86_R0_STACK_SIZE = 4096;
-    { GDT gate index for the TSS descriptor }
-    V86_TSS_GDT_GATE = 5;
-    { TSS segment selector: gate 5 * 8 bytes per descriptor }
-    V86_TSS_SELECTOR = V86_TSS_GDT_GATE * 8;
-    { Minimum x86 TSS size (104 bytes / $68) }
-    V86_TSS_SIZE     = 104;
 
 type
     { Register state for V86 BIOS calls }
@@ -76,6 +77,12 @@ function v86_int(intNo : uint8; var regs : TV86Regs) : boolean;
 
 implementation
 
+uses
+    core.fault,
+    proc.execution,
+    arch.x86.fault,
+    arch.x86.tss;
+
 var
     { Global V86 state }
     V86Active       : boolean = false;
@@ -110,9 +117,6 @@ var
     { Ring-0 stack for V86 exception handling }
     V86Ring0Stack   : array[0..V86_R0_STACK_SIZE - 1] of uint8;
 
-    { Minimal TSS — only ESP0 (offset 4) and SS0 (offset 8) matter.
-      We allocate the full 104-byte minimum so the CPU is happy. }
-    V86TSS          : array[0..V86_TSS_SIZE - 1] of uint8;
     V86TSSPtr       : PUInt32 = nil;
 
 { ========================================================================= }
@@ -539,9 +543,44 @@ end;
 { Naked arch.x86.fault.gpf handler — replaces IDT gate 13                                  }
 { ========================================================================= }
 
-procedure v86_chain_gpf; cdecl;
+procedure v86_chain_gpf(frame : PV86GPFFrame; hardwareFault : uint32); cdecl;
+var
+    previous : TExecutionState;
+    fault    : TFaultDescriptor;
+
 begin
+    EnterFault(13, previous);
+    InitFault(fault, ClassifyX86Fault(13, 0, false), 13);
+    if hardwareFault <> 0 then begin
+        fault.ErrorCode := frame^.ErrorCode;
+        fault.HasErrorCode := true;
+        fault.Instruction := frame^.EIP;
+        fault.HasInstruction := true;
+    end else begin
+        { Software INT 13 pushes EIP directly, with no hardware error code. }
+        fault.Instruction := frame^.ErrorCode;
+        fault.HasInstruction := true;
+    end;
+    RecordFault(fault);
+    if hardwareFault <> 0 then TryTerminateX86Fault;
     core.panic.panic('arch.x86.fault.gpf', 'General Protection Fault.', nil);
+end;
+
+function v86_emulate_fault(gprs : PUInt32; frame : PV86GPFFrame) : uint32; cdecl;
+var
+    previous : TExecutionState;
+    fault    : TFaultDescriptor;
+
+begin
+    EnterFault(13, previous);
+    InitFault(fault, ClassifyX86Fault(13, frame^.ErrorCode, true), 13);
+    fault.ErrorCode := frame^.ErrorCode;
+    fault.HasErrorCode := true;
+    fault.Instruction := PtrUInt((frame^.CS and $FFFF) shl 4) + (frame^.EIP and $FFFF);
+    fault.HasInstruction := true;
+    RecordFault(fault);
+    v86_emulate_fault := v86_emulate(gprs, frame);
+    RestoreExecutionState(previous);
 end;
 
 procedure v86_gpf_isr; assembler; nostackframe;
@@ -565,21 +604,41 @@ asm
         [ESP+0]  Error Code
     }
 
-    { Check if this came from V86 mode: EFLAGS.VM is at [ESP+12] }
+    { The hardware #GP error code is a 16-bit selector error. The legacy
+      kernel software INT 13 instead pushes its higher-half return EIP. }
+    cmp dword ptr [esp], $FFFF
+    ja @software_gpf
+
+    { Only a hardware exception frame has EFLAGS.VM at [ESP+12]. }
     test dword ptr [esp + 12], $20000
     jnz @v86_handle
 
     { -------------------------------------------------------------------- }
-    { Non-V86 arch.x86.fault.gpf: set up core.version segments, BSOD and halt                  }
+    { Non-V86 hardware fault: report it or terminate the offending process. }
     { -------------------------------------------------------------------- }
     pushad
+    mov ebx, 1
+    jmp @gpf_chain
+
+@software_gpf:
+    pushad
+    xor ebx, ebx
+
+@gpf_chain:
     mov ax, $10
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
+    lea eax, [esp + 32]
+    push ebx
+    push eax
     call v86_chain_gpf
-    { v86_chain_gpf never returns (BSOD + halt) }
+    { The handoff or panic normally never returns. }
+    cli
+@gpf_halt:
+    hlt
+    jmp @gpf_halt
 
 @v86_handle:
     { -------------------------------------------------------------------- }
@@ -602,7 +661,7 @@ asm
     { Push args for cdecl call: right-to-left (arg2 first, then arg1) }
     push ebx                { arg2: PV86GPFFrame }
     push eax                { arg1: PUInt32 (GPR array) }
-    call v86_emulate
+    call v86_emulate_fault
     add esp, 8              { caller cleans up 2 args (cdecl) }
 
     { EAX = 0: continue V86, EAX = 1: exit V86 }
@@ -664,8 +723,8 @@ begin
     V86RegsPtr := @regs;
 
     { Save current TSS ESP0 and point it to our dedicated ring-0 stack }
-    V86OldESP0 := PUInt32(uint32(@V86TSS) + 4)^;
-    PUInt32(uint32(@V86TSS) + 4)^ := uint32(@V86Ring0Stack) + V86_R0_STACK_SIZE;
+    V86OldESP0 := PrimaryTSS.ESP0;
+    PrimaryTSS.ESP0 := uint32(@V86Ring0Stack) + V86_R0_STACK_SIZE;
 
     { Write thunk code into physical memory at 0x7C00 }
     setup_thunk(intNo);
@@ -756,26 +815,13 @@ end;
 { ========================================================================= }
 
 procedure init;
-var
-    tss_base : uint32;
 begin
     push_trace('arch.x86.v86.init');
     io.syslog.logln('V86', 'INIT BEGIN.');
 
-    { Set up a minimal TSS so the CPU can find ESP0 on V86 ring 3→0 traps }
-    memset(uint32(@V86TSS[0]), 0, V86_TSS_SIZE);
-    tss_base := uint32(@V86TSS[0]);
-    V86TSSPtr := PUInt32(tss_base);
-    { SS0 at offset 8 = core.version data segment $10 }
-    PUInt16(tss_base + 8)^ := $10;
-    { Install TSS descriptor in GDT gate 5 (access $89 = present, DPL 0, TSS available) }
-    arch.x86.gdt.set_gate(V86_TSS_GDT_GATE, tss_base, V86_TSS_SIZE - 1, $89, $00);
-    arch.x86.gdt.reload;
-    { Load the task register }
-    asm
-        mov ax, V86_TSS_SELECTOR
-        ltr ax
-    end;
+    { The primary TSS is shared with hardware exception task gates. }
+    arch.x86.tss.init_primary;
+    V86TSSPtr := PUInt32(@PrimaryTSS);
 
     { Identity-map the first 4MB at virtual 0x00000000 with User bit.
       This allows V86 code to access the IVT, BDA, driver.video ROM, and

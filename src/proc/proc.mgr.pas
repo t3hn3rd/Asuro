@@ -32,6 +32,7 @@ uses
     driver.storage.fdtable,
     core.ds.lists,
     memory.heap,
+    proc.execution,
     proc.types,
     core.rand,
     io.stdio,
@@ -40,6 +41,13 @@ uses
     debug.tracer,
     core.util,
     arch.x86.util;
+
+type
+    TStackGrowthResult = (
+        sgNotStack,
+        sgGrown,
+        sgExhausted
+    );
 
 { Core API }
 function  create(name : pchar;
@@ -63,6 +71,9 @@ procedure proc_sleep_ms(ms : uint32);
 procedure proc_await;
 procedure proc_suspend;
 procedure proc_exit(exitCode : uint32);
+function markCurrentFault(stackPointer : PtrUInt) : Boolean;
+function markCurrentFaultOnExceptionStack(stackPointer : PtrUInt) : Boolean;
+function growCurrentStack(stackPointer : PtrUInt) : TStackGrowthResult;
 
 { Resource binding }
 procedure bindResource(ctx : PProcessContext; kind : TResourceKind; handle : void; cleanup : TResourceCleanup);
@@ -76,6 +87,7 @@ function  getProcessByIndex(idx : uint32) : PProcessContext;
 
 { Scheduler - called from context switch ISR }
 function  scheduler_pick_next : PProcessContext;
+function  scheduler_pick_runnable : PProcessContext;
 
 { Reap dead processes - called from scheduler }
 procedure reapFinished;
@@ -103,6 +115,15 @@ var
 
 implementation
 
+uses
+    core.fault,
+    arch.x86.memory.virtual,
+    arch.x86.memory.physical;
+
+const
+    FAULT_STACK_HEADROOM = 1024;
+    STACK_GROWTH_INCREMENT = 64 * 1024;
+
 { ---- Internal helpers ---- }
 
 procedure copyName(dest : pchar; src : pchar; maxLen : uint32);
@@ -117,13 +138,26 @@ begin
     dest[i] := #0;
 end;
 
+{ Called only for an unpublished process or an inactive, reapable process. }
+procedure releaseProcessStack(ctx : PProcessContext);
+begin
+    if ctx^.StackLimit = 0 then
+        exit;
+    if not arch.x86.memory.virtual.free_stack(ctx^.StackLimit, ctx^.StackTop) then begin
+        GPF;
+        exit;
+    end;
+    ctx^.StackLimit := 0;
+    ctx^.StackBase := nil;
+    ctx^.StackTop := 0;
+end;
+
 { Only for unpublished contexts: release each successfully acquired allocation. }
 procedure failProcessCreation(ctx : PProcessContext; message : pchar);
 begin
     io.syslog.logln('PROCMGR', message);
     if ctx <> nil then begin
-        if ctx^.StackBase <> nil then
-            kfree(ctx^.StackBase);
+        releaseProcessStack(ctx);
         if ctx^.Cwd <> nil then
             kfree(void(ctx^.Cwd));
         if ctx^.FDTable <> nil then
@@ -164,11 +198,13 @@ function createInternal(path, name : pchar;
                 localData : void; priority : uint8;
                 runnable, singleInstance : Boolean) : PProcessContext;
 var
-    ctx      : PProcessContext;
-    slotPtr  : ^uint32;
-    stack    : void;
-    sp       : uint32;
-    prio     : uint8;
+    ctx        : PProcessContext;
+    slotPtr    : ^uint32;
+    stackLimit : PtrUInt;
+    stackBase  : PtrUInt;
+    stackTop   : PtrUInt;
+    sp         : uint32;
+    prio       : uint8;
 begin
     push_trace('proc.mgr.create');
     createInternal := nil;
@@ -182,6 +218,7 @@ begin
         exit;
     end;
     memset(uint32(ctx), 0, SizeOf(TProcessContext));
+    InitExecutionState(ctx^.SavedExecutionState, emScheduledProcess);
     if path <> nil then begin
         ctx^.ExecutablePath := stringCopy(path);
         if ctx^.ExecutablePath = nil then begin
@@ -237,14 +274,14 @@ begin
         exit;
     end;
 
-    { Allocate per-process core.version stack }
-    stack := kalloc(PROCESS_STACK_SIZE);
-    if stack = nil then begin
+    { Reserve virtual stack space and commit its initial backing. }
+    if not arch.x86.memory.virtual.new_stack(PROCESS_STACK_RESERVE_SIZE, PROCESS_STACK_SIZE, stackLimit, stackBase, stackTop) then begin
         failProcessCreation(ctx, 'Failed to allocate process stack.');
         exit;
     end;
-    ctx^.StackBase := stack;
-    ctx^.StackTop := uint32(stack) + PROCESS_STACK_SIZE;
+    ctx^.StackLimit := stackLimit;
+    ctx^.StackBase := void(stackBase);
+    ctx^.StackTop := stackTop;
 
     { Build fake interrupt frame on the stack so the first context switch
       IRET's into process_trampoline.
@@ -433,7 +470,7 @@ begin
     if pid = 0 then exit;  { Cannot kill idle }
     asm pushf; cli end;
     ctx := findByID(pid);
-    if ctx <> nil then begin
+    if (ctx <> nil) and not (ctx^.State in [psFinished, psError]) then begin
         ctx^.PendingMsg := smKill;
         { A device callback can still own pointers into this process's stack. }
         if ctx^.PendingStorageTransfers = 0 then ctx^.State := psFinished;
@@ -509,6 +546,127 @@ begin
             end;
         end;
     end;
+end;
+
+function growCurrentStack(stackPointer : PtrUInt) : TStackGrowthResult;
+var
+    execution   : TExecutionState;
+    ctx         : PProcessContext;
+    address     : PtrUInt;
+    base        : PtrUInt;
+    usableLimit : PtrUInt;
+    required    : PtrUInt;
+    target      : PtrUInt;
+
+begin
+    growCurrentStack := sgNotStack;
+    if pmm_operation_active or vmm_operation_active then exit;
+    GetExecutionState(execution);
+    if (execution.Mode <> emFault) or (execution.FaultOrigin <> emScheduledProcess) then exit;
+    if execution.Fault.Kind <> fkUnmappedAddress then exit;
+    if not execution.Fault.HasAddress or not execution.Fault.HasErrorCode then exit;
+    { Only a non-present supervisor data read or write may grow a stack. }
+    if (execution.Fault.ErrorCode and not uint32($2)) <> 0 then exit;
+    ctx := CurrentProcess;
+    if (ctx = nil) or (ctx = IdleProcess) then exit;
+    if (ctx^.State <> psRunning) or (ctx^.StackLimit = 0) or (ctx^.StackBase = nil) then exit;
+    base := PtrUInt(ctx^.StackBase);
+    address := execution.Fault.Address;
+    if (stackPointer < ctx^.StackLimit) or (stackPointer >= ctx^.StackTop) then exit;
+    if (address < ctx^.StackLimit) or (address >= base) then exit;
+    { PUSH/CALL and interrupt-frame delivery can access below saved ESP.
+      Large local allocations can place ESP below the fault address. }
+    if address < stackPointer then
+        if stackPointer - address > SMALL_PAGE_SIZE then exit;
+
+    usableLimit := ctx^.StackLimit + SMALL_PAGE_SIZE;
+    growCurrentStack := sgExhausted;
+    if (address < usableLimit) or (stackPointer < usableLimit + FAULT_STACK_HEADROOM) then exit;
+    required := stackPointer - FAULT_STACK_HEADROOM;
+    if address < required then
+        required := address;
+    required := required and not PtrUInt(SMALL_PAGE_SIZE - 1);
+
+    target := usableLimit;
+    if base - usableLimit > STACK_GROWTH_INCREMENT then
+        target := base - STACK_GROWTH_INCREMENT;
+    if required < target then
+        target := required;
+    if not arch.x86.memory.virtual.grow_stack(ctx^.StackLimit, base, ctx^.StackTop, target) then exit;
+    ctx^.StackBase := void(target);
+    growCurrentStack := sgGrown;
+end;
+
+function markCurrentFaultInternal(stackPointer : PtrUInt; independentStack : Boolean) : Boolean;
+var
+    execution : TExecutionState;
+    ctx       : PProcessContext;
+    stackBase : PtrUInt;
+    message   : PChar;
+    written   : Boolean;
+
+begin
+    markCurrentFaultInternal := false;
+    if pmm_operation_active or vmm_operation_active then exit;
+    GetExecutionState(execution);
+    if (execution.Mode <> emFault) or (execution.FaultOrigin <> emScheduledProcess) then exit;
+    case execution.Fault.Kind of
+        fkDivisionError, fkInvalidInstruction, fkUnmappedAddress, fkMemoryPermission,
+        fkMisalignedAccess, fkBoundsViolation, fkProtectionViolation, fkNumericError,
+        fkControlFlowViolation: message := FaultMessage(execution.Fault.Kind);
+        fkStackExhausted: begin
+            if not independentStack then exit;
+            message := FaultMessage(execution.Fault.Kind);
+        end;
+    else
+        exit;
+    end;
+    if (execution.Fault.Kind = fkProtectionViolation) and not execution.Fault.HasErrorCode then exit;
+    ctx := CurrentProcess;
+    if (ctx = nil) or (IdleProcess = nil) or (Processes = nil) then exit;
+    if (ctx = IdleProcess) or (ctx^.ProcessID = 0) or (ctx^.State <> psRunning) then exit;
+    if (IdleProcess^.SavedESP = 0) or (ctx^.PendingStorageTransfers <> 0) then exit;
+    if ctx^.StackBase = nil then exit;
+    stackBase := PtrUInt(ctx^.StackBase);
+    if stackPointer >= ctx^.StackTop then exit;
+    if execution.Fault.Kind = fkStackExhausted then begin
+        if (ctx^.StackLimit = 0) or (stackPointer < ctx^.StackLimit) then exit;
+    end else begin
+        if stackPointer < stackBase then exit;
+        if not independentStack and (stackPointer - stackBase < FAULT_STACK_HEADROOM) then exit;
+    end;
+
+    written := bufTryWriteStrLn(ctx^.StdErr, message);
+    ctx^.ExitCode := FaultExitCode(execution.Fault.Kind);
+    ctx^.State := psError;
+
+    io.syslog.log('PROCFAULT', 'Terminating ');
+    io.syslog.writestring(@ctx^.Name[0]);
+    io.syslog.writestring(' PID=');
+    io.syslog.writehex(ctx^.ProcessID);
+    io.syslog.writestring(' code=');
+    io.syslog.writehexln(ctx^.ExitCode);
+    io.syslog.logln('PROCFAULT', message);
+    if execution.Fault.HasAddress then begin
+        io.syslog.log('PROCFAULT', 'Address=');
+        io.syslog.writehexln(execution.Fault.Address);
+    end;
+    if execution.Fault.HasInstruction then begin
+        io.syslog.log('PROCFAULT', 'Instruction=');
+        io.syslog.writehexln(execution.Fault.Instruction);
+    end;
+    if not written then io.syslog.logln('PROCFAULT', 'Process stderr did not accept the diagnostic.');
+    markCurrentFaultInternal := true;
+end;
+
+function markCurrentFault(stackPointer : PtrUInt) : Boolean;
+begin
+    markCurrentFault := markCurrentFaultInternal(stackPointer, false);
+end;
+
+function markCurrentFaultOnExceptionStack(stackPointer : PtrUInt) : Boolean;
+begin
+    markCurrentFaultOnExceptionStack := markCurrentFaultInternal(stackPointer, true);
 end;
 
 { ---- Resource binding ---- }
@@ -651,8 +809,7 @@ begin
             if ctx^.ExecutablePath <> nil then
                 kfree(void(ctx^.ExecutablePath));
             { Free stack }
-            if ctx^.StackBase <> nil then
-                kfree(ctx^.StackBase);
+            releaseProcessStack(ctx);
             { Remove from table }
             DL_Delete(Processes, uint32(i));
             { Free context }
@@ -664,18 +821,10 @@ end;
 { ---- Scheduler ---- }
 
 function scheduler_pick_next : PProcessContext;
-var
-    count   : uint32;
-    i       : uint32;
-    idx     : uint32;
-    slotPtr : ^uint32;
-    ctx     : PProcessContext;
 begin
     inc(CurrentProcess^.CpuTicks);
     { Reap dead processes first }
     reapFinished;
-
-    count := DL_Size(Processes);
 
     { Check if current process still has quantum left }
     if CurrentProcess^.State = psRunning then begin
@@ -688,6 +837,20 @@ begin
         CurrentProcess^.State := psReady;
         CurrentProcess^.TicksUsed := 0;
     end;
+
+    scheduler_pick_next := scheduler_pick_runnable;
+end;
+
+function scheduler_pick_runnable : PProcessContext;
+var
+    count   : uint32;
+    i       : uint32;
+    idx     : uint32;
+    slotPtr : ^uint32;
+    ctx     : PProcessContext;
+
+begin
+    count := DL_Size(Processes);
 
     { Round-robin: scan from SchedulerIndex, skipping idle }
     if SchedulerIndex >= count then
@@ -703,7 +866,7 @@ begin
             ctx^.State := psRunning;
             ctx^.TicksUsed := 0;
             SchedulerIndex := (idx + 1) mod count;
-            scheduler_pick_next := ctx;
+            scheduler_pick_runnable := ctx;
             exit;
         end;
     end;
@@ -711,7 +874,7 @@ begin
     { No runnable process found — fall back to idle }
     IdleProcess^.State := psRunning;
     IdleProcess^.TicksUsed := 0;
-    scheduler_pick_next := IdleProcess;
+    scheduler_pick_runnable := IdleProcess;
 end;
 
 { ---- Terminal commands ---- }
@@ -847,6 +1010,7 @@ begin
     { Create idle process — PID 0, unkillable, uses core.version main stack }
     IdleProcess := PProcessContext(kalloc(SizeOf(TProcessContext)));
     memset(uint32(IdleProcess), 0, SizeOf(TProcessContext));
+    InitExecutionState(IdleProcess^.SavedExecutionState, emSystem);
     IdleProcess^.ProcessID := 0;
     copyName(@IdleProcess^.Name[0], 'Idle', 32);
     IdleProcess^.State := psRunning;

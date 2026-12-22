@@ -1,12 +1,22 @@
 # arch.x86.memory.virtual
 
-Virtual memory manager using 4 MiB page directory entries (PSE).
+Virtual memory manager supporting 4 MiB PSE mappings and 4 KiB page-table mappings.
 
 ## Overview
 
-This unit manages the kernel's virtual address space using the x86 Page Size Extension (PSE) feature, where each page directory entry (PDE) maps a 4 MiB region directly to a physical 4 MiB block. The page directory contains 1024 entries, giving a 4 GiB virtual address space. The kernel occupies the upper 1 GiB (page directory indices 768–1023, virtual addresses `$C0000000`–`$FFFFFFFF`).
+This unit manages the kernel's virtual address space using the x86 Page Size Extension (PSE) feature, where a page directory entry (PDE) either maps a 4 MiB physical block directly or references a table of 1,024 independently mapped 4 KiB pages. The page directory contains 1024 entries, giving a 4 GiB virtual address space. The kernel occupies the upper 1 GiB (page directory indices 768–1023, virtual addresses `$C0000000`–`$FFFFFFFF`).
 
 During `init`, the current page directory loaded by the bootloader is adopted as the kernel page directory, and the first four kernel pages are mapped to physical blocks 0–3. New pages are allocated on demand by obtaining a physical block from `arch.x86.memory.physical` and mapping it. TLB invalidation is performed via CR3 reload or `INVLPG` as appropriate.
+
+The final directory entry (1023) recursively references the active page directory, reserving `$FFC00000-$FFFFFFFF` for paging structures. The directory itself is accessible at `$FFFFF000`, and a 4 KiB page table at directory index N can be accessed at `$FFC00000 + N * 4096`. Only present PDEs with PageSize clear may be accessed as page tables. The recursive window is supervisor-only.
+
+| Virtual address range | Purpose |
+| --- | --- |
+| `$00000000-$BFFFFFFF` | Lower address space |
+| `$C0000000-$FFBFFFFF` | Higher-half kernel mappings |
+| `$FFC00000-$FFFFFFFF` | Recursive paging window |
+
+Small-page allocation creates a page table only when required and zeroes both newly allocated tables and mapped data. The VMM records ownership using a software-available directory bit, removes empty owned tables, and invalidates affected virtual addresses before returning frames to the PMM. It rejects collisions between page sizes and excludes the recursive window from public mapping operations. Existing device mappings and kernel heap allocations continue to use large pages.
 
 ## Dependencies
 
@@ -101,7 +111,7 @@ Allocates a new physical block and maps it to page directory entry `page_number`
 function page_mappable(page_number : uint16) : boolean;
 ```
 
-Returns `true` if `page_number` is neither present nor reserved in the current page directory.
+Returns `true` if `page_number` is neither present nor reserved in the current page directory. Stack reservations and the recursive window are excluded.
 
 ### map_page
 
@@ -141,7 +151,7 @@ Convenience wrapper. Derives the page directory index from `address` (top 10 bit
 procedure free_page(page_number : uint16);
 ```
 
-Clears the page directory entry at `page_number`, invalidates the corresponding TLB entry via `INVLPG`, and returns the physical block to the PMM. Triggers `GPF` if the page is not currently present.
+Clears a large-page directory entry, invalidates its TLB translation and returns the physical block to the PMM. Triggers `GPF` for an absent entry. Requests targeting a page table or the recursive window are rejected.
 
 ### free_page_at_address
 
@@ -165,7 +175,7 @@ Allocates a new blank page directory from the kernel heap and returns its virtua
 function new_kernel_mapped_page_directory : uint32;
 ```
 
-Allocates a new page directory and copies all kernel-space PDE entries (indices `KERNEL_PAGE_NUMBER`–1023) from `KERNEL_PAGE_DIRECTORY`. Returns the virtual address of the new directory. Used to create per-process address spaces that share the kernel mapping.
+Allocates a new page directory and copies kernel-space PDE entries (indices `KERNEL_PAGE_NUMBER` through 1022) from `KERNEL_PAGE_DIRECTORY`. Returns its virtual address. Entry 1023 is left empty because each future independent address space must install its own recursive mapping. Separate active address spaces and shared small-table lifetime management are deferred.
 
 ### vtop
 
@@ -173,10 +183,68 @@ Allocates a new page directory and copies all kernel-space PDE entries (indices 
 function vtop(address : uint32) : uint32;
 ```
 
-Translates a virtual address to its physical address using the kernel page directory. Extracts the PDE index from the top 10 bits of `address`, reads the physical block base from that entry, and adds the low 22-bit offset.
+Translates an existing 4 MiB or 4 KiB mapping to its physical address. Returns zero if the address is unmapped or belongs to the reserved recursive window. Use `try_vtop` when physical address zero must be distinguished from failure.
+
+### new_small_page
+
+```pascal
+function new_small_page(address : uint32) : boolean;
+```
+
+Allocates a zeroed 4 KiB page at an aligned virtual address. Returns false on conflicting, reserved or unaligned addresses or allocation failure. The backing frame is returned to the PMM if allocation of a required page table fails.
+
+### free_small_page
+
+```pascal
+function free_small_page(address : uint32) : boolean;
+```
+
+Releases an owned small-page mapping and its physical frame. An empty owned page table is also reclaimed. Invalid requests return false.
+
+### try_vtop
+
+```pascal
+function try_vtop(address : uint32; var physical : uint32) : boolean;
+```
+
+Returns whether an ordinary virtual address is currently mapped and writes its physical address including the page offset. Supports both page sizes.
+
+### new_stack
+
+```pascal
+function new_stack(reserveSize : SizeUInt; initialSize : SizeUInt; var limit, base, top : PtrUInt) : boolean;
+```
+
+Reserves contiguous higher-half virtual directory regions by scanning downward from `STACK_RESERVATION_CEILING` (`$E0000000`). The ceiling excludes the high device mapping region, including the IOAPIC and LAPIC, which may be identity-mapped after early process creation. The reservation size must be a multiple of 4 MiB, and initial backing must be a positive multiple of 4 KiB leaving at least one unmapped guard page at the bottom. On success, `limit` is the reservation start, `base` the lowest committed address and `top` the exclusive end. Failed allocation rolls back physical frames, page tables and the entire reservation, and clears the output addresses.
+
+Software-available directory bits identify the start and continuation of a stack reservation. Ordinary large and small mapping operations reject these ranges, including unbacked directory entries. The reservation marker survives creation and reclamation of a page table until the whole reservation is released.
+
+### free_stack
+
+```pascal
+function free_stack(limit, top : PtrUInt) : boolean;
+```
+
+Releases an entire stack reservation, including committed pages and page tables. The exact original reservation boundaries are required. Partial, duplicate or invalid releases return false. The caller must ensure execution and asynchronous resource access using the stack have ended before release.
+
+### grow_stack
+
+```pascal
+function grow_stack(limit, base, top, target : PtrUInt) : boolean;
+```
+
+Commits a contiguous downward extension from the current committed lower boundary `base` to the aligned address `target` in the reservation identified by `limit` and `top`. The permanent bottom guard is excluded, and existing pages are preserved. Every new page is zeroed. If commitment fails, only the pages acquired by the attempt are released. The caller updates its committed boundary after success.
+
+### vmm_operation_active
+
+```pascal
+function vmm_operation_active : boolean;
+```
+
+Reports whether the current CPU is within a protected VMM operation. Fault recovery uses this check to retain the panic path if a fault interrupted memory-manager activity.
 
 ## Notes
 
-- This VMM uses 4 MiB PSE pages exclusively. There is no second-level page table; each PDE maps a full 4 MiB region.
-- The `Address` field in `TPageDirEntry` stores the block index shifted left by 10 (to align with the 4 MiB block address format in the PDE). `vtop` accounts for this by shifting right by 12 to recover the physical base.
+- PageSize distinguishes direct large-page mappings from second-level page tables. The current implementation operates on the active shared kernel address space.
+- For 4 MiB mappings the `Address` field stores the block index shifted left by 10. For 4 KiB mappings it stores the physical page-table frame address shifted right by 12.
 - `KERNEL_PAGE_NUMBER` is `KERNEL_VIRTUAL_BASE shr 22 = 768`, meaning the first 3 GiB of virtual space is available for user/process mappings.
