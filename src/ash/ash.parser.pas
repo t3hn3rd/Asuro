@@ -210,6 +210,25 @@ begin
     ScanVariableReference := true;
 end;
 
+function ScanStaticReference(var lexer : TAshLexer; var token : TAshToken) : Boolean;
+var
+    member : TAshToken;
+    start  : uint32;
+
+begin
+    member := NextToken(lexer);
+    if member.Kind <> atWord then exit(false);
+    member := NextToken(lexer);
+    if member.Kind <> atCloseBracket then exit(false);
+    if (lexer.Offset + 1 >= lexer.Length) or (lexer.Source[lexer.Offset] <> ':') or (lexer.Source[lexer.Offset + 1] <> ':') then exit(false);
+    inc(lexer.Offset, 2);
+    start := lexer.Offset;
+    while (lexer.Offset < lexer.Length) and (lexer.Source[lexer.Offset] in ['a'..'z', 'A'..'Z', '0'..'9', '_']) do inc(lexer.Offset);
+    if lexer.Offset = start then exit(false);
+    token.Length := lexer.Offset - token.Offset;
+    ScanStaticReference := true;
+end;
+
 function ReadBlock(var lexer : TAshLexer; opening : TAshToken; var offset, length : uint32) : Boolean;
 var
     token : TAshToken;
@@ -240,6 +259,7 @@ var
     length     : uint32;
     opening    : TAshToken;
     expression : Boolean;
+    index      : uint32;
 
 begin
     item := nil;
@@ -272,6 +292,17 @@ begin
     item^.IsDecimal := (token.Kind = atWord) and DecimalLiteral(@lexer.Source[token.Offset], token.Length);
     item^.IsScriptBlock := token.Kind = atOpenBrace;
     item^.IsExpression := expression;
+    item^.IsSplat := (token.Kind = atWord) and not expression and (token.Length > 1) and (lexer.Source[token.Offset] = '@');
+    if item^.IsSplat then begin
+        index := 1;
+        while index < token.Length do begin
+            if not (lexer.Source[token.Offset + index] in ['a'..'z', 'A'..'Z', '0'..'9', '_', ':']) then begin
+                item^.IsSplat := false;
+                break;
+            end;
+            inc(index);
+        end;
+    end;
     item^.NamedToken := (token.Kind = atWord) and not item^.IsInteger and not item^.IsDecimal and (lexer.Source[token.Offset] = '-') and (token.Length > 1);
     item^.CommaSeparated := false;
     item^.Binding := nil;
@@ -285,6 +316,7 @@ begin
         item := nil;
         exit(apOutOfMemory);
     end;
+    if item^.IsSplat then item^.Value[0] := '$';
     if token.Kind = atDoubleQuoted then begin
         item^.Expandable := CopySpan(arena, @lexer.Source[token.Offset + 1], token.Length - 2);
         if item^.Expandable = nil then begin
@@ -330,6 +362,10 @@ begin
     if not IsArgument(token.Kind) and not (token.Kind in [atVariable, atOpenParen, atDollar]) then exit(apError);
     status := ParseArgument(arena, lexer, token, item);
     if status <> apCommand then exit(status);
+    if item^.IsSplat then begin
+        FreeArguments(arena, item);
+        exit(apError);
+    end;
     case kind of
         atInputRedirect: redirects.Input := item;
         atRedirect, atAppend: begin
@@ -412,7 +448,7 @@ var
     first     : TAshToken;
 
 begin
-    ExpressionStart := (token.Kind in [atVariable, atSingleQuoted, atDoubleQuoted, atOpenParen, atOpenBracket]) or IsIntegerLiteral(lexer.Source, token) or
+    ExpressionStart := (token.Kind in [atVariable, atSingleQuoted, atDoubleQuoted, atOpenParen, atOpenBracket, atOpenBrace]) or IsIntegerLiteral(lexer.Source, token) or
         ((token.Kind = atWord) and DecimalLiteral(@lexer.Source[token.Offset], token.Length)) or
         RangeSeparator(lexer.Source, token, offset) or
         ((token.Kind = atDollar) and (lexer.Offset < lexer.Length) and (lexer.Source[lexer.Offset] = '(')) or
@@ -474,10 +510,10 @@ begin
         if name = nil then exit(apOutOfMemory);
         exit(apExpression);
     end;
-    if token.Kind = atVariable then begin
-        lookahead := lexer;
-        reference := token;
-        if not ScanVariableReference(lookahead, reference) then exit(apError);
+    lookahead := lexer;
+    reference := token;
+    if (token.Kind = atVariable) or ((token.Kind = atOpenBracket) and ScanStaticReference(lookahead, reference)) then begin
+        if (token.Kind = atVariable) and not ScanVariableReference(lookahead, reference) then exit(apError);
         next := NextToken(lookahead);
         if (next.Kind = atWord) and (next.Length = 2) and
            ((StartsWithName(@lexer.Source[next.Offset], '++', 2)) or StartsWithName(@lexer.Source[next.Offset], '--', 2)) then begin
@@ -771,6 +807,7 @@ var
     token : TAshToken;
     name  : PChar;
     valid : Boolean;
+    builtin : TAshParameterType;
 
 begin
     ApplyParameterAttributes := false;
@@ -786,6 +823,14 @@ begin
             if SameName(name, 'Parameter') then valid := NamedAttribute(arena, lexer, command, parameter)
             else valid := ListAttribute(arena, lexer, parameter, name);
         end else begin
+            if (parameter^.ValueType = aptNamed) and not ParseParameterType(name, builtin) then begin
+                ArenaFree(arena, parameter^.NamedType);
+                parameter^.NamedType := CopySpan(arena, name, TextLength(name));
+                if parameter^.NamedType = nil then begin
+                    ArenaFree(arena, name);
+                    exit;
+                end;
+            end;
             if token.Kind = atOpenBracket then begin
                 parameter^.IsArray := true;
                 if parameter^.Kind <> apkRemaining then parameter^.Kind := apkList;
@@ -851,18 +896,17 @@ begin
                 token := HeaderToken(lexer);
                 continue;
             end;
-            valid := true;
-            if SameName(typeName, 'string') then valueType := aptString
-            else if SameName(typeName, 'int') or SameName(typeName, 'int32') then valueType := aptInt32
-            else if SameName(typeName, 'long') or SameName(typeName, 'int64') then valueType := aptInt64
-            else if SameName(typeName, 'decimal') or SameName(typeName, 'double') or SameName(typeName, 'float') or SameName(typeName, 'single') then valueType := aptDecimal
-            else if SameName(typeName, 'bool') or SameName(typeName, 'boolean') then valueType := aptBoolean
-            else if SameName(typeName, 'hashtable') then valueType := aptHashtable
-            else if SameName(typeName, 'PSCustomObject') then valueType := aptPSCustomObject
-            else if SameName(typeName, 'switch') then begin
+            if SameName(typeName, 'switch') then begin
+                valid := true;
                 valueType := aptBoolean;
                 kind := apkSwitch;
-            end else if not SameName(typeName, 'object') then valid := false;
+            end else begin
+                valid := ParseParameterType(typeName, valueType);
+                if not valid then begin
+                    valueType := aptNamed;
+                    valid := true;
+                end;
+            end;
             ArenaFree(arena, typeName);
             if not valid then exit;
             if token.Kind = atOpenBracket then begin

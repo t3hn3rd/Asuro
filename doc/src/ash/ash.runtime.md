@@ -1,5 +1,11 @@
 # ash.runtime
 
+The expression runtime routes portable `System.IO` constructors, member methods and properties through `ash.streams`. It preserves stream values across assignments and named parameter binding and supports setting the stream position through property assignment.
+
+Control-flow conditions use the existing statement-capture mechanism when the condition contains a command invocation or pipeline. For example, `if (Test-Path /cfg)` evaluates the command output as a Boolean condition.
+
+Interactive module completion maintains a session-owned catalogue of discoverable export names grouped by module. `RefreshModuleCompletion` uses the existing static discovery and default prefix rules. Changing `$env:ASModulePath` invalidates the cache, and closing the session releases it. Module auto-import still resolves the current module files on demand.
+
 Maintains interpreter session state, dispatches commands via the module registry, evaluates script function bodies and routes output and errors through the host callbacks. Script calls have a depth limit of 16.
 
 Alias dispatch resolves target command names through the registry and passes the original argument list to the resolved command. Alias resolution is limited to 32 hops to prevent cyclic aliases from hanging the interpreter.
@@ -51,3 +57,19 @@ Invocation frames also retain ShouldProcess capability, confirmation impact, com
 The expression evaluator uses portable decimal arithmetic for fractional values and shared value methods for text and collections. Regex operators update the scoped Matches automatic variable on successful scalar matches, filter collections and support replacement and splitting. Switch accepts Regex mode. Containment, join, case-sensitive comparisons, bitwise operators and repeated strings and arrays use the existing typed expression evaluator.
 
 Arithmetic expressions accept adjacent operators with the same precedence as spaced operators. Signed operands, exponent literals and parenthesised expressions use the same typed arithmetic operations.
+
+Splatting resolves the original variable in the caller scope. Hashtable members become named parameters using the command's existing parameter metadata, and an explicit named parameter overrides the matching splatted entry. Arrays, byte arrays and scalar values produce positional arguments retaining their types. Native executables accept positional splats through the existing argument packer. Temporary expanded arguments are released after binding or packing. Named splats targeting native cmdlets treat false ordinary switches as absent, and native executables require positional splats.
+
+Each scoped variable owns a reference-counted storage value. `[ref]$variable` retains the storage of the resolved variable, and `.Value` reads and updates its contents. Scope release and variable removal release only their own storage reference. Reference casts of literal values use independent storage, and `[System.Management.Automation.PSReference]` creates an independent holder. Reference-typed function parameters accept reference values, and cyclic assignments are rejected.
+
+Class and enum declarations publish metadata to the session's type registry. Class construction initializes base and derived instance fields and invokes the selected constructors, with static fields and static constructors initialized once on first use. Instance methods execute in a scoped frame containing `$this` and typed arguments. Explicit returns are captured and converted to the declared return type. Static member access, class casts and enum casts use the existing expression evaluator. Class property assignments validate and convert values according to the declared property type. Module removal deactivates type lookup while retaining metadata for existing objects. Advanced overload resolution, parse-time `using module`, attribute support and interface inheritance remain compatibility work.
+
+Script modules own aliases, private variables and independent export selections. Imported variables retain the same reference-counted storage as the module variable and shadow earlier bindings in the session. Removal releases only bindings published by that module, exposing the prior variables again. Module reload prepares the replacement publication before removing the previous generation. Named filters, prefixes and NoClobber are applied when publishing exported members, and repeated explicit imports replace the current publication without executing the initializer again.
+
+Nested modules are loaded in descriptor order and owned by their parent, with independent script scopes. Parent initialization can call the nested modules' exported commands and use their exported variables. Parent exports forward invocation to the original nested command and its owning scope. Removing a parent removes its owned nested modules. RequiredModules continue to use normal public dependency loading. Independent import scopes and simultaneous publications remain compatibility work.
+
+Portable constructor and property assignment helpers expose the same value conversion and registered class construction logic to New-Object that is used by the expression evaluator. Tee-Object stores captured values through the ordinary scoped variable assignment path. Named location stacks are session-owned hashtable entries containing retained location objects and are released during session teardown.
+
+Calculated-property evaluation runs stored scriptblocks in a child scope with the input object bound to the current pipeline object. It captures success output through the existing subexpression evaluator, restores caller state and releases the child scope. Scriptblock values can also be passed as function arguments or retained for repeated use by the object cmdlets. General invocation and scriptblock-specific parameter types remain compatibility work.
+
+Command invocation diagnostic frames and regular expression operator state are allocated in the arena and released when the invocation or operation completes. Commands without OutVariable call their handler or script directly after binding, reducing nested native stack frames.

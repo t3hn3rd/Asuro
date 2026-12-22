@@ -30,6 +30,7 @@ procedure InitHistory(var history : TAshHistory);
 procedure FreeHistory(var arena : TAshArena; var history : TAshHistory);
 procedure SaveHistory(var arena : TAshArena; var history : TAshHistory; line : PChar; length : uint32; completed : Boolean);
 function HistoryAt(var history : TAshHistory; index : uint32) : PAshHistoryEntry;
+procedure RemoveHistoryAt(var arena : TAshArena; var history : TAshHistory; index : uint32);
 
 implementation
 
@@ -70,6 +71,28 @@ begin
     while history.Count > 0 do DropOldest(arena, history);
     ArenaFree(arena, history.Entries);
     InitHistory(history);
+end;
+
+procedure RemoveHistoryAt(var arena : TAshArena; var history : TAshHistory; index : uint32);
+var
+    entry : PAshHistoryEntry;
+    next  : PAshHistoryEntry;
+
+begin
+    entry := HistoryAt(history, index);
+    if entry = nil then exit;
+    dec(history.Bytes, TextLength(entry^.CommandLine) + 1);
+    ArenaFree(arena, entry^.CommandLine);
+    inc(index);
+    while index < history.Count do begin
+        next := HistoryAt(history, index);
+        entry^ := next^;
+        entry := next;
+        inc(index);
+    end;
+    entry^.CommandLine := nil;
+    history.Head := (history.Head + HISTORY_LIMIT - 1) mod HISTORY_LIMIT;
+    dec(history.Count);
 end;
 
 procedure SaveHistory(var arena : TAshArena; var history : TAshHistory; line : PChar; length : uint32; completed : Boolean);

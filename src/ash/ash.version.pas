@@ -4,7 +4,7 @@ interface
 
 const
     ASH_VERSION_MAJOR = 1;
-    ASH_VERSION_MINOR = 13;
+    ASH_VERSION_MINOR = 25;
     ASH_VERSION_PATCH = 1;
 
 type

@@ -10,6 +10,7 @@ function RegisterCoreModule(var session : TAshSession) : Boolean;
 implementation
 
 uses
+    ash.encoding,
     ash.host,
     ash.help.core,
     ash.history,
@@ -60,12 +61,12 @@ const
         (Command: 'Get-Command'; Name: '-UseAbbreviationExpansion'; Kind: apkSwitch; Position: -1; Supported: false),
         (Command: 'Get-Location'; Name: '-PSProvider'; Kind: apkValue; Position: -1; Supported: false),
         (Command: 'Get-Location'; Name: '-PSDrive'; Kind: apkValue; Position: -1; Supported: false),
-        (Command: 'Get-Location'; Name: '-Stack'; Kind: apkSwitch; Position: -1; Supported: false),
-        (Command: 'Get-Location'; Name: '-StackName'; Kind: apkValue; Position: -1; Supported: false),
+        (Command: 'Get-Location'; Name: '-Stack'; Kind: apkSwitch; Position: -1; Supported: true),
+        (Command: 'Get-Location'; Name: '-StackName'; Kind: apkValue; Position: -1; Supported: true),
         (Command: 'Set-Location'; Name: '-Path'; Kind: apkValue; Position: 0; Supported: true),
         (Command: 'Set-Location'; Name: '-LiteralPath'; Kind: apkValue; Position: -1; Supported: true),
         (Command: 'Set-Location'; Name: '-PassThru'; Kind: apkSwitch; Position: -1; Supported: true),
-        (Command: 'Set-Location'; Name: '-StackName'; Kind: apkValue; Position: -1; Supported: false),
+        (Command: 'Set-Location'; Name: '-StackName'; Kind: apkValue; Position: -1; Supported: true),
         (Command: 'Get-ChildItem'; Name: '-Path'; Kind: apkValue; Position: 0; Supported: true),
         (Command: 'Get-ChildItem'; Name: '-LiteralPath'; Kind: apkValue; Position: -1; Supported: true),
         (Command: 'Get-ChildItem'; Name: '-Filter'; Kind: apkValue; Position: 1; Supported: true),
@@ -111,18 +112,18 @@ const
         (Command: 'Get-Content'; Name: '-Include'; Kind: apkRemaining; Position: -1; Supported: true),
         (Command: 'Get-Content'; Name: '-Exclude'; Kind: apkRemaining; Position: -1; Supported: true),
         (Command: 'Get-Content'; Name: '-Force'; Kind: apkSwitch; Position: -1; Supported: false),
-        (Command: 'Get-Content'; Name: '-Wait'; Kind: apkSwitch; Position: -1; Supported: false),
+        (Command: 'Get-Content'; Name: '-Wait'; Kind: apkSwitch; Position: -1; Supported: true),
         (Command: 'Get-Content'; Name: '-Stream'; Kind: apkValue; Position: -1; Supported: false),
         (Command: 'Get-Content'; Name: '-Credential'; Kind: apkValue; Position: -1; Supported: false),
         (Command: 'Get-Content'; Name: '-LP'; Kind: apkRemaining; Position: -1; Supported: true),
         (Command: 'Get-Content'; Name: '-PSPath'; Kind: apkRemaining; Position: -1; Supported: true),
         (Command: 'Import-Module'; Name: '-Name'; Kind: apkList; Position: 0; Supported: true),
         (Command: 'Import-Module'; Name: '-Global'; Kind: apkSwitch; Position: -1; Supported: true),
-        (Command: 'Import-Module'; Name: '-Prefix'; Kind: apkValue; Position: -1; Supported: false),
-        (Command: 'Import-Module'; Name: '-Function'; Kind: apkValue; Position: -1; Supported: false),
+        (Command: 'Import-Module'; Name: '-Prefix'; Kind: apkValue; Position: -1; Supported: true),
+        (Command: 'Import-Module'; Name: '-Function'; Kind: apkList; Position: -1; Supported: true),
         (Command: 'Import-Module'; Name: '-Cmdlet'; Kind: apkValue; Position: -1; Supported: false),
-        (Command: 'Import-Module'; Name: '-Variable'; Kind: apkValue; Position: -1; Supported: false),
-        (Command: 'Import-Module'; Name: '-Alias'; Kind: apkValue; Position: -1; Supported: false),
+        (Command: 'Import-Module'; Name: '-Variable'; Kind: apkList; Position: -1; Supported: true),
+        (Command: 'Import-Module'; Name: '-Alias'; Kind: apkList; Position: -1; Supported: true),
         (Command: 'Import-Module'; Name: '-Force'; Kind: apkSwitch; Position: -1; Supported: true),
         (Command: 'Import-Module'; Name: '-SkipEditionCheck'; Kind: apkSwitch; Position: -1; Supported: false),
         (Command: 'Import-Module'; Name: '-PassThru'; Kind: apkSwitch; Position: -1; Supported: true),
@@ -148,6 +149,7 @@ function RegisterParameters(var arena : TAshArena; ownerModule : PAshModule) : B
 var
     index   : uint32;
     command : PAshCommand;
+    parameter : PAshParameter;
 
 begin
     RegisterParameters := false;
@@ -158,6 +160,20 @@ begin
     while command <> nil do begin
         if (command^.Handler <> nil) and not SameName(command^.Name, 'exit') and not SameName(command^.Name, 'Clear-Host') then
             if not AddCommonParameters(arena, command) then exit;
+        parameter := command^.Parameters;
+        while parameter <> nil do begin
+            if SameName(parameter^.Name, '-Encoding') then
+                parameter^.CompletionChoices := 'ascii'#0'utf8'#0'utf8BOM'#0'utf8NoBOM'#0'Unicode'#0'BigEndianUnicode'#0'utf32'#0'BigEndianUTF32'#0#0
+            else if SameName(parameter^.Name, '-UseQuotes') then parameter^.CompletionChoices := 'Always'#0'AsNeeded'#0'Never'#0#0
+            else if SameName(parameter^.Name, '-PathType') then parameter^.CompletionChoices := 'Any'#0'Container'#0'Leaf'#0#0
+            else if SameName(parameter^.Name, '-ItemType') then parameter^.CompletionChoices := 'File'#0'Directory'#0#0
+            else if SameName(parameter^.Name, '-MemberType') and SameName(command^.Name, 'Add-Member') then parameter^.CompletionChoices := 'NoteProperty'#0#0
+            else if SameName(parameter^.Name, '-Scope') then begin
+                if SameName(command^.Name, 'Watch-Item') then parameter^.CompletionChoices := 'Object'#0'Children'#0'Subtree'#0#0
+                else parameter^.CompletionChoices := 'Local'#0'Global'#0'Script'#0#0;
+            end;
+            parameter := parameter^.Next;
+        end;
         command := command^.Next;
     end;
     RegisterParameters := true;
@@ -294,7 +310,7 @@ var
     text      : PChar;
 
 begin
-    size := TextLength(command^.Name) + 1;
+    size := TextLength(PublishedCommandName(command)) + 1;
     parameter := command^.Parameters;
     while parameter <> nil do begin
         if parameter^.Supported then inc(size, TextLength(parameter^.Name) + 12);
@@ -303,7 +319,7 @@ begin
     text := PChar(ArenaAlloc(session.Arena^, size));
     if text = nil then exit(false);
     offset := 0;
-    AppendText(text, offset, command^.Name);
+    AppendText(text, offset, PublishedCommandName(command));
     parameter := command^.Parameters;
     while parameter <> nil do begin
         if parameter^.Supported then begin
@@ -324,18 +340,20 @@ var
     text  : PChar;
     found : Boolean;
     parameter : PAshParameter;
+    publicName : PChar;
 
 begin
     MatchesCommand := false;
-    if (not Matches(command^.Name, name) and ((name = nil) or (FindCommand(session.Modules, name) <> command))) or
+    publicName := PublishedCommandName(command);
+    if (not Matches(publicName, name) and ((name = nil) or (FindCommand(session.Modules, name) <> command))) or
        not Matches(command^.Owner^.Name, moduleName) or not Matches(CommandType(command), kind) then exit;
     if (verb <> nil) or (noun <> nil) then begin
         index := 0;
-        while not (command^.Name[index] in ['-', #0]) do inc(index);
-        if command^.Name[index] = #0 then exit;
-        if not Matches(@command^.Name[index + 1], noun) then exit;
+        while not (publicName[index] in ['-', #0]) do inc(index);
+        if publicName[index] = #0 then exit;
+        if not Matches(@publicName[index + 1], noun) then exit;
         if verb <> nil then begin
-            text := CopySpan(session.Arena^, command^.Name, index);
+            text := CopySpan(session.Arena^, publicName, index);
             if text = nil then exit;
             found := MatchWildcard(text, verb);
             ArenaFree(session.Arena^, text);
@@ -406,18 +424,19 @@ begin
     while (ownerModule <> nil) and (remaining > 0) do begin
         command := ownerModule^.Commands;
         while (command <> nil) and (remaining > 0) do begin
-            if command^.Exported and MatchesCommand(session^, command, name, moduleName, kind, verb, noun, parameterName) and
-                (allCommands or (FindCommand(session^.Modules, command^.Name) = command)) then begin
+            if (ownerModule^.NestedOwner = nil) and command^.Exported and MatchesCommand(session^, command, name, moduleName, kind, verb, noun, parameterName) and
+                ((command^.Unqualified and (allCommands or (FindCommand(session^.Modules, PublishedCommandName(command)) = command))) or
+                 ((name <> nil) and (FindCommand(session^.Modules, name) = command))) then begin
                 if syntax then begin
                     if not EmitCommandSyntax(session^, command) then exit(false);
                 end else begin
                     value := NewObject(session^.Arena^);
                     complete := (value <> nil) and
                         AddTextProperty(session^.Arena^, value, 'CommandType', CommandType(command), true) and
-                        AddTextProperty(session^.Arena^, value, 'Name', command^.Name, true) and
+                        AddTextProperty(session^.Arena^, value, 'Name', PublishedCommandName(command), true) and
                         AddTextProperty(session^.Arena^, value, 'Source', ownerModule^.Name, true) and
                         AddTextProperty(session^.Arena^, value, 'ModuleName', ownerModule^.Name, false) and
-                        AddTextProperty(session^.Arena^, value, 'Definition', command^.AliasTarget, false);
+                        AddTextProperty(session^.Arena^, value, 'Definition', PublishedAliasTarget(command), false);
                     if not EmitObject(session^, value, complete) then exit(false);
                 end;
                 dec(remaining);
@@ -457,16 +476,55 @@ begin
     CmdGetCommand := true;
 end;
 
+function LocationStackName(var session : TAshSession; arguments : PAshArgument) : PChar;
+begin
+    LocationStackName := ParameterText(arguments, '-StackName');
+    if LocationStackName = nil then LocationStackName := session.LocationStackName;
+    if (LocationStackName = nil) or (LocationStackName^ = #0) then LocationStackName := 'default';
+end;
+
+function FindLocationStack(var session : TAshSession; name : PChar; create : Boolean) : PAshValue;
+var
+    member : PAshProperty;
+    stack  : PAshValue;
+
+begin
+    member := FindProperty(session.LocationStacks, name);
+    if member <> nil then exit(member^.Value);
+    if not create then exit(nil);
+    if session.LocationStacks = nil then session.LocationStacks := NewHashtable(session.Arena^);
+    if session.LocationStacks = nil then exit(nil);
+    stack := NewArray(session.Arena^);
+    if (stack = nil) or not AddProperty(session.Arena^, session.LocationStacks, name, stack, true) then begin
+        ReleaseValue(session.Arena^, stack);
+        exit(nil);
+    end;
+    ReleaseValue(session.Arena^, stack);
+    FindLocationStack := stack;
+end;
+
 function CmdGetLocation(context : Pointer; arguments : PAshArgument) : Boolean;
 var
     session  : PAshSession;
     path     : PChar;
     value    : PAshValue;
     complete : Boolean;
+    stack    : PAshValue;
+    index    : uint32;
 
 begin
     session := PAshSession(context);
     CmdGetLocation := false;
+    if (BoundArgument(arguments, '-Stack') <> nil) or (BoundArgument(arguments, '-StackName') <> nil) then begin
+        stack := FindLocationStack(session^, LocationStackName(session^, arguments), false);
+        if stack = nil then exit(true);
+        index := stack^.Count;
+        while index > 0 do begin
+            dec(index);
+            if not EmitSingleValue(session^, ArrayItem(stack, index)) then exit(false);
+        end;
+        exit(true);
+    end;
     if session^.Host.GetLocation = nil then exit;
     path := session^.Host.GetLocation(session^.Host.Context, session^.Arena^);
     if path = nil then begin
@@ -484,12 +542,29 @@ var
     session : PAshSession;
     path    : PChar;
     literal : PChar;
+    name    : PChar;
+    copy    : PChar;
 
 begin
     session := PAshSession(context);
     CmdSetLocation := false;
     path := ParameterText(arguments, '-Path');
     literal := ParameterText(arguments, '-LiteralPath');
+    name := ParameterText(arguments, '-StackName');
+    if name <> nil then begin
+        if (path <> nil) or (literal <> nil) then exit(false);
+        if name^ = #0 then name := 'default';
+        if FindLocationStack(session^, name, SameName(name, 'default')) = nil then begin
+            WriteError(session^, 'Set-Location: location stack does not exist.');
+            exit(false);
+        end;
+        copy := CopySpan(session^.Arena^, name, TextLength(name));
+        if copy = nil then exit(false);
+        ArenaFree(session^.Arena^, session^.LocationStackName);
+        session^.LocationStackName := copy;
+        if BoundArgument(arguments, '-PassThru') <> nil then exit(CmdGetLocation(context, arguments));
+        exit(true);
+    end;
     if (path <> nil) and (literal <> nil) then begin
         WriteError(session^, 'Set-Location: specify Path or LiteralPath.');
         exit;
@@ -505,6 +580,77 @@ begin
     if not CmdSetLocation then exit(ReportPathError(session^, 'Set-Location: directory does not exist or is inaccessible.', path));
     if CmdSetLocation then session^.ExecutableCacheValid := false;
     if CmdSetLocation and (BoundArgument(arguments, '-PassThru') <> nil) then CmdSetLocation := CmdGetLocation(context, nil);
+end;
+
+function CmdPushLocation(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    stack   : PAshValue;
+    path    : PChar;
+    target  : PChar;
+    literal : PChar;
+    value   : PAshValue;
+    prior   : PAshValueItem;
+    success : Boolean;
+
+begin
+    session := PAshSession(context);
+    if session^.Host.GetLocation = nil then exit(false);
+    target := ParameterText(arguments, '-Path');
+    literal := ParameterText(arguments, '-LiteralPath');
+    if (target <> nil) and (literal <> nil) then exit(false);
+    if literal <> nil then target := literal;
+    stack := FindLocationStack(session^, LocationStackName(session^, arguments), true);
+    if stack = nil then exit(false);
+    path := session^.Host.GetLocation(session^.Host.Context, session^.Arena^);
+    if path = nil then exit(false);
+    value := NewObject(session^.Arena^);
+    prior := stack^.Last;
+    success := (value <> nil) and AddTextProperty(session^.Arena^, value, 'Path', path, true) and AppendValue(session^.Arena^, stack, value);
+    ArenaFree(session^.Arena^, path);
+    ReleaseValue(session^.Arena^, value);
+    if not success then exit(false);
+    if target <> nil then begin
+        success := (session^.Host.SetLocation <> nil) and session^.Host.SetLocation(session^.Host.Context, target);
+        if not success then begin
+            ReleaseValue(session^.Arena^, stack^.Last^.Value);
+            ArenaFree(session^.Arena^, stack^.Last);
+            stack^.Last := prior;
+            if prior = nil then stack^.First := nil else prior^.Next := nil;
+            dec(stack^.Count);
+            exit(ReportPathError(session^, 'Push-Location: could not change location.', target));
+        end;
+        session^.ExecutableCacheValid := false;
+    end;
+    if BoundArgument(arguments, '-PassThru') <> nil then exit(CmdGetLocation(context, nil));
+    CmdPushLocation := true;
+end;
+
+function CmdPopLocation(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    stack   : PAshValue;
+    prior   : PAshValueItem;
+    member  : PAshProperty;
+
+begin
+    session := PAshSession(context);
+    stack := FindLocationStack(session^, LocationStackName(session^, arguments), false);
+    if (stack = nil) or (stack^.Count = 0) then exit(true);
+    member := FindProperty(stack^.Last^.Value, 'Path');
+    if (session^.Host.SetLocation = nil) or not session^.Host.SetLocation(session^.Host.Context, member^.Value^.Text) then
+        exit(ReportPathError(session^, 'Pop-Location: could not restore location.', member^.Value^.Text));
+    prior := stack^.First;
+    if prior = stack^.Last then prior := nil
+    else while prior^.Next <> stack^.Last do prior := prior^.Next;
+    ReleaseValue(session^.Arena^, stack^.Last^.Value);
+    ArenaFree(session^.Arena^, stack^.Last);
+    stack^.Last := prior;
+    if prior = nil then stack^.First := nil else prior^.Next := nil;
+    dec(stack^.Count);
+    session^.ExecutableCacheValid := false;
+    if BoundArgument(arguments, '-PassThru') <> nil then exit(CmdGetLocation(context, nil));
+    CmdPopLocation := true;
 end;
 
 function DirectoryEntryBefore(first, second : PAshDirectoryEntry) : Boolean;
@@ -812,7 +958,9 @@ type
         Action        : TContentAction;
         Raw           : Boolean;
         Bytes         : Boolean;
-        Ascii         : Boolean;
+        Wait          : Boolean;
+        Encoding      : TAshEncodingKind;
+        ExplicitEncoding : Boolean;
         Bom           : Boolean;
         Literal       : Boolean;
         NoNewline     : Boolean;
@@ -839,6 +987,7 @@ type
         Failure    : PChar;
         Group      : PAshValue;
         TailValues : PAshValue;
+        Decoder    : TAshDecoder;
     end;
 
 function ContentCount(arguments : PAshArgument; name, alias1, alias2 : PChar; var number : sint64) : Boolean;
@@ -899,6 +1048,7 @@ end;
 function ReadContentOptions(var session : TAshSession; arguments : PAshArgument; var options : TContentOptions) : Boolean;
 var
     value : PChar;
+    encodingArgument : PAshArgument;
 
 begin
     ReadContentOptions := false;
@@ -906,7 +1056,9 @@ begin
     if not ReadContentPathOptions(session, arguments, options) then exit;
     options.Raw := BoundArgument(arguments, '-Raw') <> nil;
     options.Bytes := BoundArgument(arguments, '-AsByteStream') <> nil;
-    options.Ascii := false;
+    options.Wait := BoundArgument(arguments, '-Wait') <> nil;
+    options.Encoding := aeUtf8;
+    options.ExplicitEncoding := false;
     options.TotalCount := -1;
     options.Tail := -1;
     options.ReadCount := 1;
@@ -921,16 +1073,16 @@ begin
         WriteError(session, 'Get-Content: ReadCount requires an integer.');
         exit;
     end;
-    if ((options.TotalCount >= 0) and (options.Tail >= 0)) or
+    if (options.Wait and options.Raw) or ((options.TotalCount >= 0) and (options.Tail >= 0)) or
        (options.Raw and ((options.TotalCount >= 0) or (options.Tail >= 0))) or
        ((options.Raw or options.Bytes) and (options.Delimiter <> nil)) then begin
         WriteError(session, 'Get-Content: incompatible content parameters.');
         exit;
     end;
-    value := ParameterText(arguments, '-Encoding');
-    if not options.Bytes and (value <> nil) then begin
-        options.Ascii := SameName(value, 'ascii');
-        if not options.Ascii and not SameName(value, 'utf8') and not SameName(value, 'utf8NoBOM') and not SameName(value, 'utf8BOM') then begin
+    encodingArgument := BoundArgument(arguments, '-Encoding');
+    if not options.Bytes and (encodingArgument <> nil) then begin
+        options.ExplicitEncoding := true;
+        if not ResolveEncoding(encodingArgument^.Resolved, encodingArgument^.Value, options.Encoding, options.Bom) then begin
             WriteError(session, 'Get-Content: this encoding is not supported yet.');
             exit;
         end;
@@ -975,14 +1127,18 @@ end;
 function FlushContentGroup(var session : TAshSession; var reader : TContentReader) : Boolean;
 begin
     if reader.Group = nil then exit(true);
-    FlushContentGroup := EmitSingleValue(session, reader.Group);
+    if reader.Options.Wait and not session.Capturing then FlushContentGroup := DisplayValue(session, reader.Group)
+    else FlushContentGroup := EmitSingleValue(session, reader.Group);
     ReleaseValue(session.Arena^, reader.Group);
     reader.Group := nil;
 end;
 
 function EmitContentItem(var session : TAshSession; var reader : TContentReader; value : PAshValue) : Boolean;
 begin
-    if reader.Options.ReadCount = 1 then exit(EmitSingleValue(session, value));
+    if reader.Options.ReadCount = 1 then begin
+        if reader.Options.Wait and not session.Capturing then exit(DisplayValue(session, value));
+        exit(EmitSingleValue(session, value));
+    end;
     if reader.Group = nil then reader.Group := NewArray(session.Arena^);
     if not AppendValue(session.Arena^, reader.Group, value) then exit(false);
     if (reader.Options.ReadCount > 0) and (reader.Group^.Count >= reader.Options.ReadCount) then
@@ -998,6 +1154,10 @@ begin
     StoreContentItem := false;
     if value = nil then exit;
     inc(reader.Seen);
+    if reader.Options.Tail = 0 then begin
+        ReleaseValue(session.Arena^, value);
+        exit(true);
+    end;
     if reader.Options.Tail < 0 then StoreContentItem := EmitContentItem(session, reader, value)
     else begin
         if reader.TailValues = nil then reader.TailValues := NewArray(session.Arena^);
@@ -1034,12 +1194,14 @@ var
     index  : uint32;
 
 begin
-    if reader.Options.Bytes then exit(StoreContentItem(session, reader, NewInteger(session.Arena^, Ord(value))));
+    if reader.Options.Bytes then begin
+        if reader.Options.Raw then exit(AddContentByte(session.Arena^, reader.Buffer, reader.Length, reader.Capacity, value));
+        exit(StoreContentItem(session, reader, NewTypedInteger(session.Arena^, Ord(value), aikByte)));
+    end;
     if value = #0 then begin
         reader.Failure := 'Get-Content: embedded zero byte requires AsByteStream.';
         exit(false);
     end;
-    if reader.Options.Ascii and (Ord(value) > 127) then value := '?';
     if reader.Options.Raw then exit(AddContentByte(session.Arena^, reader.Buffer, reader.Length, reader.Capacity, value));
     if reader.Options.Delimiter = nil then begin
         if reader.SkipLF then begin
@@ -1063,9 +1225,95 @@ begin
     ReadContentByte := true;
 end;
 
+function StoreDecodedContent(var session : TAshSession; var reader : TContentReader; var decoded : TAshDecodedScalars) : Boolean;
+var
+    index     : uint32;
+    byteIndex : uint32;
+    count     : uint32;
+    bytes     : TAshEncodedBytes;
+
+begin
+    index := 0;
+    while index < decoded.Count do begin
+        count := EncodeScalar(aeUtf8, decoded.Scalars[index], bytes);
+        for byteIndex := 0 to count - 1 do
+            if not ReadContentByte(session, reader, char(bytes[byteIndex])) then exit(false);
+        inc(index);
+    end;
+    StoreDecodedContent := true;
+end;
+
+function ReadEncodedContentByte(var session : TAshSession; var reader : TContentReader; value : char) : Boolean;
+var
+    decoded : TAshDecodedScalars;
+
+begin
+    if reader.Options.Bytes then exit(ReadContentByte(session, reader, value));
+    if not DecodeByte(reader.Decoder, uint8(value), decoded) then begin
+        reader.Failure := 'Get-Content: embedded NUL text requires AsByteStream.';
+        exit(false);
+    end;
+    ReadEncodedContentByte := StoreDecodedContent(session, reader, decoded);
+end;
+
+function FinishContentDecode(var session : TAshSession; var reader : TContentReader) : Boolean;
+var
+    decoded : TAshDecodedScalars;
+
+begin
+    if reader.Options.Bytes then exit(true);
+    FinishDecoder(reader.Decoder, decoded);
+    FinishContentDecode := StoreDecodedContent(session, reader, decoded);
+end;
+
 function ContentLimitReached(var reader : TContentReader) : Boolean;
 begin
     ContentLimitReached := (reader.Options.TotalCount >= 0) and (reader.Seen >= reader.Options.TotalCount);
+end;
+
+function WaitForItemChange(var session : TAshSession; handle : TAshHandle; scope : TAshWatchScope; var revision : uint64; timeout : uint64) : TAshWatchResult;
+var
+    slice  : uint64;
+    status : TAshWatchResult;
+    ch     : uint8;
+
+begin
+    if session.Host.AwaitRevision = nil then exit(awrFailed);
+    repeat
+        slice := timeout;
+        if session.Console and (session.Host.ReadHandle <> nil) and (session.Host.ConsoleInput <> 0) then begin
+            if session.Host.ReadHandle(session.Host.Context, session.Host.ConsoleInput, @ch, 1) = 1 then begin
+                if ch = 3 then begin
+                    WriteLine(session, '^C');
+                    exit(awrCancelled);
+                end;
+                if ch = 4 then exit(awrCancelled);
+            end;
+            if slice > 100 then slice := 100;
+        end;
+        status := session.Host.AwaitRevision(session.Host.Context, handle, scope, revision, slice);
+        if status <> awrTimeout then exit(status);
+        if timeout <> High(uint64) then begin
+            if timeout <= slice then exit(awrTimeout);
+            dec(timeout, slice);
+        end;
+    until false;
+end;
+
+function FlushContentTail(var session : TAshSession; var reader : TContentReader) : Boolean;
+var
+    item : PAshValueItem;
+
+begin
+    if reader.TailValues = nil then exit(true);
+    item := reader.TailValues^.First;
+    while item <> nil do begin
+        if not EmitContentItem(session, reader, item^.Value) then exit(false);
+        item := item^.Next;
+    end;
+    ReleaseValue(session.Arena^, reader.TailValues);
+    reader.TailValues := nil;
+    FlushContentTail := true;
 end;
 
 function ReadContentFile(var session : TAshSession; path : PChar; var options : TContentOptions) : Boolean;
@@ -1073,12 +1321,21 @@ var
     reader  : TContentReader;
     stream  : TAshFileStream;
     bytes   : array[0..511] of char;
-    prefix  : array[0..2] of char;
+    prefix  : array[0..3] of char;
     used    : uint32;
     count   : uint32;
     index   : uint32;
     success : Boolean;
-    item    : PAshValueItem;
+    raw     : PAshValue;
+    revision : uint64;
+    before   : uint64;
+    waited   : TAshWatchResult;
+    kind     : TAshEncodingKind;
+    snapshot : PChar;
+    allocatedSnapshot : PChar;
+    snapshotCapacity  : uint32;
+    itemKind          : TAshDirectoryKind;
+    itemSize          : uint32;
 
 begin
     ReadContentFile := false;
@@ -1094,48 +1351,114 @@ begin
     reader.Failure := nil;
     reader.Group := nil;
     reader.TailValues := nil;
+    InitDecoder(reader.Decoder, options.Encoding);
+    snapshot := @bytes[0];
+    allocatedSnapshot := nil;
+    snapshotCapacity := SizeOf(bytes);
     success := true;
-    if (options.TotalCount <> 0) and (options.Tail <> 0) and ((options.Delimiter = nil) or (options.Delimiter^ <> #0)) then begin
+    if options.Wait then begin
+        success := (session.Host.WatchRevision <> nil) and (session.Host.AwaitRevision <> nil) and
+            session.Host.WatchRevision(session.Host.Context, stream.Handle, awsObject, revision);
+        if not success then reader.Failure := 'Get-Content: this item does not support waiting for changes.';
+    end;
+    if success and (options.TotalCount <> 0) and ((options.Tail <> 0) or options.Wait) and ((options.Delimiter = nil) or (options.Delimiter^ <> #0)) then begin
         { Read the encoding signature separately so partial reads cannot split it. }
-        if not options.Bytes and not options.Ascii then begin
+        if not options.Bytes and not stream.ZeroOffset then begin
             used := 0;
             while used < SizeOf(prefix) do begin
                 count := session.Host.ReadStream(session.Host.Context, stream, @prefix[used], SizeOf(prefix) - used);
                 if count = 0 then break;
                 inc(used, count);
             end;
-            index := 0;
-            if (used = 3) and (prefix[0] = #$EF) and (prefix[1] = #$BB) and (prefix[2] = #$BF) then index := 3
-            else if (used >= 2) and (((prefix[0] = #$FF) and (prefix[1] = #$FE)) or ((prefix[0] = #$FE) and (prefix[1] = #$FF))) then begin
-                reader.Failure := 'Get-Content: UTF-16 files are not supported yet.';
-                success := false;
-            end;
+            kind := options.Encoding;
+            index := DetectEncoding(@prefix[0], used, kind);
+            InitDecoder(reader.Decoder, kind);
             while success and (index < used) and not ContentLimitReached(reader) do begin
-                success := ReadContentByte(session, reader, prefix[index]);
+                success := ReadEncodedContentByte(session, reader, prefix[index]);
                 inc(index);
             end;
         end;
         while success and not ContentLimitReached(reader) do begin
-            count := session.Host.ReadStream(session.Host.Context, stream, @bytes[0], SizeOf(bytes));
-            if count = 0 then break;
+            if stream.ZeroOffset and (session.Host.ItemInfo <> nil) and
+               session.Host.ItemInfo(session.Host.Context, path, itemKind, itemSize) and (itemSize > snapshotCapacity) then begin
+                ArenaFree(session.Arena^, allocatedSnapshot);
+                allocatedSnapshot := PChar(ArenaAlloc(session.Arena^, itemSize));
+                if allocatedSnapshot = nil then begin
+                    success := false;
+                    break;
+                end;
+                snapshot := allocatedSnapshot;
+                snapshotCapacity := itemSize;
+            end;
+            if options.Wait then begin
+                if not session.Host.WatchRevision(session.Host.Context, stream.Handle, awsObject, revision) then begin
+                    success := false;
+                    break;
+                end;
+            end;
+            count := session.Host.ReadStream(session.Host.Context, stream, snapshot, snapshotCapacity);
+            if count = 0 then begin
+                if not options.Wait then break;
+                if not options.Bytes and (reader.Length <> 0) then success := StoreContentLine(session, reader);
+                if success then success := FlushContentTail(session, reader);
+                if success then success := FlushContentGroup(session, reader);
+                reader.Options.Tail := -1;
+                if not success or ContentLimitReached(reader) then break;
+                before := revision;
+                waited := WaitForItemChange(session, stream.Handle, awsObject, revision, High(uint64));
+                if waited = awrCancelled then break;
+                if waited <> awrChanged then begin
+                    success := false;
+                    break;
+                end;
+                { An unchanged ready revision with no data left can mean EOF. }
+                if (revision = before) and stream.ZeroOffset then begin
+                    count := session.Host.ReadStream(session.Host.Context, stream, snapshot, snapshotCapacity);
+                    if count = 0 then break;
+                end;
+                if count = 0 then continue;
+            end;
             index := 0;
+            if stream.ZeroOffset and not options.Bytes then begin
+                kind := options.Encoding;
+                index := DetectEncoding(PUInt8(snapshot), count, kind);
+                InitDecoder(reader.Decoder, kind);
+            end;
             while success and (index < count) and not ContentLimitReached(reader) do begin
-                success := ReadContentByte(session, reader, bytes[index]);
+                success := ReadEncodedContentByte(session, reader, snapshot[index]);
                 inc(index);
             end;
-        end;
-        if success and not options.Bytes and (options.Raw or (reader.Length <> 0)) then
-            if not ContentLimitReached(reader) then success := StoreContentLine(session, reader);
-        if success and (reader.TailValues <> nil) then begin
-            item := reader.TailValues^.First;
-            while success and (item <> nil) do begin
-                success := EmitContentItem(session, reader, item^.Value);
-                item := item^.Next;
+            if stream.ZeroOffset then begin
+                if success and not ContentLimitReached(reader) then success := FinishContentDecode(session, reader);
+                if not options.Wait or not success or ContentLimitReached(reader) then break;
+                if not options.Bytes and (reader.Length <> 0) then success := StoreContentLine(session, reader);
+                if success then success := FlushContentTail(session, reader);
+                if success then success := FlushContentGroup(session, reader);
+                reader.Options.Tail := -1;
+                if not success or ContentLimitReached(reader) then break;
+                before := revision;
+                waited := WaitForItemChange(session, stream.Handle, awsObject, revision, High(uint64));
+                if waited = awrCancelled then break;
+                if waited <> awrChanged then begin
+                    success := false;
+                    break;
+                end;
+                if revision = before then break;
             end;
         end;
+        if success and not ContentLimitReached(reader) then success := FinishContentDecode(session, reader);
+        if success and not options.Bytes and (options.Raw or (reader.Length <> 0)) then
+            if not ContentLimitReached(reader) then success := StoreContentLine(session, reader);
+        if success and options.Bytes and options.Raw then begin
+            raw := NewBytes(session.Arena^, PUInt8(reader.Buffer), reader.Length);
+            success := (raw <> nil) and EmitSingleValue(session, raw);
+            ReleaseValue(session.Arena^, raw);
+        end;
+        if success then success := FlushContentTail(session, reader);
         if success then success := FlushContentGroup(session, reader);
     end;
     session.Host.CloseStream(session.Host.Context, stream);
+    ArenaFree(session.Arena^, allocatedSnapshot);
     ArenaFree(session.Arena^, reader.Buffer);
     ReleaseValue(session.Arena^, reader.Group);
     ReleaseValue(session.Arena^, reader.TailValues);
@@ -1177,18 +1500,20 @@ end;
 function WriteContentFile(var session : TAshSession; path : PChar; var options : TContentOptions) : Boolean;
 var
     stream      : TAshFileStream;
-    inputStream : TAshFileStream;
     mode        : TAshFileMode;
-    prefix      : array[0..3] of char;
     count       : uint32;
     offset      : uint32;
     empty       : char;
     success     : Boolean;
-    used        : uint32;
+    encoded     : PAshValue;
+    data        : PUInt8;
+    size        : uint32;
+    kind        : TAshEncodingKind;
+    bom         : Boolean;
 
 begin
     WriteContentFile := false;
-    if options.Action = caClear then begin
+    if (options.Action = caClear) and (session.Host.ClearItem = nil) then begin
         { Clearing an item requires an existing path. }
         if not session.Host.OpenStream(session.Host.Context, path, afmRead, stream) then begin
             exit(ReportPathError(session, 'Clear-Content: could not open the existing file.', path));
@@ -1196,9 +1521,27 @@ begin
         session.Host.CloseStream(session.Host.Context, stream);
     end;
     if not ShouldProcess(session, path, nil) then exit(true);
+    if (session.Host.ClearItem <> nil) and
+       ((options.Action = caClear) or ((options.Action = caSet) and (options.WriteLength = 0) and not options.Bom)) then begin
+        success := session.Host.ClearItem(session.Host.Context, path, options.Action = caSet);
+        if not success then success := ReportPathError(session, 'Ash: could not clear content.', path)
+        else if options.PassThru then success := EmitValue(session, options.WrittenValues);
+        exit(success);
+    end;
     mode := afmReplace;
     if options.Action = caAdd then mode := afmAppend;
+    encoded := nil;
+    data := PUInt8(options.WriteBuffer);
+    size := options.WriteLength;
+    if (options.Action = caSet) and not options.Bytes then begin
+        encoded := EncodeText(session.Arena^, options.WriteBuffer, options.WriteLength, options.Encoding, options.Bom);
+        if encoded = nil then begin
+            WriteError(session, 'Set-Content: could not encode text.');
+            exit;
+        end;
+    end;
     if not session.Host.OpenStream(session.Host.Context, path, mode, stream) then begin
+        ReleaseValue(session.Arena^, encoded);
         exit(ReportPathError(session, 'Ash: could not open the content destination.', path));
     end;
     if (options.Action = caAdd) and stream.Device then begin
@@ -1206,48 +1549,50 @@ begin
         WriteError(session, 'Add-Content: append is unavailable on this device.');
         exit;
     end;
-    if (options.Action = caAdd) and not options.Bytes and (stream.Offset > 0) then begin
-        { Keep the append handle while inspecting the existing encoding. }
-        if session.Host.OpenStream(session.Host.Context, path, afmRead, inputStream) then begin
-            used := 0;
-            while used < SizeOf(prefix) do begin
-                count := session.Host.ReadStream(session.Host.Context, inputStream, @prefix[used], SizeOf(prefix) - used);
-                if count = 0 then break;
-                inc(used, count);
-            end;
-            session.Host.CloseStream(session.Host.Context, inputStream);
-            if ((used >= 2) and (((prefix[0] = #$FF) and (prefix[1] = #$FE)) or ((prefix[0] = #$FE) and (prefix[1] = #$FF)))) or
-               ((used = 4) and (prefix[0] = #0) and (prefix[1] = #0) and (prefix[2] = #$FE) and (prefix[3] = #$FF)) then begin
+    if (options.Action = caAdd) and not options.Bytes then begin
+        kind := options.Encoding;
+        bom := options.Bom and (stream.Offset = 0);
+        if (stream.Offset > 0) and not options.ExplicitEncoding then
+            if not DetectFileEncoding(session.Host, path, kind) then begin
                 session.Host.CloseStream(session.Host.Context, stream);
-                WriteError(session, 'Add-Content: the existing file encoding is not supported yet.');
+                WriteError(session, 'Add-Content: could not determine the existing file encoding.');
                 exit;
             end;
+        encoded := EncodeText(session.Arena^, options.WriteBuffer, options.WriteLength, kind, bom);
+        if encoded = nil then begin
+            session.Host.CloseStream(session.Host.Context, stream);
+            WriteError(session, 'Add-Content: could not encode text.');
+            exit;
         end;
     end;
+    if encoded <> nil then begin
+        data := encoded^.Bytes;
+        size := encoded^.ByteCount;
+    end;
     offset := 0;
-    if options.Bom and (mode = afmAppend) and (stream.Offset <> 0) then offset := 3;
     success := true;
-    if options.WriteLength = offset then begin
+    if size = 0 then begin
         if stream.Device then begin
             empty := #0;
             session.Host.WriteStream(session.Host.Context, stream, @empty, 0);
         end;
     end else begin
-        while offset < options.WriteLength do begin
-            count := session.Host.WriteStream(session.Host.Context, stream, @options.WriteBuffer[offset], options.WriteLength - offset);
-            if (count = 0) or (count > options.WriteLength - offset) then begin
+        while offset < size do begin
+            count := session.Host.WriteStream(session.Host.Context, stream, @data[offset], size - offset);
+            if (count = 0) or (count > size - offset) then begin
                 success := false;
                 break;
             end;
             inc(offset, count);
             { A device may replace its entire value on each write. }
-            if stream.Device and (offset <> options.WriteLength) then begin
+            if stream.Device and (offset <> size) then begin
                 success := false;
                 break;
             end;
         end;
     end;
     session.Host.CloseStream(session.Host.Context, stream);
+    ReleaseValue(session.Arena^, encoded);
     if not success then success := ReportPathError(session, 'Ash: could not write all content.', path)
     else if options.PassThru then success := EmitValue(session, options.WrittenValues);
     WriteContentFile := success;
@@ -1415,7 +1760,7 @@ end;
 
 function ReadWriteOptions(var session : TAshSession; arguments : PAshArgument; action : TContentAction; var options : TContentOptions) : Boolean;
 var
-    encoding : PChar;
+    encoding : PAshArgument;
 
 begin
     ReadWriteOptions := false;
@@ -1428,13 +1773,13 @@ begin
     options.NoNewline := BoundArgument(arguments, '-NoNewline') <> nil;
     options.PassThru := BoundArgument(arguments, '-PassThru') <> nil;
     options.Bytes := BoundArgument(arguments, '-AsByteStream') <> nil;
-    options.Ascii := false;
+    options.Encoding := aeUtf8;
+    options.ExplicitEncoding := false;
     options.Bom := false;
-    encoding := ParameterText(arguments, '-Encoding');
+    encoding := BoundArgument(arguments, '-Encoding');
     if not options.Bytes and (encoding <> nil) then begin
-        options.Ascii := SameName(encoding, 'ascii');
-        options.Bom := SameName(encoding, 'utf8BOM');
-        if not options.Ascii and not options.Bom and not SameName(encoding, 'utf8') and not SameName(encoding, 'utf8NoBOM') then begin
+        options.ExplicitEncoding := true;
+        if not ResolveEncoding(encoding^.Resolved, encoding^.Value, options.Encoding, options.Bom) then begin
             WriteError(session, 'Ash: this content encoding is not supported yet.');
             exit;
         end;
@@ -1455,10 +1800,25 @@ var
     written : PAshValue;
     digits  : array[0..20] of char;
     success : Boolean;
-    ch      : char;
+    index   : uint32;
 
 begin
     if value = nil then exit(true);
+    if value^.Kind = avBytes then begin
+        index := 0;
+        while index < value^.ByteCount do begin
+            if options.Bytes and not options.PassThru then
+                success := AddWriteByte(session.Arena^, options, char(value^.Bytes[index]))
+            else begin
+                written := NewTypedInteger(session.Arena^, value^.Bytes[index], aikByte);
+                success := (written <> nil) and EncodeContentValue(session, options, written);
+                ReleaseValue(session.Arena^, written);
+            end;
+            if not success then exit(false);
+            inc(index);
+        end;
+        exit(true);
+    end;
     if value^.Kind = avArray then begin
         item := value^.First;
         while item <> nil do begin
@@ -1480,13 +1840,7 @@ begin
     text := ValueText(value, @digits[0]);
     cursor := text;
     while cursor^ <> #0 do begin
-        ch := cursor^;
-        if options.Ascii and (Ord(ch) > 127) then begin
-            ch := '?';
-            { The interpreter's text is UTF-8. Consume continuation bytes together. }
-            while (Ord(cursor[1]) and $C0) = $80 do inc(cursor);
-        end;
-        if not AddWriteByte(session.Arena^, options, ch) then exit;
+        if not AddWriteByte(session.Arena^, options, cursor^) then exit;
         inc(cursor);
     end;
     if not options.NoNewline then
@@ -1534,11 +1888,6 @@ begin
     if options.PassThru then begin
         options.WrittenValues := NewArray(session.Arena^);
         if options.WrittenValues = nil then exit;
-    end;
-    if options.Bom then begin
-        if not AddWriteByte(session.Arena^, options, #$EF) or
-           not AddWriteByte(session.Arena^, options, #$BB) or
-           not AddWriteByte(session.Arena^, options, #$BF) then exit;
     end;
     if not hasValue then begin
         if hasPath and (session.PipelineInput <> nil) then
@@ -1630,6 +1979,76 @@ begin
     CmdClearContent := CmdWriteContent(context, arguments, caClear);
 end;
 
+function CmdWatchItem(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session  : PAshSession;
+    path     : PChar;
+    text     : PChar;
+    scope    : TAshWatchScope;
+    timeout  : uint64;
+    revision : uint64;
+    previous : uint64;
+    stream   : TAshFileStream;
+    status   : TAshWatchResult;
+    result   : PAshValue;
+    number   : PAshValue;
+    success  : Boolean;
+
+begin
+    session := PAshSession(context);
+    CmdWatchItem := false;
+    if (session^.Host.OpenWatch = nil) or (session^.Host.WatchRevision = nil) or
+       (session^.Host.AwaitRevision = nil) or (session^.Host.CloseStream = nil) then begin
+        WriteError(session^, 'Watch-Item: change notifications are unavailable.');
+        exit;
+    end;
+    path := ParameterText(arguments, '-Path');
+    if (path = nil) or (path^ = #0) then exit(ReportPathError(session^, 'Watch-Item: a path is required.', path));
+    scope := awsObject;
+    text := ParameterText(arguments, '-Scope');
+    if text <> nil then begin
+        if SameName(text, 'Children') then scope := awsChildren
+        else if SameName(text, 'Subtree') then scope := awsSubtree
+        else if not SameName(text, 'Object') then begin
+            WriteError(session^, 'Watch-Item: Scope must be Object, Children or Subtree.');
+            exit;
+        end;
+    end;
+    timeout := High(uint64);
+    text := ParameterText(arguments, '-TimeoutMilliseconds');
+    if text <> nil then
+        if not ParseUnsigned(text, timeout) or (timeout > High(uint32)) then begin
+            WriteError(session^, 'Watch-Item: invalid timeout.');
+            exit;
+        end;
+    if not session^.Host.OpenWatch(session^.Host.Context, path, stream) then
+        exit(ReportPathError(session^, 'Watch-Item: could not open the requested item.', path));
+    success := session^.Host.WatchRevision(session^.Host.Context, stream.Handle, scope, revision);
+    text := ParameterText(arguments, '-Revision');
+    if success and (text <> nil) then success := ParseUnsigned(text, revision);
+    if success then begin
+        previous := revision;
+        status := WaitForItemChange(session^, stream.Handle, scope, revision, timeout);
+        success := status <> awrFailed;
+    end else status := awrFailed;
+    session^.Host.CloseStream(session^.Host.Context, stream);
+    if not success then exit(ReportPathError(session^, 'Watch-Item: change notifications failed or are unsupported.', path));
+    if status in [awrTimeout, awrCancelled] then exit(true);
+    result := NewObject(session^.Arena^);
+    if result = nil then exit;
+    success := AddTextProperty(session^.Arena^, result, 'Path', path, true);
+    number := NewUnsignedInteger(session^.Arena^, previous);
+    success := success and (number <> nil) and AddProperty(session^.Arena^, result, 'PreviousRevision', number, true);
+    ReleaseValue(session^.Arena^, number);
+    number := NewUnsignedInteger(session^.Arena^, revision);
+    success := success and (number <> nil) and AddProperty(session^.Arena^, result, 'Revision', number, true);
+    ReleaseValue(session^.Arena^, number);
+    success := success and AddBooleanProperty(session^.Arena^, result, 'Changed', previous <> revision, true);
+    if success then success := EmitValue(session^, result);
+    ReleaseValue(session^.Arena^, result);
+    CmdWatchItem := success;
+end;
+
 function RegisterContentWriters(var arena : TAshArena; ownerModule : PAshModule) : Boolean;
 const
     COMMANDS : array[0..2] of PChar = ('Set-Content', 'Add-Content', 'Clear-Content');
@@ -1677,8 +2096,8 @@ var
 begin
     value := NewObject(session.Arena^);
     complete := (value <> nil) and
-        AddTextProperty(session.Arena^, value, 'Name', command^.Name, true) and
-        AddTextProperty(session.Arena^, value, 'Definition', command^.AliasTarget, true) and
+        AddTextProperty(session.Arena^, value, 'Name', PublishedCommandName(command), true) and
+        AddTextProperty(session.Arena^, value, 'Definition', PublishedAliasTarget(command), true) and
         AddTextProperty(session.Arena^, value, 'CommandType', 'Alias', false) and
         AddTextProperty(session.Arena^, value, 'Source', command^.Owner^.Name, false);
     EmitAliasInfo := EmitObject(session, value, complete);
@@ -1690,6 +2109,9 @@ var
     ownerModule : PAshModule;
     name        : PChar;
     target      : PChar;
+    scope       : PAshScope;
+    command     : PAshCommand;
+    existing    : Boolean;
 
 begin
     session := PAshSession(context);
@@ -1701,11 +2123,79 @@ begin
         exit;
     end;
     if not ShouldProcess(session^, name, nil) then exit(true);
-    ownerModule := FindModule(session^.Modules, 'Ash.Core');
+    scope := session^.Scope;
+    while (scope <> nil) and (scope^.ModuleOwner = nil) do scope := scope^.Parent;
+    if scope <> nil then ownerModule := scope^.ModuleOwner else ownerModule := FindModule(session^.Modules, 'Ash.Core');
+    existing := FindModuleCommand(ownerModule, name) <> nil;
     CmdSetAlias := SetAlias(session^.Arena^, ownerModule, name, target);
     if not CmdSetAlias then WriteError(session^, 'Set-Alias: could not set alias.');
-    if CmdSetAlias and (BoundArgument(arguments, '-PassThru') <> nil) then
-        CmdSetAlias := EmitAliasInfo(session^, FindCommand(session^.Modules, name));
+    if CmdSetAlias then begin
+        command := FindModuleCommand(ownerModule, name);
+        if scope = nil then begin
+            command^.Exported := true;
+            command^.Unqualified := true;
+        end;
+        if not existing and (scope <> nil) and (session^.ImportingModule <> ownerModule) then begin
+            command^.Exported := false;
+            command^.Unqualified := false;
+        end;
+        if BoundArgument(arguments, '-PassThru') <> nil then CmdSetAlias := EmitAliasInfo(session^, command);
+    end;
+end;
+
+function CmdNewAlias(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    scope   : PAshScope;
+    name    : PChar;
+    command : PAshCommand;
+
+begin
+    session := PAshSession(context);
+    name := ParameterText(arguments, '-Name');
+    if name = nil then exit(false);
+    scope := session^.Scope;
+    while (scope <> nil) and (scope^.ModuleOwner = nil) do scope := scope^.Parent;
+    if scope <> nil then command := FindModuleCommand(scope^.ModuleOwner, name)
+    else command := FindCommand(session^.Modules, name);
+    if (command <> nil) and (command^.AliasTarget <> nil) and (BoundArgument(arguments, '-Force') = nil) then begin
+        WriteError(session^, 'New-Alias: alias already exists.');
+        exit(false);
+    end;
+    CmdNewAlias := CmdSetAlias(context, arguments);
+end;
+
+function CmdRemoveAlias(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    owner   : PAshModule;
+    command : PAshCommand;
+    name    : PChar;
+    found   : Boolean;
+
+begin
+    session := PAshSession(context);
+    name := ParameterText(arguments, '-Name');
+    if name = nil then exit(false);
+    owner := session^.Modules.First;
+    found := false;
+    while owner <> nil do begin
+        command := owner^.Commands;
+        while command <> nil do begin
+            if (command^.AliasTarget <> nil) and command^.Exported and command^.Unqualified and
+               MatchWildcard(PublishedCommandName(command), name) and (FindCommand(session^.Modules, PublishedCommandName(command)) = command) then begin
+                found := true;
+                if ShouldProcess(session^, PublishedCommandName(command), nil) then begin
+                    command^.Unqualified := false;
+                    if SameName(owner^.Name, 'Ash.Core') then command^.Exported := false;
+                end;
+            end;
+            command := command^.Next;
+        end;
+        owner := owner^.Next;
+    end;
+    if not found then exit(WriteNonTerminatingError(session^, 'Remove-Alias: no matching alias.'));
+    CmdRemoveAlias := true;
 end;
 
 function CmdGetAlias(context : Pointer; arguments : PAshArgument) : Boolean;
@@ -1717,6 +2207,7 @@ var
     definition  : PChar;
     exclude     : PChar;
     scope       : PChar;
+    currentScope : PAshScope;
 
 begin
     session := PAshSession(context);
@@ -1733,13 +2224,16 @@ begin
         exit(false);
     end;
     ownerModule := session^.Modules.First;
+    currentScope := session^.Scope;
+    while (currentScope <> nil) and (currentScope^.ModuleOwner = nil) do currentScope := currentScope^.Parent;
     while ownerModule <> nil do begin
         command := ownerModule^.Commands;
         while command <> nil do begin
-            if command^.AliasTarget <> nil then begin
-                if Matches(command^.Name, name) and Matches(command^.AliasTarget, definition) and
-                    ((exclude = nil) or ((definition = nil) and not MatchWildcard(command^.Name, exclude)) or
-                    ((definition <> nil) and not MatchWildcard(command^.AliasTarget, exclude))) then begin
+            if (command^.AliasTarget <> nil) and (((ownerModule^.NestedOwner = nil) and command^.Exported and command^.Unqualified) or
+               ((currentScope <> nil) and (currentScope^.ModuleOwner = ownerModule))) then begin
+                if Matches(PublishedCommandName(command), name) and Matches(PublishedAliasTarget(command), definition) and
+                    ((exclude = nil) or ((definition = nil) and not MatchWildcard(PublishedCommandName(command), exclude)) or
+                    ((definition <> nil) and not MatchWildcard(PublishedAliasTarget(command), exclude))) then begin
                     if not EmitAliasInfo(session^, command) then exit(false);
                 end;
             end;
@@ -1811,6 +2305,77 @@ begin
     CmdGetHistory := true;
 end;
 
+function CmdClearHistory(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    entry   : PAshHistoryEntry;
+    text    : PChar;
+    pattern : PChar;
+    id      : sint64;
+    count   : sint64;
+    index   : uint32;
+    newest  : Boolean;
+    digits  : array[0..20] of char;
+
+begin
+    session := PAshSession(context);
+    text := ParameterText(arguments, '-Id');
+    pattern := ParameterText(arguments, '-CommandLine');
+    id := 0;
+    if (text <> nil) and ((pattern <> nil) or not ParseInteger(text, id) or (id <= 0)) then exit(false);
+    count := session^.History.Count;
+    text := ParameterText(arguments, '-Count');
+    if (text <> nil) and (not ParseInteger(text, count) or (count < 0)) then exit(false);
+    newest := BoundArgument(arguments, '-Newest') <> nil;
+    if newest then index := session^.History.Count else index := 0;
+    while (count > 0) and (session^.History.Count > 0) do begin
+        if newest then begin
+            if index = 0 then break;
+            dec(index);
+        end else if index >= session^.History.Count then break;
+        entry := HistoryAt(session^.History, index);
+        if ((id = 0) or (entry^.Id = id)) and ((pattern = nil) or MatchWildcard(entry^.CommandLine, pattern)) then begin
+            dec(count);
+            if ShouldProcess(session^, IntegerText(entry^.Id, @digits[0]), nil) then RemoveHistoryAt(session^.Arena^, session^.History, index)
+            else if not newest then inc(index);
+        end else if not newest then inc(index);
+    end;
+    CmdClearHistory := true;
+end;
+
+function CmdInvokeHistory(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    entry   : PAshHistoryEntry;
+    text    : PChar;
+    line    : PChar;
+    id      : sint64;
+    index   : uint32;
+    numeric : Boolean;
+    success : Boolean;
+
+begin
+    session := PAshSession(context);
+    text := ParameterText(arguments, '-Id');
+    numeric := (text <> nil) and ParseInteger(text, id);
+    index := session^.History.Count;
+    while index > 0 do begin
+        dec(index);
+        entry := HistoryAt(session^.History, index);
+        if (text = nil) or (numeric and (entry^.Id = id)) or
+           (not numeric and StartsWithName(entry^.CommandLine, text, TextLength(text))) then begin
+            line := CopySpan(session^.Arena^, entry^.CommandLine, TextLength(entry^.CommandLine));
+            if line = nil then exit(false);
+            success := true;
+            if ShouldProcess(session^, line, nil) then success := ExecuteSource(session^, line, TextLength(line));
+            ArenaFree(session^.Arena^, line);
+            exit(success);
+        end;
+    end;
+    WriteError(session^, 'Invoke-History: no matching history entry.');
+    CmdInvokeHistory := false;
+end;
+
 function CmdImportModule(context : Pointer; arguments : PAshArgument) : Boolean;
 var
     session : PAshSession;
@@ -1826,6 +2391,7 @@ var
     passThru : Boolean;
     success : Boolean;
     found   : Boolean;
+    options : TAshImportOptions;
 
 begin
     session := PAshSession(context);
@@ -1835,7 +2401,14 @@ begin
     force := BoundArgument(arguments, '-Force') <> nil;
     noClobber := BoundArgument(arguments, '-NoClobber') <> nil;
     passThru := BoundArgument(arguments, '-PassThru') <> nil;
-    success := true;
+    options.Prefix := ParameterText(arguments, '-Prefix');
+    options.Functions := nil;
+    options.Aliases := nil;
+    options.Variables := nil;
+    success := AppendModulePatterns(session^.Arena^, arguments, '-Function', options.Functions) and
+        AppendModulePatterns(session^.Arena^, arguments, '-Alias', options.Aliases) and
+        AppendModulePatterns(session^.Arena^, arguments, '-Variable', options.Variables);
+    if not success then WriteError(session^, 'Import-Module: member filters must be strings.');
     found := false;
     argument := arguments;
     while success and (argument <> nil) do begin
@@ -1845,7 +2418,7 @@ begin
                 item := argument^.Resolved^.First;
                 while success and (item <> nil) do begin
                     success := (item^.Value <> nil) and (item^.Value^.Kind = avText) and
-                        ImportModule(session^, item^.Value^.Text, minimum, maximum, required, force, noClobber, imported);
+                        ImportModuleFiltered(session^, item^.Value^.Text, minimum, maximum, required, force, noClobber, options, imported);
                     if success and passThru then begin
                         value := ModuleRecord(session^, imported);
                         success := EmitObject(session^, value, value <> nil);
@@ -1853,7 +2426,7 @@ begin
                     item := item^.Next;
                 end;
             end else begin
-                success := ImportModule(session^, argument^.Value, minimum, maximum, required, force, noClobber, imported);
+                success := ImportModuleFiltered(session^, argument^.Value, minimum, maximum, required, force, noClobber, options, imported);
                 if success and passThru then begin
                     value := ModuleRecord(session^, imported);
                     success := EmitObject(session^, value, value <> nil);
@@ -1862,7 +2435,10 @@ begin
         end;
         argument := argument^.Next;
     end;
-    if not found then WriteError(session^, 'Import-Module: Name is required.');
+    ReleaseValue(session^.Arena^, options.Functions);
+    ReleaseValue(session^.Arena^, options.Aliases);
+    ReleaseValue(session^.Arena^, options.Variables);
+    if success and not found then WriteError(session^, 'Import-Module: Name is required.');
     CmdImportModule := success and found;
 end;
 
@@ -2149,12 +2725,16 @@ begin
     if success and ShouldProcess(session^, path, nil) then begin
         success := session^.Host.CreateItem(session^.Host.Context, path, kind);
         if success and (value <> nil) then begin
-            success := (session^.Host.OpenStream <> nil) and (session^.Host.WriteStream <> nil) and (session^.Host.CloseStream <> nil) and
-                session^.Host.OpenStream(session^.Host.Context, path, afmReplace, stream);
-            if success then begin
-                length := TextLength(value);
-                success := session^.Host.WriteStream(session^.Host.Context, stream, value, length) = length;
-                session^.Host.CloseStream(session^.Host.Context, stream);
+            length := TextLength(value);
+            if (length = 0) and (session^.Host.ClearItem <> nil) then
+                success := session^.Host.ClearItem(session^.Host.Context, path, true)
+            else begin
+                success := (session^.Host.OpenStream <> nil) and (session^.Host.WriteStream <> nil) and (session^.Host.CloseStream <> nil) and
+                    session^.Host.OpenStream(session^.Host.Context, path, afmReplace, stream);
+                if success then begin
+                    success := session^.Host.WriteStream(session^.Host.Context, stream, value, length) = length;
+                    session^.Host.CloseStream(session^.Host.Context, stream);
+                end;
             end;
         end;
         if success then success := ReadItemInfo(session^, path, kind, size) and EmitPathItem(session^, path, kind, size);
@@ -2607,6 +3187,45 @@ end;
 function RegisterUtilityCommands(var arena : TAshArena; ownerModule : PAshModule) : Boolean;
 begin
     RegisterUtilityCommands :=
+        AddNativeCommand(arena, ownerModule, 'Push-Location', @CmdPushLocation, false) and
+        AddParameter(arena, ownerModule, 'Push-Location', '-Path', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'Push-Location', '-LiteralPath', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Push-Location', '-StackName', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Push-Location', '-PassThru', apkSwitch, -1, true) and
+        SetAlias(arena, ownerModule, 'pushd', 'Push-Location') and
+        AddNativeCommand(arena, ownerModule, 'Pop-Location', @CmdPopLocation, false) and
+        AddParameter(arena, ownerModule, 'Pop-Location', '-StackName', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Pop-Location', '-PassThru', apkSwitch, -1, true) and
+        SetAlias(arena, ownerModule, 'popd', 'Pop-Location') and
+        AddNativeCommand(arena, ownerModule, 'New-Alias', @CmdNewAlias, false) and
+        AddParameter(arena, ownerModule, 'New-Alias', '-Name', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'New-Alias', '-Value', apkValue, 1, true) and
+        AddParameter(arena, ownerModule, 'New-Alias', '-Force', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'New-Alias', '-PassThru', apkSwitch, -1, true) and
+        AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'New-Alias')) and
+        SetAlias(arena, ownerModule, 'nal', 'New-Alias') and
+        AddNativeCommand(arena, ownerModule, 'Remove-Alias', @CmdRemoveAlias, false) and
+        AddParameter(arena, ownerModule, 'Remove-Alias', '-Name', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'Remove-Alias', '-Force', apkSwitch, -1, true) and
+        AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'Remove-Alias')) and
+        SetAlias(arena, ownerModule, 'ral', 'Remove-Alias') and
+        AddNativeCommand(arena, ownerModule, 'Clear-History', @CmdClearHistory, false) and
+        AddParameter(arena, ownerModule, 'Clear-History', '-Id', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'Clear-History', '-CommandLine', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Clear-History', '-Count', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Clear-History', '-Newest', apkSwitch, -1, true) and
+        AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'Clear-History')) and
+        SetAlias(arena, ownerModule, 'clhy', 'Clear-History') and
+        AddNativeCommand(arena, ownerModule, 'Invoke-History', @CmdInvokeHistory, false) and
+        AddParameter(arena, ownerModule, 'Invoke-History', '-Id', apkValue, 0, true) and
+        AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'Invoke-History')) and
+        SetAlias(arena, ownerModule, 'ihy', 'Invoke-History') and
+        SetAlias(arena, ownerModule, 'r', 'Invoke-History') and
+        AddNativeCommand(arena, ownerModule, 'Watch-Item', @CmdWatchItem, false) and
+        AddParameter(arena, ownerModule, 'Watch-Item', '-Path', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'Watch-Item', '-Scope', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Watch-Item', '-Revision', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Watch-Item', '-TimeoutMilliseconds', apkValue, -1, true) and
         AddNativeCommand(arena, ownerModule, 'Get-Date', @CmdGetDate, false) and
         AddNativeCommand(arena, ownerModule, 'Start-Sleep', @CmdStartSleep, false) and
         AddParameter(arena, ownerModule, 'Start-Sleep', '-Seconds', apkValue, 0, true) and

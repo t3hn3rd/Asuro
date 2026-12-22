@@ -11,3 +11,7 @@ Hashtables display a two-column `Name` and `Value` table using the same formatte
 Help topics with explicit display text use their heading-based presentation instead of table formatting. Arrays of help topics preserve each topic's presentation.
 
 Portable decimal values share the right-aligned numeric column presentation used for integer values.
+
+Calculated table properties can specify a fixed width and left, right or center alignment. Values exceeding the specified width use an ellipsis. Explicit table views can suppress headings, and consecutive items with matching group labels and keys share a group heading in table and list output. The portable numeric formatter supports grouped decimal N, fixed-point F, zero-padded integral D and hexadecimal X with optional precision up to eighteen digits. Numeric formatting uses the existing integer and decimal representations without floating-point or locale dependencies.
+
+Calculated table properties can specify a fixed width and left, right or center alignment. Values exceeding the specified width use an ellipsis. Explicit table views can suppress headings, and consecutive items with matching group labels and keys share a group heading in table and list output. The portable numeric formatter supports grouped decimal N, fixed-point F, zero-padded integral D and hexadecimal X with optional precision up to eighteen digits. Numeric formatting uses the existing integer and decimal representations without floating-point or locale dependencies.

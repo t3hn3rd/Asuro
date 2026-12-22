@@ -1,5 +1,7 @@
 # ash.host
 
+Persistent stream callbacks expose independent open modes and access rights, status-bearing reads and writes, seeking, length queries and flushing. Stream values reuse the existing close and revision-wait callbacks, retaining the same host handle for their lifetime.
+
 Defines the portable host contract. The host supplies byte-oriented standard input, output and error callbacks, text-file loading and launch arguments. File and argument buffers are allocated from the supplied interpreter arena, with their ownership transferred to Ash on success. Arguments are NUL-delimited and begin with the executable path.
 
 `GetLocation` returns an arena-owned copy of the process working directory. `SetLocation` requests a working directory change and reports whether the host accepted it. The host resolves relative directory paths according to its filesystem rules.
@@ -12,4 +14,6 @@ Defines the portable host contract. The host supplies byte-oriented standard inp
 
 The host exposes environment loading and replacement and executable discovery. Executable listings return arena-owned names and full paths for completion and command discovery.
 
-The host exposes optional item information, create, delete and rename callbacks. Item metadata uses portable directory kinds and sizes. Filesystem commands combine these callbacks with existing directory listings and file streams. Optional clock, monotonic time and sleep callbacks are used by Get-Date, Measure-Command and Start-Sleep; hosts without these capabilities report an unavailable operation.
+The host exposes optional item information, create, clear, delete and rename callbacks. ClearItem explicitly clears an existing item or, when allowCreate is true, creates and clears a missing item. This preserves whole-value replacement semantics on providers that validate the complete payload before committing it. Item metadata uses portable directory kinds and sizes. Filesystem commands combine these callbacks with existing directory listings and file streams. Optional clock, monotonic time and sleep callbacks are used by Get-Date, Measure-Command and Start-Sleep; hosts without these capabilities report an unavailable operation.
+
+OpenWatch, WatchRevision and AwaitRevision optionally expose object, children and subtree revision notifications through an opaque handle. AwaitRevision distinguishes changes, timeout, cancellation and failure. Streams that expose records through offset-zero reads can identify that behavior with ZeroOffset. Hosts without notification support report the capability as unavailable.

@@ -307,6 +307,7 @@ nav:
         - Values and Objects: src/ash/ash.values.md
         - Decimal Arithmetic: src/ash/ash.decimal.md
         - Value Methods: src/ash/ash.methods.md
+        - Streams: src/ash/ash.streams.md
         - Regular Expressions: src/ash/ash.regex.md
         - Regex Values: src/ash/ash.regex.values.md
         - Output Formatting: src/ash/ash.format.md
@@ -321,6 +322,8 @@ nav:
         - Help Metadata: src/ash/ash.help.md
         - Core Help Topics: src/ash/ash.help.core.md
         - Core Module: src/ash/modules/ash.modules.core.md
+        - Asuro Registry Module: src/ash/modules/asuro.core.registry.md
+        - Asuro Network Module: src/ash/modules/asuro.core.net.md
         - Help Commands: src/ash/modules/ash.modules.help.md
         - Object Pipeline Commands: src/ash/modules/ash.modules.pipeline.md
         - Data and Text Commands: src/ash/modules/ash.modules.data.md

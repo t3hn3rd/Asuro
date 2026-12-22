@@ -11,6 +11,7 @@ function Run(var arena : TAshArena; var host : TAshHost) : uint32;
 implementation
 
 uses
+    ash.completion,
     ash.history,
     ash.jobs,
     ash.lexer,
@@ -18,79 +19,249 @@ uses
     ash.parser,
     ash.runtime,
     ash.strings,
-    ash.version;
+    ash.version,
+    ash.values;
 
 const
     MAX_LINE = 4096;
 
 type
+    TCompletionKind = (
+        ckCommand,
+        ckMetadata,
+        ckPath
+    );
     TCompletion = record
-        Offset       : uint32;
-        PrefixLength : uint32;
-        Previous     : PChar;
-        Command      : PAshCommand;
-        Executables  : TAshDirectoryListing;
+        Kind          : TCompletionKind;
+        Offset        : uint32;
+        PrefixLength  : uint32;
+        ReplacementEnd : uint32;
+        Previous      : PChar;
+        Candidates    : PAshValue;
+        Command       : PAshCommand;
+        Executables   : TAshDirectoryListing;
+        PathText      : PChar;
+        PathBoundary  : uint32;
+        PathEnd       : uint32;
+        PathQuoted    : Boolean;
+        DirectoryKey  : PChar;
+        Directory     : TAshDirectoryListing;
+        DirectoryOnly : Boolean;
     end;
     THistoryNavigation = record
         Position : uint32;
         Draft    : PChar;
     end;
 
-function FindCompletionPrefix(var session : TAshSession; line : PChar; length : uint32; var completion : TCompletion) : Boolean;
+function FindCompletionPrefix(var session : TAshSession; line : PChar; length, caret : uint32; var completion : TCompletion) : Boolean;
 var
-    lexer          : TAshLexer;
-    token          : TAshToken;
-    expectsCommand : Boolean;
-    commandToken   : TAshToken;
-    hasCommand     : Boolean;
-    name           : PChar;
-    hops           : uint32;
+    context : TAshCompletionContext;
+    token   : TAshToken;
+    quoted  : PChar;
+    index   : uint32;
 
 begin
     FindCompletionPrefix := false;
-    expectsCommand := true;
-    hasCommand := false;
-    InitLexer(lexer, line, length);
-    repeat
-        token := NextToken(lexer);
-        if token.Kind in [atEnd, atInvalid] then exit;
-        if token.Kind in [atSemicolon, atPipe, atNewLine, atAssignment] then begin
-            expectsCommand := true;
-            hasCommand := false;
-        end
-        else if expectsCommand and (token.Kind <> atCall) then begin
-            if (token.Kind = atWord) and (token.Offset + token.Length = length) then begin
-                completion.Offset := token.Offset;
-                completion.PrefixLength := token.Length;
-                exit(true);
-            end;
-            if token.Kind in [atWord, atSingleQuoted, atDoubleQuoted] then begin
-                commandToken := token;
-                hasCommand := true;
-            end;
-            expectsCommand := false;
-        end else if hasCommand and (token.Kind = atWord) and (token.Offset + token.Length = length) and (line[token.Offset] = '-') then begin
-            name := DecodeToken(session.Arena^, line, commandToken);
-            if name = nil then exit;
-            completion.Command := FindCommand(session.Modules, name);
-            hops := 0;
-            while (completion.Command <> nil) and (completion.Command^.AliasTarget <> nil) and (hops < 32) do begin
-                completion.Command := FindCommand(session.Modules, completion.Command^.AliasTarget);
-                inc(hops);
-            end;
-            ArenaFree(session.Arena^, name);
-            if completion.Command = nil then exit;
-            completion.Offset := token.Offset;
-            completion.PrefixLength := token.Length;
-            exit(true);
+    if not AnalyzeCompletion(session, line, length, caret, context) then exit;
+    completion.Offset := context.Offset;
+    completion.PrefixLength := caret - context.Offset;
+    completion.ReplacementEnd := context.EndOffset;
+    completion.Command := context.Command;
+    completion.Candidates := context.Candidates;
+    case context.Kind of
+        ackCommand: completion.Kind := ckCommand;
+        ackMetadata: completion.Kind := ckMetadata;
+        ackPath: begin
+            completion.Kind := ckPath;
+            token := context.Token;
+            completion.PathQuoted := token.Kind in [atSingleQuoted, atDoubleQuoted, atInvalid];
+            completion.DirectoryOnly := (completion.Command <> nil) and (SameName(completion.Command^.Name, 'Set-Location') or SameName(completion.Command^.Name, 'Push-Location'));
+            if token.Kind = atEnd then completion.PathText := CopySpan(session.Arena^, '', 0)
+            else if token.Kind = atInvalid then begin
+                quoted := PChar(ArenaAlloc(session.Arena^, token.Length + 2));
+                if quoted <> nil then begin
+                    for index := 0 to token.Length - 1 do quoted[index] := line[token.Offset + index];
+                    quoted[token.Length] := line[token.Offset];
+                    quoted[token.Length + 1] := #0;
+                    token.Offset := 0;
+                    inc(token.Length);
+                    if quoted[0] = '''' then token.Kind := atSingleQuoted else token.Kind := atDoubleQuoted;
+                    completion.PathText := DecodeToken(session.Arena^, quoted, token);
+                    ArenaFree(session.Arena^, quoted);
+                end;
+            end else completion.PathText := DecodeToken(session.Arena^, line, token);
+            if completion.PathText = nil then exit;
         end;
-    until false;
+        else exit;
+    end;
+    FindCompletionPrefix := true;
 end;
 
-procedure ResetCompletion(var completion : TCompletion);
+procedure ResetCompletion(var arena : TAshArena; var completion : TCompletion);
 begin
+    ReleaseValue(arena, completion.Candidates);
+    completion.Candidates := nil;
+    ArenaFree(arena, completion.PathText);
+    completion.PathText := nil;
     completion.Previous := nil;
     completion.Command := nil;
+    completion.DirectoryOnly := false;
+end;
+
+procedure ClearCompletionDirectory(var arena : TAshArena; var completion : TCompletion);
+begin
+    ArenaFree(arena, completion.DirectoryKey);
+    completion.DirectoryKey := nil;
+    FreeAshDirectoryListing(arena, completion.Directory);
+end;
+
+function SameDirectoryKey(first, second : PChar) : Boolean;
+begin
+    if (first = nil) or (second = nil) then exit(false);
+    while first^ = second^ do begin
+        if first^ = #0 then exit(true);
+        inc(first);
+        inc(second);
+    end;
+    SameDirectoryKey := false;
+end;
+
+function PreparePathCompletion(var session : TAshSession; var completion : TCompletion) : Boolean;
+var
+    boundary : uint32;
+    key      : PChar;
+
+begin
+    if session.Host.ListItems = nil then exit(false);
+    boundary := TextLength(completion.PathText);
+    while (boundary > 0) and (completion.PathText[boundary - 1] <> '/') do dec(boundary);
+    completion.PathBoundary := boundary;
+    if boundary = 0 then key := CopySpan(session.Arena^, '.', 1)
+    else key := CopySpan(session.Arena^, completion.PathText, boundary);
+    if key = nil then exit(false);
+    if SameDirectoryKey(completion.DirectoryKey, key) then begin
+        ArenaFree(session.Arena^, key);
+        exit(true);
+    end;
+    ClearCompletionDirectory(session.Arena^, completion);
+    if not session.Host.ListItems(session.Host.Context, key, session.Arena^, completion.Directory) then begin
+        ArenaFree(session.Arena^, key);
+        FreeAshDirectoryListing(session.Arena^, completion.Directory);
+        exit(false);
+    end;
+    completion.DirectoryKey := key;
+    PreparePathCompletion := true;
+end;
+
+function ComparePathNames(first, second : PChar) : sint32;
+begin
+    ComparePathNames := CompareNames(first, second);
+    if ComparePathNames <> 0 then exit;
+    while first^ = second^ do begin
+        if first^ = #0 then exit(0);
+        inc(first);
+        inc(second);
+    end;
+    ComparePathNames := Ord(first^) - Ord(second^);
+end;
+
+function PathComesBefore(first, second : PAshDirectoryEntry; reverse : Boolean) : Boolean;
+var
+    order : sint32;
+
+begin
+    if second = nil then exit(true);
+    order := ComparePathNames(first^.Name, second^.Name);
+    if reverse then PathComesBefore := order > 0 else PathComesBefore := order < 0;
+end;
+
+function CompletePath(var completion : TCompletion; reverse : Boolean; var unique : Boolean) : PAshDirectoryEntry;
+var
+    item      : PAshDirectoryEntry;
+    first     : PAshDirectoryEntry;
+    following : PAshDirectoryEntry;
+    prefix    : PChar;
+    size      : uint32;
+    count     : uint32;
+    order     : sint32;
+
+begin
+    prefix := @completion.PathText[completion.PathBoundary];
+    size := TextLength(prefix);
+    first := nil;
+    following := nil;
+    count := 0;
+    item := completion.Directory.First;
+    while item <> nil do begin
+        if (not completion.DirectoryOnly or (item^.Kind in [adDirectory, adLink])) and StartsWithName(item^.Name, prefix, size) then begin
+            inc(count);
+            if PathComesBefore(item, first, reverse) then first := item;
+            order := 0;
+            if completion.Previous <> nil then order := ComparePathNames(item^.Name, completion.Previous);
+            if (completion.Previous = nil) or (reverse and (order < 0)) or (not reverse and (order > 0)) then
+                if PathComesBefore(item, following, reverse) then following := item;
+        end;
+        item := item^.Next;
+    end;
+    unique := count = 1;
+    if following <> nil then exit(following);
+    CompletePath := first;
+end;
+
+function FormatCompletionPath(var arena : TAshArena; var completion : TCompletion; item : PAshDirectoryEntry; capacity : uint32; var quoted : Boolean) : PChar;
+var
+    text     : PChar;
+    nameSize : uint32;
+    size     : uint32;
+    index    : uint32;
+    used     : uint32;
+    ch       : char;
+    escapes  : uint32;
+
+begin
+    FormatCompletionPath := nil;
+    nameSize := TextLength(item^.Name);
+    if nameSize = 0 then exit;
+    size := completion.PathBoundary + nameSize;
+    quoted := completion.PathQuoted;
+    escapes := 0;
+    for index := 0 to size - 1 do begin
+        if index < completion.PathBoundary then ch := completion.PathText[index]
+        else ch := item^.Name[index - completion.PathBoundary];
+        if ch in [' ', #9, #10, #13, ';', '|', '&', '(', ')', '{', '}', '[', ']', ',', '=', '<', '>', '''', '"', '`', '$', '#'] then quoted := true;
+        if (index = 0) and (ch = '-') then quoted := true;
+        if ch = '''' then inc(escapes);
+    end;
+    if item^.Kind = adDirectory then inc(size);
+    if quoted then inc(size, escapes + 2);
+    if size > capacity then exit;
+    text := PChar(ArenaAlloc(arena, size + 1));
+    if text = nil then exit;
+    used := 0;
+    if quoted then begin
+        text[used] := '''';
+        inc(used);
+    end;
+    for index := 0 to completion.PathBoundary + nameSize - 1 do begin
+        if index < completion.PathBoundary then ch := completion.PathText[index]
+        else ch := item^.Name[index - completion.PathBoundary];
+        text[used] := ch;
+        inc(used);
+        if quoted and (ch = '''') then begin
+            text[used] := ch;
+            inc(used);
+        end;
+    end;
+    if item^.Kind = adDirectory then begin
+        text[used] := '/';
+        inc(used);
+    end;
+    if quoted then begin
+        text[used] := '''';
+        inc(used);
+    end;
+    text[used] := #0;
+    FormatCompletionPath := text;
 end;
 
 procedure MoveCaret(var session : TAshSession; count : uint32; direction : char);
@@ -196,12 +367,41 @@ var
     name     : PChar;
     tokenEnd : uint32;
     capacity : uint32;
+    lexer    : TAshLexer;
+    token    : TAshToken;
+    entry    : PAshDirectoryEntry;
+    unique   : Boolean;
+    quoted   : Boolean;
 
 begin
     if completion.Previous = nil then begin
-        ResetCompletion(completion);
-        if not FindCompletionPrefix(session, line, caret, completion) then exit;
-        if (completion.Command = nil) and not session.ExecutableCacheValid and (session.Host.ListExecutables <> nil) then begin
+        ResetCompletion(session.Arena^, completion);
+        if not FindCompletionPrefix(session, line, length, caret, completion) then exit;
+        if (completion.Kind = ckPath) and not PreparePathCompletion(session, completion) then exit;
+    end;
+    tokenEnd := caret;
+    if completion.Previous = nil then begin
+        if completion.Kind = ckPath then begin
+            InitLexer(lexer, @line[completion.Offset], length - completion.Offset);
+            token := NextToken(lexer);
+            if (token.Offset = 0) and (token.Kind in [atWord, atSingleQuoted, atDoubleQuoted, atInvalid]) then
+                tokenEnd := completion.Offset + token.Length;
+        end else tokenEnd := completion.ReplacementEnd;
+    end else if completion.Kind = ckPath then tokenEnd := completion.PathEnd;
+    capacity := MAX_LINE - completion.Offset - (length - tokenEnd);
+    if completion.Kind = ckPath then begin
+        entry := CompletePath(completion, reverse, unique);
+        if entry = nil then exit;
+        name := FormatCompletionPath(session.Arena^, completion, entry, capacity, quoted);
+        if name = nil then exit;
+    end else if completion.Kind = ckMetadata then
+        name := CompleteMetadata(completion.Candidates, completion.Previous, capacity, reverse)
+    else begin
+        { Registered and discoverable module names are available before PATH
+          has been scanned. Only an unmatched prefix needs executable I/O. }
+        RefreshModuleCompletion(session);
+        name := CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, @line[completion.Offset], completion.PrefixLength, capacity, completion.Previous, reverse);
+        if (name = nil) and not session.ExecutableCacheValid and (completion.Previous = nil) and (session.Host.ListExecutables <> nil) then begin
             FreeAshDirectoryListing(session.Arena^, completion.Executables);
             session.ExecutableCacheValid := session.Host.ListExecutables(session.Host.Context, '', 0, session.Arena^, completion.Executables);
             if not session.ExecutableCacheValid then begin
@@ -210,16 +410,24 @@ begin
                     FreeAshDirectoryListing(session.Arena^, completion.Executables);
             end;
         end;
+        if (name = nil) or session.ExecutableCacheValid then
+            name := CompleteWithModuleExports(session.Modules, session.ModuleExportCache, completion.Executables.First, @line[completion.Offset], completion.PrefixLength, capacity, completion.Previous, reverse);
     end;
-    tokenEnd := caret;
-    if completion.Previous = nil then
-        while (tokenEnd < length) and not (line[tokenEnd] in [' ', #9, #10, ';', '|', '(', ')', '{', '}', '[', ']', ',', '=', '<', '>']) do inc(tokenEnd);
-    capacity := MAX_LINE - completion.Offset - (length - tokenEnd);
-    if completion.Command <> nil then name := CompleteParameter(completion.Command, @line[completion.Offset], completion.PrefixLength, capacity, completion.Previous, reverse)
-    else name := CompleteWithExecutables(session.Modules, completion.Executables.First, @line[completion.Offset], completion.PrefixLength, capacity, completion.Previous, reverse);
     if name = nil then exit;
-    ReplaceInput(session, line, length, caret, completion.Offset, tokenEnd, name);
-    completion.Previous := name;
+    if (caret = length) and (tokenEnd = length) then begin
+        ReplaceSuffix(session, line, length, completion.Offset, name);
+        caret := length;
+    end else ReplaceInput(session, line, length, caret, completion.Offset, tokenEnd, name);
+    if completion.Kind = ckPath then begin
+        completion.Previous := entry^.Name;
+        completion.PathEnd := caret;
+        if quoted and (entry^.Kind = adDirectory) then begin
+            MoveCaret(session, 1, 'D');
+            dec(caret);
+        end;
+        ArenaFree(session.Arena^, name);
+        if unique and (entry^.Kind = adDirectory) then ResetCompletion(session.Arena^, completion);
+    end else completion.Previous := name;
 end;
 
 procedure ResetHistoryPosition(var arena : TAshArena; var navigation : THistoryNavigation);
@@ -414,13 +622,19 @@ begin
     character[1] := #0;
     session.Console := true;
     completion.Previous := nil;
+    completion.Candidates := nil;
     completion.Command := nil;
+    completion.PathText := nil;
+    completion.DirectoryKey := nil;
+    completion.Directory.Path := nil;
+    completion.Directory.First := nil;
     completion.Executables.Path := nil;
     completion.Executables.First := nil;
     navigation.Position := 0;
     navigation.Draft := nil;
     WriteText(session, 'AsuroShell ');
     WriteLine(session, VersionText(version));
+    RefreshModuleCompletion(session);
     WriteText(session, #27'[?2004h');
     WritePrompt(session);
     while session.Running do begin
@@ -441,11 +655,11 @@ begin
                 else if (escape = 2) and (value = '~') and (parameter = 200) then begin
                     pasting := true;
                     pasteCR := false;
-                    ResetCompletion(completion);
+                    ResetCompletion(session.Arena^, completion);
                     ResetHistoryPosition(session.Arena^, navigation);
                 end else if not pasting and (escape = 2) and (value = 'Z') then CompleteLine(session, line, length, caret, completion, true)
                 else if not pasting then begin
-                    ResetCompletion(completion);
+                    ResetCompletion(session.Arena^, completion);
                     if escape = 2 then begin
                         case value of
                             'A', 'B': if ((value = 'A') and (navigation.Position < session.History.Count)) or ((value = 'B') and (navigation.Position > 0)) then begin
@@ -505,7 +719,7 @@ begin
             pasteCR := value = #13;
             continue;
         end;
-        if not (value in [#9, #27]) then ResetCompletion(completion);
+        if not (value in [#9, #27]) then ResetCompletion(session.Arena^, completion);
         case value of
             #27: escape := 1;
             #9: CompleteLine(session, line, length, caret, completion, false);
@@ -537,6 +751,7 @@ begin
                 end;
                 WriteText(session, #27'[?2004l');
                 completed := ExecuteSource(session, line, length);
+                ClearCompletionDirectory(session.Arena^, completion);
                 if not session.ExecutableCacheValid then FreeAshDirectoryListing(session.Arena^, completion.Executables);
                 SaveHistory(session.Arena^, session.History, line, length, completed);
                 length := 0;
@@ -558,6 +773,8 @@ begin
     end;
     WriteText(session, #27'[?2004l');
     ResetHistoryPosition(session.Arena^, navigation);
+    ResetCompletion(session.Arena^, completion);
+    ClearCompletionDirectory(session.Arena^, completion);
     FreeAshDirectoryListing(session.Arena^, completion.Executables);
     ArenaFree(session.Arena^, line);
     Interactive := true;
@@ -617,16 +834,24 @@ begin
 end;
 
 function Run(var arena : TAshArena; var host : TAshHost) : uint32;
+const
+    SESSION_ERROR : PChar = 'Ash: insufficient arena memory for session.'#10;
 var
-    session   : TAshSession;
+    session   : PAshSession;
     arguments : TAshText;
     success   : Boolean;
     console   : Boolean;
 
 begin
     Run := 1;
-    if not InitSession(session, arena, host) then begin
-        WriteError(session, 'Ash: could not initialize core module.');
+    session := PAshSession(ArenaAlloc(arena, SizeOf(TAshSession)));
+    if session = nil then begin
+        if host.WriteError <> nil then host.WriteError(host.Context, SESSION_ERROR, TextLength(SESSION_ERROR));
+        exit;
+    end;
+    if not InitSession(session^, arena, host) then begin
+        WriteError(session^, 'Ash: could not initialize core module.');
+        ArenaFree(arena, session);
         exit;
     end;
     arguments.Data := nil;
@@ -634,13 +859,14 @@ begin
     success := true;
     if host.LoadArguments <> nil then success := host.LoadArguments(host.Context, arena, arguments);
     console := (arguments.Length = 0) or (TextLength(arguments.Data) + 1 >= arguments.Length);
-    if success then success := RunArguments(session, arguments)
-    else WriteError(session, 'Ash: could not read launch arguments.');
+    if success then success := RunArguments(session^, arguments)
+    else WriteError(session^, 'Ash: could not read launch arguments.');
     ArenaFree(arena, arguments.Data);
-    CloseSession(session);
+    CloseSession(session^);
     if success then begin
-        if console then Run := 0 else Run := session.LastExitCode;
+        if console then Run := 0 else Run := session^.LastExitCode;
     end;
+    ArenaFree(arena, session);
 end;
 
 end.

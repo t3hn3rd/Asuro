@@ -11,6 +11,7 @@ function RegisterDataCommands(var arena : TAshArena; ownerModule : PAshModule) :
 implementation
 
 uses
+    ash.encoding,
     ash.runtime,
     ash.host,
     ash.values,
@@ -123,7 +124,21 @@ begin
     if PathArgument = nil then PathArgument := ParameterText(arguments, '-FilePath');
 end;
 
-function SaveBuffer(var session : TAshSession; path : PChar; var buffer : TTextBuffer; append, noClobber : Boolean) : Boolean;
+function FileEncoding(var session : TAshSession; arguments : PAshArgument; var kind : TAshEncodingKind; var bom, explicitEncoding : Boolean) : Boolean;
+var
+    argument : PAshArgument;
+
+begin
+    kind := aeUtf8;
+    bom := false;
+    argument := BoundArgument(arguments, '-Encoding');
+    explicitEncoding := argument <> nil;
+    if argument = nil then exit(true);
+    FileEncoding := ResolveEncoding(argument^.Resolved, argument^.Value, kind, bom);
+    if not FileEncoding then WriteError(session, 'Ash: unsupported text encoding.');
+end;
+
+function SaveBuffer(var session : TAshSession; path : PChar; var buffer : TTextBuffer; arguments : PAshArgument; append, noClobber : Boolean) : Boolean;
 var
     stream : TAshFileStream;
     mode   : TAshFileMode;
@@ -131,31 +146,68 @@ var
     size   : uint32;
     offset : uint32;
     count  : uint32;
+    encoding : TAshEncodingKind;
+    bom      : Boolean;
+    explicitEncoding : Boolean;
+    encoded  : PAshValue;
+    data     : PUInt8;
+    length   : uint32;
 
 begin
     SaveBuffer := false;
     if buffer.Failed or (path = nil) or (session.Host.OpenStream = nil) or
        (session.Host.WriteStream = nil) or (session.Host.CloseStream = nil) then exit;
+    if not FileEncoding(session, arguments, encoding, bom, explicitEncoding) then exit;
     if noClobber then begin
         if session.Host.ItemInfo = nil then exit;
         if session.Host.ItemInfo(session.Host.Context, path, kind, size) then exit;
     end;
     if not ShouldProcess(session, path, nil) then exit(true);
+    encoded := nil;
+    if not append then begin
+        encoded := EncodeText(session.Arena^, buffer.Data, buffer.Used, encoding, bom);
+        if encoded = nil then exit;
+    end;
     if append then mode := afmAppend else mode := afmReplace;
-    if not session.Host.OpenStream(session.Host.Context, path, mode, stream) then exit;
+    if not session.Host.OpenStream(session.Host.Context, path, mode, stream) then begin
+        ReleaseValue(session.Arena^, encoded);
+        exit;
+    end;
+    if append then begin
+        if stream.Device then begin
+            session.Host.CloseStream(session.Host.Context, stream);
+            exit;
+        end;
+        if stream.Offset > 0 then begin
+            bom := false;
+            if not explicitEncoding and not DetectFileEncoding(session.Host, path, encoding) then begin
+                session.Host.CloseStream(session.Host.Context, stream);
+                exit;
+            end;
+        end;
+        encoded := EncodeText(session.Arena^, buffer.Data, buffer.Used, encoding, bom);
+        if encoded = nil then begin
+            session.Host.CloseStream(session.Host.Context, stream);
+            exit;
+        end;
+    end;
+    data := encoded^.Bytes;
+    length := encoded^.ByteCount;
     if stream.Device then begin
-        count := session.Host.WriteStream(session.Host.Context, stream, buffer.Data, buffer.Used);
+        count := session.Host.WriteStream(session.Host.Context, stream, data, length);
         session.Host.CloseStream(session.Host.Context, stream);
-        exit(count = buffer.Used);
+        ReleaseValue(session.Arena^, encoded);
+        exit(count = length);
     end;
     offset := 0;
-    while offset < buffer.Used do begin
-        count := session.Host.WriteStream(session.Host.Context, stream, @buffer.Data[offset], buffer.Used - offset);
-        if (count = 0) or (count > buffer.Used - offset) then break;
+    while offset < length do begin
+        count := session.Host.WriteStream(session.Host.Context, stream, @data[offset], length - offset);
+        if (count = 0) or (count > length - offset) then break;
         inc(offset, count);
     end;
     session.Host.CloseStream(session.Host.Context, stream);
-    SaveBuffer := offset = buffer.Used;
+    ReleaseValue(session.Arena^, encoded);
+    SaveBuffer := offset = length;
 end;
 
 function FormatInput(var session : TAshSession; arguments : PAshArgument; var buffer : TTextBuffer) : Boolean;
@@ -208,7 +260,7 @@ var
 begin
     session := PAshSession(context);
     success := FormatInput(session^, arguments, buffer);
-    if success then success := SaveBuffer(session^, PathArgument(arguments), buffer,
+    if success then success := SaveBuffer(session^, PathArgument(arguments), buffer, arguments,
         BoundArgument(arguments, '-Append') <> nil, BoundArgument(arguments, '-NoClobber') <> nil);
     ArenaFree(session^.Arena^, buffer.Data);
     if not success then WriteError(session^, 'Out-File: could not write output.');
@@ -257,14 +309,29 @@ var
     item   : PAshValueItem;
     member : PAshProperty;
     digits : array[0..20] of char;
+    index  : uint32;
 
 begin
     if buffer.Failed then exit(false);
     if value = nil then AppendText(buffer, 'null')
     else case value^.Kind of
-        avText: JsonQuote(buffer, value^.Text);
-        avInteger, avDecimal: AppendText(buffer, ValueText(value, @digits[0]));
+        avText, avScriptBlock: JsonQuote(buffer, value^.Text);
+        avEncoding: JsonQuote(buffer, EncodingWebName(value^.EncodingKind));
+        avStream: JsonQuote(buffer, ValueTypeName(value));
+        avInteger: AppendText(buffer, IntegerText(value^.Number, @digits[0]));
+        avUnsigned, avDecimal: AppendText(buffer, ValueText(value, @digits[0]));
         avBoolean: if value^.Truth then AppendText(buffer, 'true') else AppendText(buffer, 'false');
+        avReference: begin
+            if depth > maxDepth then exit(false);
+            AppendChar(buffer, '{');
+            JsonIndent(buffer, depth + 1, compress);
+            JsonQuote(buffer, 'Value');
+            AppendChar(buffer, ':');
+            if not compress then AppendChar(buffer, ' ');
+            if not WriteJson(buffer, value^.ReferencedValue, depth + 1, maxDepth, compress) then exit(false);
+            JsonIndent(buffer, depth, compress);
+            AppendChar(buffer, '}');
+        end;
         avArray: begin
             if depth > maxDepth then exit(false);
             AppendChar(buffer, '[');
@@ -276,6 +343,19 @@ begin
                 if item <> nil then AppendChar(buffer, ',');
             end;
             if value^.First <> nil then JsonIndent(buffer, depth, compress);
+            AppendChar(buffer, ']');
+        end;
+        avBytes: begin
+            if depth > maxDepth then exit(false);
+            AppendChar(buffer, '[');
+            index := 0;
+            while index < value^.ByteCount do begin
+                if index <> 0 then AppendChar(buffer, ',');
+                JsonIndent(buffer, depth + 1, compress);
+                AppendText(buffer, UInt32Text(value^.Bytes[index], @digits[0]));
+                inc(index);
+            end;
+            if index <> 0 then JsonIndent(buffer, depth, compress);
             AppendChar(buffer, ']');
         end;
         avObject, avHashtable: begin
@@ -445,6 +525,7 @@ var
     start   : PChar;
     member  : PAshValue;
     number  : sint64;
+    wide    : uint64;
     fraction : TAshDecimal;
     closing : char;
     success : Boolean;
@@ -492,6 +573,7 @@ begin
             text := CopySpan(reader.Arena^, start, PtrUInt(reader.Source) - PtrUInt(start));
             if text = nil then exit;
             if ParseInteger(text, number) then value := NewInteger(reader.Arena^, number)
+            else if ParseUnsigned(text, wide) then value := NewUnsignedInteger(reader.Arena^, wide)
             else if ParseDecimal(text, fraction) then value := NewDecimal(reader.Arena^, fraction);
             ArenaFree(reader.Arena^, text);
             exit(value <> nil);
@@ -599,8 +681,28 @@ begin
     if CsvDelimiter then delimiter := text^;
 end;
 
-procedure WriteCsvField(var buffer : TTextBuffer; text : PChar);
+procedure WriteCsvField(var buffer : TTextBuffer; text : PChar; delimiter : char; quoteMode : PChar);
+var
+    cursor : PChar;
+    quoted : Boolean;
+
 begin
+    quoted := not SameName(quoteMode, 'Never');
+    if SameName(quoteMode, 'AsNeeded') then begin
+        quoted := false;
+        cursor := text;
+        if cursor <> nil then while cursor^ <> #0 do begin
+            if (cursor^ = delimiter) or (cursor^ in ['"', #10, #13]) then begin
+                quoted := true;
+                break;
+            end;
+            inc(cursor);
+        end;
+    end;
+    if not quoted then begin
+        AppendText(buffer, text);
+        exit;
+    end;
     AppendChar(buffer, '"');
     if text <> nil then while text^ <> #0 do begin
         if text^ = '"' then AppendChar(buffer, '"');
@@ -610,60 +712,166 @@ begin
     AppendChar(buffer, '"');
 end;
 
-function CmdExportCsv(context : Pointer; arguments : PAshArgument) : Boolean;
+function FinishCsvRecord(var session : TAshSession; var buffer : TTextBuffer; convert : Boolean) : Boolean;
+begin
+    if buffer.Failed then exit(false);
+    if convert then begin
+        FinishCsvRecord := EmitTextValue(session, buffer.Data);
+        buffer.Used := 0;
+        if buffer.Data <> nil then buffer.Data^ := #0;
+    end else begin
+        AppendChar(buffer, #10);
+        FinishCsvRecord := not buffer.Failed;
+    end;
+end;
+
+function ReadCsvRow(var arena : TAshArena; var cursor : PChar; delimiter : char; var row : PAshValue) : Boolean; forward;
+
+function PrepareCsvHeaders(var session : TAshSession; arguments : PAshArgument; first : PAshValue; delimiter : char; append : Boolean; var buffer : TTextBuffer; var headers : PAshValue; var existing : Boolean) : Boolean;
+var
+    path     : PChar;
+    itemKind : TAshDirectoryKind;
+    size     : uint32;
+    encoding : TAshEncodingKind;
+    bom      : Boolean;
+    explicitEncoding : Boolean;
+    text     : PAshValue;
+    cursor   : PChar;
+    member   : PAshProperty;
+    name     : PAshValue;
+    success  : Boolean;
+    rejectedNul : Boolean;
+
+begin
+    headers := nil;
+    existing := false;
+    if append then begin
+        path := PathArgument(arguments);
+        if (path = nil) or (session.Host.ItemInfo = nil) or not FileEncoding(session, arguments, encoding, bom, explicitEncoding) then exit(false);
+        if session.Host.ItemInfo(session.Host.Context, path, itemKind, size) and (size > 0) then begin
+            text := ReadEncodedText(session.Arena^, session.Host, path, encoding, rejectedNul);
+            if text = nil then begin
+                if rejectedNul then WriteError(session, 'Export-Csv: existing file contains embedded NUL text.');
+                exit(false);
+            end;
+            cursor := text^.Text;
+            existing := cursor^ <> #0;
+            success := true;
+            if existing then begin
+                size := TextLength(cursor);
+                if not (cursor[size - 1] in [#10, #13]) then AppendChar(buffer, #10);
+                if StartsWithName(cursor, '#TYPE ', 6) then begin
+                    while not (cursor^ in [#0, #10, #13]) do inc(cursor);
+                    if cursor^ = #13 then inc(cursor);
+                    if cursor^ = #10 then inc(cursor);
+                end;
+                if (BoundArgument(arguments, '-NoHeader') = nil) and (cursor^ <> #0) then
+                    success := ReadCsvRow(session.Arena^, cursor, delimiter, headers);
+            end;
+            ReleaseValue(session.Arena^, text);
+            if not success then exit(false);
+        end;
+    end;
+    if headers <> nil then exit(true);
+    headers := NewArray(session.Arena^);
+    if headers = nil then exit(false);
+    success := true;
+    member := first^.Properties;
+    while success and (member <> nil) do begin
+        name := NewText(session.Arena^, member^.Name);
+        success := (name <> nil) and AppendValue(session.Arena^, headers, name);
+        ReleaseValue(session.Arena^, name);
+        member := member^.Next;
+    end;
+    PrepareCsvHeaders := success;
+end;
+
+function WriteCsv(context : Pointer; arguments : PAshArgument; convert : Boolean) : Boolean;
 var
     session : PAshSession;
     values  : PAshValue;
     item    : PAshValueItem;
-    header  : PAshProperty;
+    header  : PAshValueItem;
+    headers : PAshValue;
     member  : PAshProperty;
     first   : PAshValue;
     buffer  : TTextBuffer;
     delimiter : char;
     digits  : array[0..20] of char;
+    quoteMode : PChar;
     success : Boolean;
+    append  : Boolean;
+    existing : Boolean;
 
 begin
     session := PAshSession(context);
+    quoteMode := ParameterText(arguments, '-UseQuotes');
+    if quoteMode = nil then quoteMode := 'Always';
+    if not SameName(quoteMode, 'Always') and not SameName(quoteMode, 'AsNeeded') and not SameName(quoteMode, 'Never') then exit(false);
     if not CsvDelimiter(arguments, delimiter) or not PipelineValues(session^, arguments, values) then exit(false);
     InitBuffer(buffer, session^.Arena^);
     item := values^.First;
+    if (item <> nil) and (item^.Next = nil) and (item^.Value <> nil) and (item^.Value^.Kind = avArray) then item := item^.Value^.First;
+    if convert and (item = nil) then begin
+        ReleaseValue(session^.Arena^, values);
+        exit(true);
+    end;
     success := item <> nil;
+    append := not convert and (BoundArgument(arguments, '-Append') <> nil);
+    headers := nil;
+    existing := false;
     first := nil;
     if success then begin
         first := item^.Value;
         success := (first <> nil) and (first^.Kind in [avObject, avHashtable]);
     end;
-    if success then begin
-        header := first^.Properties;
+    if success then success := PrepareCsvHeaders(session^, arguments, first, delimiter, append, buffer, headers, existing);
+    if success and not existing and (BoundArgument(arguments, '-IncludeTypeInformation') <> nil) then begin
+        AppendText(buffer, '#TYPE ');
+        AppendText(buffer, ValueTypeName(first));
+        success := FinishCsvRecord(session^, buffer, convert);
+    end;
+    if success and not existing and (BoundArgument(arguments, '-NoHeader') = nil) then begin
+        header := headers^.First;
         while header <> nil do begin
-            WriteCsvField(buffer, header^.Name);
+            WriteCsvField(buffer, header^.Value^.Text, delimiter, quoteMode);
             header := header^.Next;
             if header <> nil then AppendChar(buffer, delimiter);
         end;
-        AppendChar(buffer, #10);
+        success := FinishCsvRecord(session^, buffer, convert);
     end;
     while success and (item <> nil) do begin
         success := (item^.Value <> nil) and (item^.Value^.Kind in [avObject, avHashtable]);
         if success then begin
-            header := first^.Properties;
-            while header <> nil do begin
-                member := FindProperty(item^.Value, header^.Name);
-                if member = nil then WriteCsvField(buffer, '')
-                else WriteCsvField(buffer, ValueText(member^.Value, @digits[0]));
+            header := headers^.First;
+            while success and (header <> nil) do begin
+                member := FindProperty(item^.Value, header^.Value^.Text);
+                if (member = nil) and existing then success := false
+                else if member = nil then WriteCsvField(buffer, '', delimiter, quoteMode)
+                else WriteCsvField(buffer, ValueText(member^.Value, @digits[0]), delimiter, quoteMode);
                 header := header^.Next;
                 if header <> nil then AppendChar(buffer, delimiter);
             end;
-            AppendChar(buffer, #10);
-            success := not buffer.Failed;
+            if success then success := FinishCsvRecord(session^, buffer, convert);
         end;
         item := item^.Next;
     end;
-    if success then success := SaveBuffer(session^, PathArgument(arguments), buffer, false, BoundArgument(arguments, '-NoClobber') <> nil);
-    if not success then WriteError(session^, 'Export-Csv: expected object input and a writable file.');
+    if success and not convert then success := SaveBuffer(session^, PathArgument(arguments), buffer, arguments, append, BoundArgument(arguments, '-NoClobber') <> nil);
+    if not success then WriteError(session^, 'CSV: expected object input and valid output.');
     ArenaFree(session^.Arena^, buffer.Data);
     ReleaseValue(session^.Arena^, values);
-    CmdExportCsv := success;
+    ReleaseValue(session^.Arena^, headers);
+    WriteCsv := success;
+end;
+
+function CmdExportCsv(context : Pointer; arguments : PAshArgument) : Boolean;
+begin
+    CmdExportCsv := WriteCsv(context, arguments, false);
+end;
+
+function CmdConvertToCsv(context : Pointer; arguments : PAshArgument) : Boolean;
+begin
+    CmdConvertToCsv := WriteCsv(context, arguments, true);
 end;
 
 function ReadCsvField(var arena : TAshArena; var cursor : PChar; delimiter : char; var field : PAshValue) : Boolean;
@@ -729,59 +937,252 @@ begin
     ReadCsvRow := success;
 end;
 
-function CmdImportCsv(context : Pointer; arguments : PAshArgument) : Boolean;
+function ReadCsvRecords(var session : TAshSession; cursor : PChar; delimiter : char; arguments : PAshArgument) : Boolean;
 var
-    session : PAshSession;
-    text    : TAshText;
-    path    : PChar;
-    cursor  : PChar;
     headers : PAshValue;
     row     : PAshValue;
     recordValue : PAshValue;
     name    : PAshValueItem;
     field   : PAshValueItem;
-    delimiter : char;
     success : Boolean;
 
 begin
-    session := PAshSession(context);
-    path := PathArgument(arguments);
-    if (path = nil) or (session^.Host.LoadText = nil) or not CsvDelimiter(arguments, delimiter) then exit(false);
-    if not session^.Host.LoadText(session^.Host.Context, path, session^.Arena^, text) then begin
-        WriteError(session^, 'Import-Csv: could not read file.');
-        exit(false);
+    if cursor = nil then exit(true);
+    if StartsWithName(cursor, '#TYPE ', 6) then begin
+        while not (cursor^ in [#0, #10, #13]) do inc(cursor);
+        if cursor^ = #13 then inc(cursor);
+        if cursor^ = #10 then inc(cursor);
     end;
-    cursor := text.Data;
-    if (text.Length >= 3) and (cursor[0] = #$EF) and (cursor[1] = #$BB) and (cursor[2] = #$BF) then inc(cursor, 3);
     headers := nil;
-    success := true;
-    if cursor^ <> #0 then success := ReadCsvRow(session^.Arena^, cursor, delimiter, headers);
+    success := AppendModulePatterns(session.Arena^, arguments, '-Header', headers);
+    if success and (headers = nil) and (cursor^ <> #0) then success := ReadCsvRow(session.Arena^, cursor, delimiter, headers);
     while success and (headers <> nil) and (cursor^ <> #0) do begin
         row := nil;
-        success := ReadCsvRow(session^.Arena^, cursor, delimiter, row);
+        success := ReadCsvRow(session.Arena^, cursor, delimiter, row);
         recordValue := nil;
         if success then begin
-            recordValue := NewObject(session^.Arena^);
+            recordValue := NewObject(session.Arena^);
             success := recordValue <> nil;
             name := headers^.First;
             field := row^.First;
             while success and (name <> nil) do begin
                 if (name^.Value^.Text^ = #0) or (FindProperty(recordValue, name^.Value^.Text) <> nil) then success := false
                 else if field <> nil then begin
-                    success := AddProperty(session^.Arena^, recordValue, name^.Value^.Text, field^.Value, true);
+                    success := AddProperty(session.Arena^, recordValue, name^.Value^.Text, field^.Value, true);
                     field := field^.Next;
-                end else success := AddTextProperty(session^.Arena^, recordValue, name^.Value^.Text, '', true);
+                end else success := AddTextProperty(session.Arena^, recordValue, name^.Value^.Text, '', true);
                 name := name^.Next;
             end;
         end;
-        if success then success := EmitSingleValue(session^, recordValue);
-        ReleaseValue(session^.Arena^, recordValue);
-        ReleaseValue(session^.Arena^, row);
+        if success then success := EmitSingleValue(session, recordValue);
+        ReleaseValue(session.Arena^, recordValue);
+        ReleaseValue(session.Arena^, row);
     end;
-    ReleaseValue(session^.Arena^, headers);
-    ArenaFree(session^.Arena^, text.Data);
-    if not success then WriteError(session^, 'Import-Csv: invalid CSV header or record.');
-    CmdImportCsv := success;
+    ReleaseValue(session.Arena^, headers);
+    if not success then WriteError(session, 'CSV: invalid CSV header or record.');
+    ReadCsvRecords := success;
+end;
+
+function CmdImportCsv(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session   : PAshSession;
+    text      : PAshValue;
+    path      : PChar;
+    cursor    : PChar;
+    delimiter : char;
+    encoding  : TAshEncodingKind;
+    bom       : Boolean;
+    explicitEncoding : Boolean;
+    rejectedNul : Boolean;
+
+begin
+    session := PAshSession(context);
+    path := PathArgument(arguments);
+    if (path = nil) or not CsvDelimiter(arguments, delimiter) or not FileEncoding(session^, arguments, encoding, bom, explicitEncoding) then exit(false);
+    text := ReadEncodedText(session^.Arena^, session^.Host, path, encoding, rejectedNul);
+    if text = nil then begin
+        if rejectedNul then WriteError(session^, 'Import-Csv: file contains embedded NUL text.')
+        else WriteError(session^, 'Import-Csv: could not read file.');
+        exit(false);
+    end;
+    cursor := text^.Text;
+    CmdImportCsv := ReadCsvRecords(session^, cursor, delimiter, arguments);
+    ReleaseValue(session^.Arena^, text);
+end;
+
+function CmdConvertFromCsv(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session   : PAshSession;
+    values    : PAshValue;
+    item      : PAshValueItem;
+    buffer    : TTextBuffer;
+    delimiter : char;
+    success   : Boolean;
+
+begin
+    session := PAshSession(context);
+    if not CsvDelimiter(arguments, delimiter) or not PipelineValues(session^, arguments, values) then exit(false);
+    InitBuffer(buffer, session^.Arena^);
+    item := values^.First;
+    if (item <> nil) and (item^.Next = nil) and (item^.Value <> nil) and (item^.Value^.Kind = avArray) then item := item^.Value^.First;
+    success := true;
+    while success and (item <> nil) do begin
+        success := (item^.Value <> nil) and (item^.Value^.Kind = avText);
+        if success then begin
+            AppendText(buffer, item^.Value^.Text);
+            if (buffer.Used = 0) or not (buffer.Data[buffer.Used - 1] in [#10, #13]) then AppendChar(buffer, #10);
+            success := not buffer.Failed;
+        end;
+        item := item^.Next;
+    end;
+    if success then success := ReadCsvRecords(session^, buffer.Data, delimiter, arguments);
+    ArenaFree(session^.Arena^, buffer.Data);
+    ReleaseValue(session^.Arena^, values);
+    CmdConvertFromCsv := success;
+end;
+
+function ReadStringData(var session : TAshSession; text : PChar; delimiter : char) : Boolean;
+var
+    resultValue : PAshValue;
+    name        : PChar;
+    start       : PChar;
+    finish      : PChar;
+    cursor      : PChar;
+    buffer      : TTextBuffer;
+    success     : Boolean;
+    ch          : char;
+
+begin
+    resultValue := NewHashtable(session.Arena^);
+    success := resultValue <> nil;
+    while success and (text^ <> #0) do begin
+        start := text;
+        while not (text^ in [#0, #10, #13]) do inc(text);
+        finish := text;
+        while (start < finish) and (start^ in [' ', #9]) do inc(start);
+        if (start < finish) and (start^ <> '#') then begin
+            cursor := start;
+            while (cursor < finish) and (cursor^ <> delimiter) do inc(cursor);
+            if cursor = finish then begin
+                success := false;
+                break;
+            end;
+            name := nil;
+            if cursor > start then begin
+                name := CopySpan(session.Arena^, start, PtrUInt(cursor) - PtrUInt(start));
+                if name <> nil then begin
+                    start := @name[TextLength(name)];
+                    while (start > name) and (PChar(PtrUInt(start) - 1)^ in [' ', #9]) do begin
+                        dec(start);
+                        start^ := #0;
+                    end;
+                end;
+            end;
+            inc(cursor);
+            while (cursor < finish) and (cursor^ in [' ', #9]) do inc(cursor);
+            while (finish > cursor) and (PChar(PtrUInt(finish) - 1)^ in [' ', #9]) do dec(finish);
+            InitBuffer(buffer, session.Arena^);
+            AppendText(buffer, '');
+            while success and (cursor < finish) do begin
+                ch := cursor^;
+                inc(cursor);
+                if ch = '\' then begin
+                    if cursor = finish then begin
+                        success := false;
+                        break;
+                    end;
+                    ch := cursor^;
+                    inc(cursor);
+                    case ch of
+                        'n': ch := #10;
+                        'r': ch := #13;
+                        't': ch := #9;
+                        'a': ch := #7;
+                        'b': ch := #8;
+                        'f': ch := #12;
+                        'v': ch := #11;
+                        '\': ch := '\';
+                        else success := false;
+                    end;
+                end;
+                AppendChar(buffer, ch);
+            end;
+            success := success and not buffer.Failed and (name <> nil) and (name^ <> #0) and
+                (FindProperty(resultValue, name) = nil) and AddTextProperty(session.Arena^, resultValue, name, buffer.Data, true);
+            ArenaFree(session.Arena^, name);
+            ArenaFree(session.Arena^, buffer.Data);
+        end;
+        if text^ = #13 then inc(text);
+        if text^ = #10 then inc(text);
+    end;
+    if success then success := EmitSingleValue(session, resultValue);
+    ReleaseValue(session.Arena^, resultValue);
+    if not success then WriteError(session, 'ConvertFrom-StringData: invalid or duplicate key, delimiter or escape.');
+    ReadStringData := success;
+end;
+
+function CmdConvertFromStringData(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session   : PAshSession;
+    values    : PAshValue;
+    item      : PAshValueItem;
+    delimiter : char;
+    text      : PChar;
+    success   : Boolean;
+
+begin
+    session := PAshSession(context);
+    delimiter := '=';
+    text := ParameterText(arguments, '-Delimiter');
+    if text <> nil then begin
+        if (TextLength(text) <> 1) or (text^ in [#10, #13]) then exit(false);
+        delimiter := text^;
+    end;
+    if not PipelineInputValues(session^, arguments, '-StringData', values) then exit(false);
+    item := values^.First;
+    if (item <> nil) and (item^.Next = nil) and (item^.Value <> nil) and (item^.Value^.Kind = avArray) then item := item^.Value^.First;
+    success := true;
+    while success and (item <> nil) do begin
+        success := (item^.Value <> nil) and (item^.Value^.Kind = avText) and ReadStringData(session^, item^.Value^.Text, delimiter);
+        item := item^.Next;
+    end;
+    ReleaseValue(session^.Arena^, values);
+    CmdConvertFromStringData := success;
+end;
+
+function CmdTeeObject(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    values  : PAshValue;
+    value   : PAshValue;
+    name    : PChar;
+    path    : PChar;
+    buffer  : TTextBuffer;
+    success : Boolean;
+
+begin
+    session := PAshSession(context);
+    name := ParameterText(arguments, '-Variable');
+    path := PathArgument(arguments);
+    if (name = nil) = (path = nil) then begin
+        WriteError(session^, 'Tee-Object: specify Variable or FilePath.');
+        exit(false);
+    end;
+    if not PipelineValues(session^, arguments, values) then exit(false);
+    if name <> nil then begin
+        value := values;
+        if values^.Count = 1 then value := values^.First^.Value
+        else if values^.Count = 0 then value := nil;
+        success := StoreNamedValue(session^, name, value);
+    end else begin
+        InitBuffer(buffer, session^.Arena^);
+        success := FormatValue(session^.Arena^, values, @buffer, @CaptureFormatted) and
+            SaveBuffer(session^, path, buffer, arguments, BoundArgument(arguments, '-Append') <> nil, false);
+        ArenaFree(session^.Arena^, buffer.Data);
+    end;
+    if success then success := EmitValue(session^, values);
+    ReleaseValue(session^.Arena^, values);
+    CmdTeeObject := success;
 end;
 
 function ContainsText(text, pattern : PChar; sensitive : Boolean) : Boolean;
@@ -870,7 +1271,7 @@ var
     start   : PChar;
     line    : PChar;
     number  : uint32;
-    text    : TAshText;
+    text    : PAshValue;
     values  : PAshValue;
     item    : PAshValueItem;
     value   : PAshValue;
@@ -880,11 +1281,16 @@ var
     regex   : TAshRegex;
     simple  : Boolean;
     budget  : uint32;
+    encoding : TAshEncodingKind;
+    bom      : Boolean;
+    explicitEncoding : Boolean;
+    rejectedNul : Boolean;
 
 begin
     session := PAshSession(context);
     pattern := ParameterText(arguments, '-Pattern');
     if pattern = nil then exit(false);
+    if not FileEncoding(session^, arguments, encoding, bom, explicitEncoding) then exit(false);
     simple := BoundArgument(arguments, '-SimpleMatch') <> nil;
     if not simple and not CompileRegex(session^.Arena^, pattern, BoundArgument(arguments, '-CaseSensitive') <> nil, regex) then begin
         WriteError(session^, 'Select-String: invalid or unsupported regular expression.');
@@ -896,12 +1302,14 @@ begin
     found := false;
     success := true;
     if path <> nil then begin
-        if (session^.Host.LoadText = nil) or not session^.Host.LoadText(session^.Host.Context, path, session^.Arena^, text) then begin
+        text := ReadEncodedText(session^.Arena^, session^.Host, path, encoding, rejectedNul);
+        if text = nil then begin
             if not simple then FreeRegex(session^.Arena^, regex);
-            WriteError(session^, 'Select-String: could not read file.');
+            if rejectedNul then WriteError(session^, 'Select-String: file contains embedded NUL text.')
+            else WriteError(session^, 'Select-String: could not read file.');
             exit(false);
         end;
-        cursor := text.Data;
+        cursor := text^.Text;
         while success and (cursor^ <> #0) do begin
             start := cursor;
             while not (cursor^ in [#0, #10, #13]) do inc(cursor);
@@ -913,7 +1321,7 @@ begin
             if cursor^ = #10 then inc(cursor);
             inc(number);
         end;
-        ArenaFree(session^.Arena^, text.Data);
+        ReleaseValue(session^.Arena^, text);
     end else begin
         if not PipelineValues(session^, arguments, values) then begin
             if not simple then FreeRegex(session^.Arena^, regex);
@@ -939,6 +1347,28 @@ end;
 function RegisterDataCommands(var arena : TAshArena; ownerModule : PAshModule) : Boolean;
 begin
     RegisterDataCommands :=
+        AddNativeCommand(arena, ownerModule, 'Tee-Object', @CmdTeeObject, true) and
+        AddParameter(arena, ownerModule, 'Tee-Object', '-InputObject', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Tee-Object', '-FilePath', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'Tee-Object', '-LiteralPath', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Tee-Object', '-Variable', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Tee-Object', '-Append', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Tee-Object', '-Encoding', apkValue, -1, true) and
+        SetAlias(arena, ownerModule, 'tee', 'Tee-Object') and
+        AddNativeCommand(arena, ownerModule, 'ConvertTo-Csv', @CmdConvertToCsv, true) and
+        AddParameter(arena, ownerModule, 'ConvertTo-Csv', '-InputObject', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'ConvertTo-Csv', '-Delimiter', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'ConvertTo-Csv', '-NoTypeInformation', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'ConvertTo-Csv', '-IncludeTypeInformation', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'ConvertTo-Csv', '-NoHeader', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'ConvertTo-Csv', '-UseQuotes', apkValue, -1, true) and
+        AddNativeCommand(arena, ownerModule, 'ConvertFrom-Csv', @CmdConvertFromCsv, true) and
+        AddParameter(arena, ownerModule, 'ConvertFrom-Csv', '-InputObject', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'ConvertFrom-Csv', '-Delimiter', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'ConvertFrom-Csv', '-Header', apkList, -1, true) and
+        AddNativeCommand(arena, ownerModule, 'ConvertFrom-StringData', @CmdConvertFromStringData, true) and
+        AddParameter(arena, ownerModule, 'ConvertFrom-StringData', '-StringData', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'ConvertFrom-StringData', '-Delimiter', apkValue, -1, true) and
         AddNativeCommand(arena, ownerModule, 'Out-String', @CmdOutString, true) and
         AddParameter(arena, ownerModule, 'Out-String', '-InputObject', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Out-String', '-Stream', apkSwitch, -1, true) and
@@ -948,12 +1378,14 @@ begin
         AddParameter(arena, ownerModule, 'Out-File', '-FilePath', apkValue, 0, true) and
         AddParameter(arena, ownerModule, 'Out-File', '-LiteralPath', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Out-File', '-Append', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Out-File', '-Encoding', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Out-File', '-NoClobber', apkSwitch, -1, true) and
         AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'Out-File')) and
         AddNativeCommand(arena, ownerModule, 'Select-String', @CmdSelectString, true) and
         AddParameter(arena, ownerModule, 'Select-String', '-Pattern', apkValue, 0, true) and
         AddParameter(arena, ownerModule, 'Select-String', '-Path', apkValue, 1, true) and
         AddParameter(arena, ownerModule, 'Select-String', '-LiteralPath', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Select-String', '-Encoding', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Select-String', '-InputObject', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Select-String', '-SimpleMatch', apkSwitch, -1, true) and
         AddParameter(arena, ownerModule, 'Select-String', '-CaseSensitive', apkSwitch, -1, true) and
@@ -977,14 +1409,21 @@ begin
         AddParameter(arena, ownerModule, 'Import-Csv', '-Path', apkValue, 0, true) and
         AddParameter(arena, ownerModule, 'Import-Csv', '-LiteralPath', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Import-Csv', '-Delimiter', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Import-Csv', '-Encoding', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Import-Csv', '-Header', apkList, -1, true) and
         SetAlias(arena, ownerModule, 'ipcsv', 'Import-Csv') and
         AddNativeCommand(arena, ownerModule, 'Export-Csv', @CmdExportCsv, true) and
         AddParameter(arena, ownerModule, 'Export-Csv', '-Path', apkValue, 0, true) and
         AddParameter(arena, ownerModule, 'Export-Csv', '-LiteralPath', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Export-Csv', '-InputObject', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Export-Csv', '-Delimiter', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Export-Csv', '-Encoding', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Export-Csv', '-NoTypeInformation', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Export-Csv', '-IncludeTypeInformation', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Export-Csv', '-NoHeader', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Export-Csv', '-UseQuotes', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Export-Csv', '-NoClobber', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Export-Csv', '-Append', apkSwitch, -1, true) and
         AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'Export-Csv')) and
         SetAlias(arena, ownerModule, 'epcsv', 'Export-Csv');
 end;

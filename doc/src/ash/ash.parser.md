@@ -29,3 +29,9 @@ CmdletBinding recognizes SupportsShouldProcess and ConfirmImpact. The expression
 Expression and command-argument recognition includes fractional and exponent literals, decimal type annotations and fractional validation ranges. Member argument spans also support ordinary string and collection methods. Comma-separated expressions bind above comparison and regex operators, allowing replacement operands and collection joins to be evaluated as expressions.
 
 Expression-start detection recognises adjacent arithmetic operands and operators, allowing compact numeric expressions to use the existing expression evaluator.
+
+Command-argument parsing distinguishes unquoted splatting variables such as `@options` from quoted text, array literals and hashtable literals. The argument retains the splat marker for runtime expansion. The shared type parser also recognises `[ref]` parameter declarations.
+
+Function and script parameter declarations can retain custom class and enum type names for runtime binding. Static property assignment targets use the same assignment parser as ordinary variable and member targets. The dedicated type declaration parser is documented in [ash.types](ash.types.md).
+
+Opening braces are valid expression starts for scriptblock literals, including values in hashtables and variable assignments. The parser reuses balanced block scanning and preserves the block source for evaluation by the runtime.

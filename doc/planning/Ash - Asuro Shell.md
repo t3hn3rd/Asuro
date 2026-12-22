@@ -497,3 +497,109 @@ Text methods cover case conversion, trimming, substring extraction, literal repl
 The initial implementations retain bounded memory use and portable host independence. Regex lookaround, backreferences, Unicode character categories, culture-aware string operations, static methods, generalized overload resolution, additional numeric types and precision, richer collection types and remaining operator semantics continue on the compatibility roadmap.
 
 Reference behavior follows [PowerShell comparison operators](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_comparison_operators), [regular expressions](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_regular_expressions) and [arithmetic operators](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_arithmetic_operators).
+
+## VFS public API migration (Ash 1.14.0)
+
+Ash now uses public VFS handles, status-aware offset transfers, revision waits, directory records, type and size queries, creation and replacement dispositions, and explicit Clear through the Asuro host adapter. This allows Set-Content to replace an existing registry value through its whole-value write contract without deleting and recreating the key. Clear-Content and empty replacements use the separate portable clear operation and report a provider rejection.
+
+The remaining path helpers, unsupported filesystem mutation compatibility calls, sequential device I/O and pending empty-file creation require further public API work. No underlying VFS or filesystem changes are included in this migration.
+
+## Binary data and notifications (Ash 1.15.0)
+
+Ash supports fixed-width signed and unsigned integer casts, compact mutable Byte[] values, portable BitConverter and Base64 conversions, and raw byte reads and writes through the content cmdlets. Typed values retain integer width information for binary conversion. Binary buffers remain arena-owned and can be assigned, indexed, enumerated and passed through pipelines. General numeric promotion, encoding classes and additional static overloads remain compatibility work.
+
+Get-Content -Wait and Watch-Item build on the portable notification callbacks and existing public VFS revision API. Watch-Item supports object, children and subtree scopes, a previous revision and an optional timeout. The registry provider currently supports subtree notifications at `/cfg`. Ordinary disk-file notification support requires separate review of the underlying providers. Live output is available directly at the console; continuous captured object pipelines remain outstanding.
+
+Reference behavior follows [BitConverter](https://learn.microsoft.com/dotnet/api/system.bitconverter) and [Get-Content](https://learn.microsoft.com/powershell/module/microsoft.powershell.management/get-content).
+
+## Remaining Core milestones
+
+- Expand language compatibility with richer conversions, operators, static members and further binding semantics.
+- Expand module compatibility with independent import scopes, multiple import publications and remaining descriptor and import options.
+- Expand standard cmdlet parameter parity, formatting and diagnostics, with continuous object pipelines and richer binary and text encoding support.
+- Verify the installed Asuro.Core.Registry script module through a real Asuro boot, including typed value round trips, mutation confirmation, change notifications and persistence.
+
+## Completion responsiveness (Ash 1.16.0)
+
+Registered command and parameter completion resolves from memory without triggering executable discovery. PATH discovery is deferred until a command prefix has no registered match, and cached executable names participate in subsequent completion cycles. Filesystem path completion reuses a parent-directory snapshot across editing and cycling, supports relative and absolute paths, quotes names containing shell syntax, appends directory separators and filters location changes to directory candidates. End-of-line updates redraw only the changed suffix. The Asuro host reads directory records in 4 KiB batches. Runtime latency still requires user verification.
+
+Ash 1.16.1 treats file and link entries in PATH directories as command candidates directly from directory listings. This removes per-candidate signature reads from completion and Get-Command discovery. Executable signatures are validated at invocation.
+
+## Splatting and reference parameters (Ash 1.17.0)
+
+Hashtable splatting supplies named arguments to cmdlets, functions and script files, and array and byte-array splatting supplies positional arguments with their original types. Explicit named parameters override matching splatted entries, including aliases resolved through the shared binder. Positional splats also work with native and WASM applications. Ordinary false native cmdlet switches are omitted, and common diagnostic and confirmation switches retain explicit false semantics. Splatting script-block values and the remaining binding edge cases require further compatibility work.
+
+Scoped variable storage is reference-counted. `[ref]$variable` creates a reference to existing storage, which can be passed to `[ref]` parameters and modified through `.Value`. References can escape local scopes safely, and direct cyclic assignments are rejected. Reference casts of literals and fully qualified PSReference casts provide independent value holders. General .NET by-reference method interoperability remains outside the current portable subset. See [PowerShell splatting](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_splatting) and [reference types](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_ref).
+
+## Classes and enums (Ash 1.18.0)
+
+Ash adds portable class and enum declarations with typed instance and static properties, constructors, typed methods, hidden members, single inheritance and base constructor chaining. Instance methods use scoped `$this` and explicit return values. Static constructors initialize once when the class is first used. Overload selection uses argument count and supported type conversions. Class and enum types can be used in function and script parameter declarations. Instances integrate with structured pipelines and table formatting, and Get-Member supports hidden and static members. Module-defined types are visible within the session after import, and existing instances retain their class definitions after removal.
+
+Enums support signed 32-bit integral labels, decimal and hexadecimal assignments, automatic consecutive values, string and numeric casts, comparisons and bitwise operations. Full overload resolution, parse-time `using module`, method and property attributes, interface support, typed variable declarations, type-test operators, additional enum underlying types, Flags and type completion remain outstanding. Base types must be declared before derived types in the current session. Reference behavior follows [PowerShell classes](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_classes) and [enumerations](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_enum).
+
+## Module exports, nested modules and import publication (Ash 1.19.0)
+
+Script modules own aliases and can selectively export functions, aliases and variables. Descriptor export fields restrict the selected members. Explicitly exported variables retain live reference-counted module storage while imported, and removing a module restores earlier shadowed variable bindings. NestedModules accepts script modules and descriptors, including relative paths and version specifications. Nested modules have an independent private scope, are owned by their parent, and expose selected exports through the parent. Manifest-only modules may specify NestedModules without RootModule.
+
+Import-Module supports Function, Alias and Variable selection and command name Prefix, including the descriptor's DefaultCommandPrefix. One public publication per top-level module is active, and a repeated explicit import can replace its prefix and filters without rerunning initialization. NoClobber protects existing published command names and variable bindings. Get-Module exposes exported aliases, variable records and nested module metadata. Independent import scopes, simultaneous publications, scripts-to-process, binary modules and package repositories remain compatibility work. Reference behavior follows [Export-ModuleMember](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/export-modulemember), [Import-Module](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/import-module) and [module manifests](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_module_manifests).
+
+## Standard object, data and session cmdlets (Ash 1.20.0)
+
+New-Object constructs portable values and registered Ash classes. Add-Member supports note properties and hashtable-provided members. Out-Null discards success output and Tee-Object captures it while continuing the object pipeline. ConvertTo-Csv and ConvertFrom-Csv share the file CSV implementation, with delimiters, explicit import headers, header suppression, type information and configurable quoting. ConvertFrom-StringData converts key-value text into portable hashtables.
+
+Named location stacks support Push-Location, Pop-Location, Get-Location -Stack and Set-Location -StackName. New-Alias, Remove-Alias, New-Variable, Clear-History and Invoke-History extend session management with shared parameter completion and available ShouldProcess behavior. Each new command has authored Core help and regression coverage. CLR/COM construction, script-backed member types, additional CSV options, alias scopes and advanced history parameter sets remain compatibility work.
+
+## Calculated properties and formatting (Ash 1.21.0)
+
+Scriptblock values can be stored in variables and hashtables and reused as property expressions. Select-Object and Format-Table/Format-List support calculated properties with Name or Label and Expression. Sort-Object evaluates calculated keys once per input object and supports per-key direction. Group-Object and Measure-Object accept an expression against each input value. Scriptblocks use the portable runtime's child scopes and object pipeline context.
+
+Table columns support explicit width and left, center or right alignment, with content-aware sizing by default. Format-Table supports HideTableHeaders, and table and list views accept GroupBy for consecutive records. Numeric FormatString supports N, F, D and X with portable invariant formatting. Remaining work includes full formatting records, culture-aware formats, general scriptblock invocation, multi-property grouping and measurement, and additional formatting cmdlets. Reference behaviour follows [PowerShell calculated properties](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_calculated_properties) and [Format-Table](https://learn.microsoft.com/powershell/module/microsoft.powershell.utility/format-table).
+
+Ash 1.21.1 applies numeric null conversion during arithmetic, allowing calculated size columns to include directory entries whose Length is null. Subtraction, division and remainder use zero for null operands, numeric addition and multiplication convert a null right operand to zero, and multiplication with a null left operand returns null. Division and remainder by zero still produce an error.
+
+## Portable character encoding (Ash 1.22.0)
+
+The portable System.Text.Encoding interface supports UTF-8, ASCII, UTF-16 little and big endian, and UTF-32 little and big endian. Encoding instances expose GetBytes, GetByteCount, GetString, GetPreamble and basic metadata, with GetEncoding accepting supported names and code pages. Ash strings retain UTF-8 internally and reject embedded NUL scalars; compact byte arrays retain arbitrary binary data.
+
+Content, CSV, formatted file output and text search share the encoding codec. Reads detect BOMs, streaming content reads preserve partial multibyte sequences, and text appends without explicit encoding match an existing BOM when present. Export-Csv supports appending records in the existing header order. The default output encoding remains UTF-8 without a BOM. Full .NET encoding overloads, locale-dependent code pages and arbitrary embedded NUL text remain compatibility work. Reference behaviour follows [PowerShell character encoding](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding) and [System.Text.Encoding](https://learn.microsoft.com/dotnet/api/system.text.encoding).
+
+## Syntax-aware interactive completion (Ash 1.23.0)
+
+The interactive editor uses the shared lexer and session metadata to complete qualified type names, declared classes and enums, static and instance members, scoped variables, command parameters, ValidateSet values, enum parameter values and selected native argument choices. Completion understands nested contexts and parameter sets, and can offer pipeline properties from stored objects and known Core result schemas. Metadata completion neither evaluates expressions nor reads executable or directory listings. PATH and filesystem completion retain their existing caches. The candidate list supports forward and reverse cycling, quotes argument values when necessary and preserves text outside the replacement span.
+
+Independent script-defined argument completers, general expression type inference and additional provider-specific completion remain compatibility work. Reference behavior follows [PowerShell tab expansion](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_tab_expansion) and [argument completion](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_functions_argument_completion).
+
+## Asuro.Core.Registry 1.0.0
+
+The first scripted operating-system module replaces Ash.Example in the ISO's system module directory. It exports ten registry cmdlets for listing, creating, renaming and removing keys, reading, creating, replacing, renaming and removing typed values, and waiting for key change notifications. All operations use existing Ash.Core cmdlets, with ShouldProcess for mutations and the portable encoding and BitConverter APIs for typed payloads.
+
+Registry types include fixed-width signed and unsigned integers, Boolean, UTF-8 text, raw bytes and exact IEEE-754 byte arrays. The module confines paths to /cfg, checks logical names and preserves a value's storage type when updating or renaming it. Module help, enum-driven parameter completion and a user-run smoke sequence are documented in [Asuro.Core.Registry](../src/ash/modules/asuro.core.registry.md). Runtime verification is pending. Typed floating-point conversion and transactional create-only or update-only script primitives remain future compatibility work.
+
+## Persistent streams (Ash 1.24.0)
+
+Portable `System.IO` stream interfaces expose persistent file and memory streams, encoded text readers and writers, and little-endian binary readers and writers. The Asuro host implements persistent handles through the public VFS API. `AwaitChange` provides revision-based VFS waits with optional timeouts. Stream values are reference-counted and have metadata-aware completion. See [Portable stream objects](../src/ash/ash.streams.md) for the supported methods and compatibility limits.
+
+## Asuro.Core.Net 1.0.0
+
+The second scripted OS module introduces `Test-NetConnection` and its `tnc` alias using persistent VFS streams for DNS resolution, ICMP echo and TCP handshakes. It supports PowerShell-compatible ICMP and TCP parameter sets, Quiet and Detailed output, common TCP service names, pipeline input, help and parameter completion. It reads the active network configuration to derive the IPv4 next hop and closes all request and connection handles in `finally` blocks. The [network module documentation](../src/ash/modules/asuro.core.net.md) includes user-run smoke checks. HTTP and REST cmdlets, IPv6 and additional route diagnostics remain outstanding.
+
+Asuro.Core.Net 1.1.0 adds `Resolve-DnsName` through the existing DNS resolver. It exposes individual IPv4 address records, supports cache-only reads and shorter waits, and includes standard help and parameter completion. Version 1.1.1 routes hostname lookup in `Test-NetConnection` through `Resolve-DnsName`. Other DNS record types, per-query servers and record TTL metadata remain dependent on resolver capabilities.
+
+Asuro.Core.Net 1.2.0 adds the network inspection milestone with `Get-NetAdapter`, `Get-NetIPAddress`, `Get-NetIPInterface`, `Get-NetIPConfiguration`, `Get-NetRoute`, `Get-NetNeighbor`, `Get-NetTCPConnection`, `Get-NetUDPEndpoint` and `Get-DnsClientServerAddress`. The configuration summary composes individual inspection cmdlets, and connection diagnostics reuse the IP interface, address and route cmdlets. The network module uses Asuro.Core.Registry for DHCP policy. Socket metadata, stable interface indices, additional route and neighbor state, network configuration mutations and web connectivity remain outstanding.
+
+## Discoverable module command completion (Ash 1.25.0)
+
+Interactive startup discovers modules under `ASModulePath` using the existing catalogue's descriptor and static export rules, including versioned modules and default command prefixes. The session retains only the completion names grouped by module. Cached functions and aliases participate in the same name cycling as registered commands and cached PATH executables, without importing modules or performing module discovery on each Tab press. An already imported module contributes its actual published commands, and changing `ASModulePath` refreshes the cache on the next command completion.
+
+## Interpreter stack usage (Ash 1.25.1)
+
+The process fault observed during Get-NetIPConfiguration -Detailed indicated native stack corruption. Ash now keeps session storage, invocation diagnostic frames, completion nesting frames and regular expression working state in its arena, and bypasses output capture frames for ordinary invocations. The user confirmed that the command no longer page faults after these changes. Peak stack usage and further interpreter stack reductions remain Core performance work. Dynamically expandable process stacks and virtual memory guard pages are deferred to a separate process architecture branch.
+
+## Development checkpoint (22 December 2026)
+
+Ash development is paused at 1.25.1 on `feature/ash`. The separate `feature/process-recovery` branch starts from `feature/app-svc-execution-rework` and will address process fault attribution, recovery or termination after non-fatal faults, and dynamically resizable process stacks. Return to `feature/ash` after that work for the remaining shell milestones.
+
+- Asuro.Core.Registry is implemented and has passed user testing. Asuro.Core.Net 1.2.0 provides connectivity testing, DNS resolution and network inspection. The latest user verification confirms that `Get-NetIPConfiguration -Detailed` no longer page faults.
+- Continue Asuro.Core.Net with `Invoke-WebRequest` and `Invoke-RestMethod` as the outstanding web connectivity milestone, subject to the available VFS networking primitives. Remoting remains future work.
+- Continue Core compatibility work on language, module import scopes, cmdlet parameters, formatting and diagnostics. Performance work still includes bounded streaming object pipelines, interpreter allocation and execution efficiency, and native command-launch responsiveness.
+- Deferred OS integration includes registry-driven executable file dispatch and the independent process architecture work. Standalone extraction remains a future milestone.

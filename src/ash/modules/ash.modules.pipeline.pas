@@ -9,6 +9,8 @@ uses
     ash.values;
 
 function RegisterPipelineCommands(var arena : TAshArena; ownerModule : PAshModule) : Boolean;
+function PipelineInputValues(var session : TAshSession; arguments : PAshArgument; parameterName : PChar; var values : PAshValue) : Boolean;
+function ArgumentValue(var arena : TAshArena; argument : PAshArgument) : PAshValue;
 function PipelineValues(var session : TAshSession; arguments : PAshArgument; var values : PAshValue) : Boolean;
 
 implementation
@@ -16,16 +18,25 @@ implementation
 uses
     ash.strings,
     ash.decimal,
-    ash.regex;
+    ash.regex,
+    ash.format,
+    ash.types;
 
-function PipelineValues(var session : TAshSession; arguments : PAshArgument; var values : PAshValue) : Boolean;
+function ArgumentValue(var arena : TAshArena; argument : PAshArgument) : PAshValue;
+begin
+    if argument = nil then exit(nil);
+    if argument^.IsExpression or argument^.IsVariable or (argument^.Resolved <> nil) then exit(RetainValue(argument^.Resolved));
+    ArgumentValue := NewText(arena, argument^.Value);
+end;
+
+function PipelineInputValues(var session : TAshSession; arguments : PAshArgument; parameterName : PChar; var values : PAshValue) : Boolean;
 var
     argument : PAshArgument;
     value    : PAshValue;
 
 begin
     values := nil;
-    argument := BoundArgument(arguments, '-InputObject');
+    argument := BoundArgument(arguments, parameterName);
     if session.PipelineInput <> nil then begin
         if argument <> nil then begin
             WriteError(session, 'Ash: specify InputObject or pipeline input.');
@@ -37,14 +48,18 @@ begin
     values := NewArray(session.Arena^);
     if values = nil then exit(false);
     if argument = nil then exit(true);
-    if argument^.IsVariable or argument^.IsExpression or (argument^.Resolved <> nil) then value := RetainValue(argument^.Resolved)
-    else value := NewText(session.Arena^, argument^.Value);
-    PipelineValues := ((value <> nil) or argument^.IsVariable or argument^.IsExpression) and AppendValue(session.Arena^, values, value);
+    value := ArgumentValue(session.Arena^, argument);
+    PipelineInputValues := ((value <> nil) or argument^.IsVariable or argument^.IsExpression) and AppendValue(session.Arena^, values, value);
     ReleaseValue(session.Arena^, value);
-    if not PipelineValues then begin
+    if not PipelineInputValues then begin
         ReleaseValue(session.Arena^, values);
         values := nil;
     end;
+end;
+
+function PipelineValues(var session : TAshSession; arguments : PAshArgument; var values : PAshValue) : Boolean;
+begin
+    PipelineValues := PipelineInputValues(session, arguments, '-InputObject', values);
 end;
 
 function ExecuteBlock(var session : TAshSession; block : PAshArgument; value : PAshValue) : Boolean;
@@ -253,36 +268,150 @@ begin
     HasWildcard := false;
 end;
 
-function ProjectObject(var session : TAshSession; item : PAshValue; arguments : PAshArgument; var value : PAshValue) : Boolean;
+function SpecificationMember(specification : PAshValue; name, abbreviation : PChar) : PAshValue;
+var
+    member : PAshProperty;
+
+begin
+    member := FindProperty(specification, name);
+    if member = nil then member := FindProperty(specification, abbreviation);
+    if member = nil then exit(nil);
+    SpecificationMember := member^.Value;
+end;
+
+function PropertyExpression(specification : PAshValue) : PAshValue;
+begin
+    if (specification <> nil) and (specification^.Kind = avHashtable) then
+        exit(SpecificationMember(specification, 'Expression', 'e'));
+    PropertyExpression := specification;
+end;
+
+function PropertyLabel(specification : PAshValue) : PChar;
+var
+    labelValue : PAshValue;
+
+begin
+    labelValue := SpecificationMember(specification, 'Name', 'n');
+    if labelValue = nil then labelValue := SpecificationMember(specification, 'Label', 'l');
+    if labelValue = nil then labelValue := PropertyExpression(specification);
+    if (labelValue = nil) or not (labelValue^.Kind in [avText, avScriptBlock]) then exit(nil);
+    PropertyLabel := labelValue^.Text;
+end;
+
+function EvaluateProperty(var session : TAshSession; item, specification : PAshValue; var member : PAshValue) : Boolean;
+var
+    expression : PAshValue;
+
+begin
+    member := nil;
+    expression := PropertyExpression(specification);
+    if expression <> nil then begin
+        if expression^.Kind = avText then exit(SelectProperty(session, item, expression^.Text, member));
+        if expression^.Kind = avScriptBlock then exit(EvaluateScriptBlock(session, expression, item, member));
+    end;
+    WriteError(session, 'Ash: a property expression must be a name or scriptblock.');
+    EvaluateProperty := false;
+end;
+
+function CollectProperties(var session : TAshSession; arguments : PAshArgument; var specifications : PAshValue) : Boolean;
+var
+    specification : PAshValue;
+    success       : Boolean;
+
+begin
+    specifications := NewArray(session.Arena^);
+    if specifications = nil then exit(false);
+    success := true;
+    while (arguments <> nil) and success do begin
+        if IsPropertyArgument(arguments) then begin
+            specification := ArgumentValue(session.Arena^, arguments);
+            success := (specification <> nil) and AppendSequence(session.Arena^, specifications, specification);
+            ReleaseValue(session.Arena^, specification);
+        end;
+        arguments := arguments^.Next;
+    end;
+    if not success then begin
+        ReleaseValue(session.Arena^, specifications);
+        specifications := nil;
+    end;
+    CollectProperties := success;
+end;
+
+function ApplyColumnFormat(var session : TAshSession; specification : PAshValue; var member : PAshValue; var width : uint32; var alignment : TAshColumnAlignment) : Boolean;
+var
+    option    : PAshValue;
+    formatted : PAshValue;
+    bits      : uint64;
+
+begin
+    width := 0;
+    alignment := acaAutomatic;
+    option := SpecificationMember(specification, 'Width', 'w');
+    if option <> nil then begin
+        if not IntegerBits(option, aikUInt32, bits) or (bits = 0) or (bits > 1024) then exit(false);
+        width := uint32(bits);
+    end;
+    option := SpecificationMember(specification, 'Alignment', 'a');
+    if option <> nil then begin
+        if option^.Kind <> avText then exit(false);
+        if SameName(option^.Text, 'Left') then alignment := acaLeft
+        else if SameName(option^.Text, 'Right') then alignment := acaRight
+        else if SameName(option^.Text, 'Center') then alignment := acaCenter
+        else exit(false);
+    end;
+    option := SpecificationMember(specification, 'FormatString', 'f');
+    if option <> nil then begin
+        if (option^.Kind <> avText) or not FormatNumericValue(session.Arena^, member, option^.Text, formatted) then exit(false);
+        if (alignment = acaAutomatic) and (member <> nil) and (member^.Kind in [avInteger, avUnsigned, avDecimal]) then alignment := acaRight;
+        ReleaseValue(session.Arena^, member);
+        member := formatted;
+    end;
+    ApplyColumnFormat := true;
+end;
+
+function ProjectObject(var session : TAshSession; item, specifications : PAshValue; formatting : Boolean; var value : PAshValue) : Boolean;
 var
     member       : PAshValue;
     propertyItem : PAshProperty;
+    specification : PAshValueItem;
+    name          : PChar;
+    width         : uint32;
+    alignment     : TAshColumnAlignment;
     success      : Boolean;
 
 begin
     value := NewObject(session.Arena^);
     if value = nil then exit(false);
     success := true;
-    while (arguments <> nil) and success do begin
-        if IsPropertyArgument(arguments) then begin
-            if HasWildcard(arguments^.Value) then begin
-                if (item <> nil) and (item^.Kind = avObject) then begin
+    specification := specifications^.First;
+    while (specification <> nil) and success do begin
+        name := PropertyLabel(specification^.Value);
+        if name = nil then success := false
+        else begin
+            if (specification^.Value^.Kind = avText) and HasWildcard(name) then begin
+                if (item <> nil) and (item^.Kind in [avObject, avHashtable]) then begin
                     propertyItem := item^.Properties;
                     while (propertyItem <> nil) and success do begin
-                        if MatchWildcard(propertyItem^.Name, arguments^.Value) and (FindProperty(value, propertyItem^.Name) = nil) then
+                        if MatchWildcard(propertyItem^.Name, name) and (FindProperty(value, propertyItem^.Name) = nil) then
                             success := AddProperty(session.Arena^, value, propertyItem^.Name, propertyItem^.Value, true);
                         propertyItem := propertyItem^.Next;
                     end;
                 end;
-            end else if FindProperty(value, arguments^.Value) = nil then begin
-                success := SelectProperty(session, item, arguments^.Value, member);
-                if success then success := AddProperty(session.Arena^, value, arguments^.Value, member, true);
+            end else if FindProperty(value, name) = nil then begin
+                success := EvaluateProperty(session, item, specification^.Value, member);
+                if success and formatting then success := ApplyColumnFormat(session, specification^.Value, member, width, alignment);
+                if success then success := AddProperty(session.Arena^, value, name, member, true);
+                if success and formatting then begin
+                    value^.LastProperty^.DisplayWidth := width;
+                    value^.LastProperty^.Alignment := alignment;
+                end;
                 ReleaseValue(session.Arena^, member);
             end;
         end;
-        arguments := arguments^.Next;
+        specification := specification^.Next;
     end;
     if not success then begin
+        WriteError(session, 'Ash: invalid calculated property or insufficient memory.');
         ReleaseValue(session.Arena^, value);
         value := nil;
     end;
@@ -308,6 +437,7 @@ var
     project   : Boolean;
     hasFirst  : Boolean;
     hasLast   : Boolean;
+    specifications : PAshValue;
 
 begin
     session := PAshSession(context);
@@ -325,6 +455,10 @@ begin
         exit(false);
     end;
     if not PipelineValues(session^, arguments, values) then exit(false);
+    if not CollectProperties(session^, arguments, specifications) then begin
+        ReleaseValue(session^.Arena^, values);
+        exit(false);
+    end;
     hasFirst := BoundArgument(arguments, '-First') <> nil;
     hasLast := BoundArgument(arguments, '-Last') <> nil;
     stop := values^.Count;
@@ -358,7 +492,7 @@ begin
                 if success then success := EmitValue(session^, value);
                 ReleaseValue(session^.Arena^, value);
             end else if project then begin
-                success := ProjectObject(session^, item^.Value, arguments, value);
+                success := ProjectObject(session^, item^.Value, specifications, false, value);
                 if success then success := EmitSingleValue(session^, value);
                 ReleaseValue(session^.Arena^, value);
             end else success := EmitSingleValue(session^, item^.Value);
@@ -367,6 +501,7 @@ begin
         item := item^.Next;
     end;
     ReleaseValue(session^.Arena^, values);
+    ReleaseValue(session^.Arena^, specifications);
     CmdSelectObject := success;
 end;
 
@@ -401,7 +536,47 @@ begin
     CompareItems := order;
 end;
 
-function SortItems(first : PAshValueItem; arguments : PAshArgument; descending : Boolean) : PAshValueItem;
+function CompareSortKeys(left, right, specifications : PAshValue; descending : Boolean) : sint32;
+var
+    a             : PAshValueItem;
+    b             : PAshValueItem;
+    specification : PAshValueItem;
+    option        : PAshValue;
+    order         : sint32;
+    reverse       : Boolean;
+
+begin
+    if specifications^.Count = 0 then begin
+        order := CompareValues(left, right);
+        if descending then order := -order;
+        exit(order);
+    end;
+    a := left^.First^.Next;
+    b := right^.First^.Next;
+    specification := specifications^.First;
+    while (a <> nil) and (b <> nil) do begin
+        order := CompareValues(a^.Value, b^.Value);
+        if order <> 0 then begin
+            reverse := descending;
+            if specification <> nil then begin
+                option := SpecificationMember(specification^.Value, 'Descending', 'd');
+                if option <> nil then reverse := ValueTruthy(option)
+                else begin
+                    option := SpecificationMember(specification^.Value, 'Ascending', 'a');
+                    if option <> nil then reverse := not ValueTruthy(option);
+                end;
+            end;
+            if reverse then order := -order;
+            exit(order);
+        end;
+        a := a^.Next;
+        b := b^.Next;
+        if specification <> nil then specification := specification^.Next;
+    end;
+    CompareSortKeys := 0;
+end;
+
+function SortItems(first : PAshValueItem; specifications : PAshValue; descending : Boolean) : PAshValueItem;
 var
     slow  : PAshValueItem;
     fast  : PAshValueItem;
@@ -420,12 +595,12 @@ begin
     end;
     right := slow^.Next;
     slow^.Next := nil;
-    left := SortItems(first, arguments, descending);
-    right := SortItems(right, arguments, descending);
+    left := SortItems(first, specifications, descending);
+    right := SortItems(right, specifications, descending);
     SortItems := nil;
     tail := nil;
     while (left <> nil) and (right <> nil) do begin
-        if CompareItems(left^.Value, right^.Value, arguments, descending) <= 0 then begin
+        if CompareSortKeys(left^.Value, right^.Value, specifications, descending) <= 0 then begin
             item := left;
             left := left^.Next;
         end else begin
@@ -449,34 +624,60 @@ var
     descending : Boolean;
     unique     : Boolean;
     success    : Boolean;
+    specifications : PAshValue;
+    specification  : PAshValueItem;
+    row            : PAshValue;
+    member         : PAshValue;
 
 begin
     session := PAshSession(context);
     if not PipelineValues(session^, arguments, values) then exit(false);
+    if not CollectProperties(session^, arguments, specifications) then begin
+        ReleaseValue(session^.Arena^, values);
+        exit(false);
+    end;
     sorted := NewArray(session^.Arena^);
     success := sorted <> nil;
     item := values^.First;
     while (item <> nil) and success do begin
-        success := AppendValue(session^.Arena^, sorted, item^.Value);
+        if specifications^.Count = 0 then begin
+            success := AppendValue(session^.Arena^, sorted, item^.Value);
+            item := item^.Next;
+            continue;
+        end;
+        row := NewArray(session^.Arena^);
+        success := (row <> nil) and AppendValue(session^.Arena^, row, item^.Value);
+        specification := specifications^.First;
+        while success and (specification <> nil) do begin
+            success := EvaluateProperty(session^, item^.Value, specification^.Value, member);
+            if success then success := AppendValue(session^.Arena^, row, member);
+            ReleaseValue(session^.Arena^, member);
+            specification := specification^.Next;
+        end;
+        if success then success := AppendValue(session^.Arena^, sorted, row);
+        ReleaseValue(session^.Arena^, row);
         item := item^.Next;
     end;
     ReleaseValue(session^.Arena^, values);
     if success then begin
         descending := BoundArgument(arguments, '-Descending') <> nil;
         unique := BoundArgument(arguments, '-Unique') <> nil;
-        sorted^.First := SortItems(sorted^.First, arguments, descending);
+        sorted^.First := SortItems(sorted^.First, specifications, descending);
         sorted^.Last := nil;
         item := sorted^.First;
         previous := nil;
         while item <> nil do begin
             sorted^.Last := item;
-            if success and ((not unique) or (previous = nil) or (CompareItems(previous^.Value, item^.Value, arguments, descending) <> 0)) then
-                success := EmitSingleValue(session^, item^.Value);
+            if success and ((not unique) or (previous = nil) or (CompareSortKeys(previous^.Value, item^.Value, specifications, descending) <> 0)) then begin
+                if specifications^.Count = 0 then success := EmitSingleValue(session^, item^.Value)
+                else success := EmitSingleValue(session^, item^.Value^.First^.Value);
+            end;
             previous := item;
             item := item^.Next;
         end;
     end;
     ReleaseValue(session^.Arena^, sorted);
+    ReleaseValue(session^.Arena^, specifications);
     CmdSortObject := success;
 end;
 
@@ -500,11 +701,13 @@ var
     minimum      : Boolean;
     maximum      : Boolean;
     success      : Boolean;
+    specification : PAshValue;
 
 begin
     session := PAshSession(context);
     if not PipelineValues(session^, arguments, values) then exit(false);
     propertyName := BoundArgument(arguments, '-Property');
+    specification := ArgumentValue(session^.Arena^, propertyName);
     sum := BoundArgument(arguments, '-Sum') <> nil;
     minimum := BoundArgument(arguments, '-Minimum') <> nil;
     maximum := BoundArgument(arguments, '-Maximum') <> nil;
@@ -517,7 +720,7 @@ begin
     success := true;
     item := values^.First;
     while (item <> nil) and success do begin
-        if propertyName <> nil then success := SelectProperty(session^, item^.Value, propertyName^.Value, member)
+        if propertyName <> nil then success := EvaluateProperty(session^, item^.Value, specification, member)
         else member := RetainValue(item^.Value);
         if success and (member <> nil) then begin
             inc(count);
@@ -550,13 +753,14 @@ begin
         end;
         if success and minimum then success := AddProperty(session^.Arena^, measurement, 'Minimum', lowValue, true);
         if success and maximum then success := AddProperty(session^.Arena^, measurement, 'Maximum', highValue, true);
-        if success and (propertyName <> nil) then success := AddTextProperty(session^.Arena^, measurement, 'Property', propertyName^.Value, true);
+        if success and (propertyName <> nil) then success := AddTextProperty(session^.Arena^, measurement, 'Property', PropertyLabel(specification), true);
         if success then success := EmitSingleValue(session^, measurement);
     end else WriteError(session^, 'Measure-Object: Sum requires numbers within the supported range.');
     ReleaseValue(session^.Arena^, measurement);
     ReleaseValue(session^.Arena^, lowValue);
     ReleaseValue(session^.Arena^, highValue);
     ReleaseValue(session^.Arena^, values);
+    ReleaseValue(session^.Arena^, specification);
     CmdMeasureObject := success;
 end;
 
@@ -569,17 +773,34 @@ var
     propertyItem : PAshProperty;
     project      : Boolean;
     success      : Boolean;
+    specifications : PAshValue;
+    groupBy        : PAshValue;
+    key            : PAshValue;
+    groupArgument  : PAshArgument;
+    hideHeaders    : Boolean;
+    clone          : Boolean;
+    labelText      : PChar;
+    groupWidth     : uint32;
+    groupAlignment : TAshColumnAlignment;
 
 begin
     session := PAshSession(context);
     if not PipelineValues(session^, arguments, values) then exit(false);
+    if not CollectProperties(session^, arguments, specifications) then begin
+        ReleaseValue(session^.Arena^, values);
+        exit(false);
+    end;
     project := BoundArgument(arguments, '-Property') <> nil;
+    groupArgument := BoundArgument(arguments, '-GroupBy');
+    groupBy := ArgumentValue(session^.Arena^, groupArgument);
+    hideHeaders := BoundArgument(arguments, '-HideTableHeaders') <> nil;
+    clone := listView or hideHeaders or (groupArgument <> nil);
     item := values^.First;
     success := true;
     while (item <> nil) and success do begin
         value := nil;
-        if project then success := ProjectObject(session^, item^.Value, arguments, value)
-        else if listView and (item^.Value <> nil) and (item^.Value^.Kind = avObject) then begin
+        if project then success := ProjectObject(session^, item^.Value, specifications, true, value)
+        else if clone and (item^.Value <> nil) and (item^.Value^.Kind in [avObject, avHashtable]) then begin
             value := NewObject(session^.Arena^);
             success := value <> nil;
             propertyItem := item^.Value^.Properties;
@@ -587,15 +808,38 @@ begin
                 if propertyItem^.Visible then success := AddProperty(session^.Arena^, value, propertyItem^.Name, propertyItem^.Value, true);
                 propertyItem := propertyItem^.Next;
             end;
+            if success and (groupArgument = nil) and (item^.Value^.Group <> nil) then begin
+                propertyItem := item^.Value^.Group;
+                if FindProperty(value, propertyItem^.Name) = nil then
+                    success := AddProperty(session^.Arena^, value, propertyItem^.Name, propertyItem^.Value, false);
+                if success then success := SetDisplayGroup(session^.Arena^, value, propertyItem^.Name, item^.Value^.GroupLabel);
+            end;
+        end else if clone and ((groupArgument <> nil) or not listView) then begin
+            value := NewObject(session^.Arena^);
+            success := (value <> nil) and AddProperty(session^.Arena^, value, 'Value', item^.Value, true);
         end else value := RetainValue(item^.Value);
         if success and (value <> nil) then begin
-            if (project or listView) and (value^.Kind = avObject) then value^.ListView := listView;
-            success := EmitSingleValue(session^, value);
+            if (project or clone) and (value^.Kind = avObject) then begin
+                value^.ListView := listView;
+                value^.HideHeaders := hideHeaders;
+                if groupArgument <> nil then begin
+                    labelText := PropertyLabel(groupBy);
+                    success := EvaluateProperty(session^, item^.Value, groupBy, key);
+                    if success then success := ApplyColumnFormat(session^, groupBy, key, groupWidth, groupAlignment);
+                    if success and (labelText <> nil) then success := AddProperty(session^.Arena^, value, '__AshGroup', key, false) and
+                        SetDisplayGroup(session^.Arena^, value, '__AshGroup', labelText);
+                    if labelText = nil then success := false;
+                    ReleaseValue(session^.Arena^, key);
+                end;
+            end;
+            if success then success := EmitSingleValue(session^, value);
         end;
         ReleaseValue(session^.Arena^, value);
         item := item^.Next;
     end;
     ReleaseValue(session^.Arena^, values);
+    ReleaseValue(session^.Arena^, specifications);
+    ReleaseValue(session^.Arena^, groupBy);
     FormatObjects := success;
 end;
 
@@ -664,6 +908,7 @@ var
     count    : PAshValue;
     digits   : array[0..20] of char;
     success  : Boolean;
+    specification : PAshValue;
 
 begin
     session := PAshSession(context);
@@ -671,11 +916,12 @@ begin
     groups := NewArray(session^.Arena^);
     success := groups <> nil;
     propertyName := BoundArgument(arguments, '-Property');
+    specification := ArgumentValue(session^.Arena^, propertyName);
     item := values^.First;
     while success and (item <> nil) do begin
         key := nil;
         if propertyName = nil then key := RetainValue(item^.Value)
-        else success := SelectProperty(session^, item^.Value, propertyName^.Value, key);
+        else success := EvaluateProperty(session^, item^.Value, specification, key);
         group := groups^.First;
         while (group <> nil) and not ValuesEqual(FindProperty(group^.Value, 'Key')^.Value, key) do group := group^.Next;
         if success and (group = nil) then begin
@@ -703,17 +949,23 @@ begin
     if success then success := EmitValue(session^, groups);
     ReleaseValue(session^.Arena^, groups);
     ReleaseValue(session^.Arena^, values);
+    ReleaseValue(session^.Arena^, specification);
     CmdGroupObject := success;
 end;
 
 function EmitComparison(var session : TAshSession; item : PAshValue; arguments : PAshArgument; indicator : PChar) : Boolean;
 var
     output : PAshValue;
+    specifications : PAshValue;
     success : Boolean;
 
 begin
     if BoundArgument(arguments, '-PassThru') <> nil then exit(EmitSingleValue(session, item));
-    if BoundArgument(arguments, '-Property') <> nil then success := ProjectObject(session, item, arguments, output)
+    if BoundArgument(arguments, '-Property') <> nil then begin
+        if not CollectProperties(session, arguments, specifications) then exit(false);
+        success := ProjectObject(session, item, specifications, false, output);
+        ReleaseValue(session.Arena^, specifications);
+    end
     else begin
         output := NewObject(session.Arena^);
         success := (output <> nil) and AddProperty(session.Arena^, output, 'InputObject', item, true);
@@ -792,16 +1044,7 @@ end;
 
 function MemberTypeName(value : PAshValue) : PChar;
 begin
-    if value = nil then exit('Null');
-    case value^.Kind of
-        avText: MemberTypeName := 'System.String';
-        avInteger: MemberTypeName := 'System.Int64';
-        avDecimal: MemberTypeName := 'System.Decimal';
-        avBoolean: MemberTypeName := 'System.Boolean';
-        avArray: MemberTypeName := 'System.Object[]';
-        avObject: MemberTypeName := 'System.Management.Automation.PSCustomObject';
-        avHashtable: MemberTypeName := 'System.Collections.Hashtable';
-    end;
+    MemberTypeName := ValueTypeName(value);
 end;
 
 function EmitMember(var session : TAshSession; seen : PAshValue; owner, name, kind, definition : PChar) : Boolean;
@@ -842,23 +1085,50 @@ var
     filter  : PAshArgument;
     seen    : PAshValue;
     success : Boolean;
+    force   : Boolean;
+    staticMembers : Boolean;
+    definition : PAshTypeDefinition;
+    field   : PAshTypeField;
+    method  : PAshTypeMethod;
 
 begin
     session := PAshSession(context);
     if not PipelineValues(session^, arguments, values) then exit(false);
     filter := BoundArgument(arguments, '-Name');
+    force := BoundArgument(arguments, '-Force') <> nil;
+    staticMembers := BoundArgument(arguments, '-Static') <> nil;
     item := values^.First;
     seen := NewHashtable(session^.Arena^);
     success := seen <> nil;
     while success and (item <> nil) do begin
-        if (item^.Value <> nil) and (item^.Value^.Kind in [avObject, avHashtable]) then begin
+        if (item^.Value <> nil) and (item^.Value^.Kind = avObject) and (item^.Value^.TypeTag <> nil) then begin
+            definition := PAshTypeDefinition(item^.Value^.TypeTag^.Definition);
+            while (definition <> nil) and success do begin
+                field := definition^.Fields;
+                while (field <> nil) and success do begin
+                    if (field^.IsStatic = staticMembers) and (force or not field^.Hidden) and ((filter = nil) or MatchWildcard(field^.Name, filter^.Value)) then
+                        success := EmitMember(session^, seen, MemberTypeName(item^.Value), field^.Name, 'Property', field^.TypeName);
+                    field := field^.Next;
+                end;
+                method := definition^.Methods;
+                while (method <> nil) and success do begin
+                    if not method^.ConstructorMethod and (method^.IsStatic = staticMembers) and (force or not method^.Hidden) and ((filter = nil) or MatchWildcard(method^.Name, filter^.Value)) then
+                        success := EmitMember(session^, seen, MemberTypeName(item^.Value), method^.Name, 'Method', method^.ReturnType);
+                    method := method^.Next;
+                end;
+                definition := definition^.BaseType;
+            end;
+        end else if (item^.Value <> nil) and (item^.Value^.Kind in [avObject, avHashtable]) then begin
             member := item^.Value^.Properties;
             while success and (member <> nil) do begin
                 if (filter = nil) or MatchWildcard(member^.Name, filter^.Value) then
                     success := EmitMember(session^, seen, MemberTypeName(item^.Value), member^.Name, 'NoteProperty', MemberTypeName(member^.Value));
                 member := member^.Next;
             end;
-        end else if (item^.Value <> nil) and (item^.Value^.Kind in [avText, avArray]) then begin
+        end else if (item^.Value <> nil) and (item^.Value^.Kind = avReference) then begin
+            if (filter = nil) or MatchWildcard('Value', filter^.Value) then
+                success := EmitMember(session^, seen, MemberTypeName(item^.Value), 'Value', 'Property', MemberTypeName(item^.Value^.ReferencedValue));
+        end else if (item^.Value <> nil) and (item^.Value^.Kind in [avText, avArray, avBytes]) then begin
             if (filter = nil) or MatchWildcard('Length', filter^.Value) then
                 success := EmitMember(session^, seen, MemberTypeName(item^.Value), 'Length', 'Property', 'System.Int64');
         end;
@@ -868,9 +1138,148 @@ begin
     ReleaseValue(session^.Arena^, seen);
     CmdGetMember := success;
 end;
+function CmdOutNull(context : Pointer; arguments : PAshArgument) : Boolean;
+begin
+    CmdOutNull := true;
+end;
+
+function CmdNewObject(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session  : PAshSession;
+    name     : PAshArgument;
+    argument : PAshArgument;
+    list     : PAshValue;
+    value    : PAshValue;
+    entry    : PAshValue;
+    props    : PAshValue;
+    member   : PAshProperty;
+    success  : Boolean;
+
+begin
+    session := PAshSession(context);
+    name := BoundArgument(arguments, '-TypeName');
+    if name = nil then exit(false);
+    list := NewArray(session^.Arena^);
+    if list = nil then exit(false);
+    success := true;
+    argument := arguments;
+    while success and (argument <> nil) do begin
+        if not argument^.NamedToken and (argument^.Binding <> nil) and SameName(argument^.Binding^.Name, '-ArgumentList') then begin
+            entry := ArgumentValue(session^.Arena^, argument);
+            if (entry <> nil) and (entry^.Kind = avArray) then success := AppendSequence(session^.Arena^, list, entry)
+            else success := AppendValue(session^.Arena^, list, entry);
+            ReleaseValue(session^.Arena^, entry);
+        end;
+        argument := argument^.Next;
+    end;
+    value := nil;
+    if success then success := ConstructObject(session^, name^.Value, list, value);
+    ReleaseValue(session^.Arena^, list);
+    argument := BoundArgument(arguments, '-Property');
+    if success and (argument <> nil) then begin
+        props := ArgumentValue(session^.Arena^, argument);
+        success := (props <> nil) and (props^.Kind in [avHashtable, avObject]);
+        if success then begin
+            member := props^.Properties;
+            while success and (member <> nil) do begin
+                success := AssignObjectProperty(session^, value, member^.Name, member^.Value);
+                member := member^.Next;
+            end;
+        end;
+        ReleaseValue(session^.Arena^, props);
+    end;
+    if success then success := EmitSingleValue(session^, value)
+    else WriteError(session^, 'New-Object: unable to construct the requested type or assign its properties.');
+    ReleaseValue(session^.Arena^, value);
+    CmdNewObject := success;
+end;
+
+function AddNoteProperty(var session : TAshSession; objectValue : PAshValue; name : PChar; value : PAshValue; force : Boolean) : Boolean;
+var
+    declaring : PAshTypeDefinition;
+
+begin
+    if (objectValue = nil) or not (objectValue^.Kind in [avObject, avHashtable]) or (name = nil) or (name^ = #0) then exit(false);
+    if (objectValue^.TypeTag <> nil) and (FindTypeField(PAshTypeDefinition(objectValue^.TypeTag^.Definition), name, false, declaring) <> nil) then exit(false);
+    if FindProperty(objectValue, name) <> nil then begin
+        if not force then exit(false);
+        exit(SetProperty(session.Arena^, objectValue, name, value));
+    end;
+    AddNoteProperty := not ContainsReference(value, objectValue, 0) and AddProperty(session.Arena^, objectValue, name, value, true);
+end;
+
+function CmdAddMember(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    values  : PAshValue;
+    props   : PAshValue;
+    value   : PAshValue;
+    name    : PAshArgument;
+    kind    : PAshArgument;
+    data    : PAshArgument;
+    table   : PAshArgument;
+    item    : PAshValueItem;
+    member  : PAshProperty;
+    force   : Boolean;
+    success : Boolean;
+
+begin
+    session := PAshSession(context);
+    name := BoundArgument(arguments, '-NotePropertyName');
+    data := BoundArgument(arguments, '-NotePropertyValue');
+    kind := BoundArgument(arguments, '-MemberType');
+    table := BoundArgument(arguments, '-NotePropertyMembers');
+    if name = nil then name := BoundArgument(arguments, '-Name');
+    if data = nil then data := BoundArgument(arguments, '-Value');
+    if (kind <> nil) and not SameName(kind^.Value, 'NoteProperty') then begin
+        WriteError(session^, 'Add-Member: only NoteProperty is supported.');
+        exit(false);
+    end;
+    if ((table = nil) and (name = nil)) or ((table <> nil) and (name <> nil)) then exit(false);
+    if not PipelineValues(session^, arguments, values) then exit(false);
+    props := ArgumentValue(session^.Arena^, table);
+    value := ArgumentValue(session^.Arena^, data);
+    force := BoundArgument(arguments, '-Force') <> nil;
+    success := (table = nil) or ((props <> nil) and (props^.Kind = avHashtable));
+    item := values^.First;
+    while success and (item <> nil) do begin
+        if table = nil then success := AddNoteProperty(session^, item^.Value, name^.Value, value, force)
+        else begin
+            member := props^.Properties;
+            while success and (member <> nil) do begin
+                success := AddNoteProperty(session^, item^.Value, member^.Name, member^.Value, force);
+                member := member^.Next;
+            end;
+        end;
+        if success and (BoundArgument(arguments, '-PassThru') <> nil) then success := EmitSingleValue(session^, item^.Value);
+        item := item^.Next;
+    end;
+    ReleaseValue(session^.Arena^, value);
+    ReleaseValue(session^.Arena^, props);
+    ReleaseValue(session^.Arena^, values);
+    if not success then WriteError(session^, 'Add-Member: unable to add the requested note property.');
+    CmdAddMember := success;
+end;
+
 function RegisterPipelineCommands(var arena : TAshArena; ownerModule : PAshModule) : Boolean;
 begin
     RegisterPipelineCommands :=
+        AddNativeCommand(arena, ownerModule, 'Out-Null', @CmdOutNull, true) and
+        AddParameter(arena, ownerModule, 'Out-Null', '-InputObject', apkValue, 0, true) and
+        AddNativeCommand(arena, ownerModule, 'New-Object', @CmdNewObject, false) and
+        AddParameter(arena, ownerModule, 'New-Object', '-TypeName', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'New-Object', '-ArgumentList', apkList, 1, true) and
+        AddParameter(arena, ownerModule, 'New-Object', '-Property', apkValue, -1, true) and
+        AddNativeCommand(arena, ownerModule, 'Add-Member', @CmdAddMember, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-InputObject', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-MemberType', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-Name', apkValue, 1, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-Value', apkValue, 2, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-NotePropertyName', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-NotePropertyValue', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-NotePropertyMembers', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-Force', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Add-Member', '-PassThru', apkSwitch, -1, true) and
         AddNativeCommand(arena, ownerModule, 'Get-Unique', @CmdGetUnique, true) and
         AddNativeCommand(arena, ownerModule, 'Group-Object', @CmdGroupObject, true) and
         AddNativeCommand(arena, ownerModule, 'Compare-Object', @CmdCompareObject, true) and
@@ -888,6 +1297,8 @@ begin
         AddParameter(arena, ownerModule, 'Compare-Object', '-PassThru', apkSwitch, -1, true) and
         AddParameter(arena, ownerModule, 'Get-Member', '-InputObject', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Get-Member', '-Name', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'Get-Member', '-Force', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Get-Member', '-Static', apkSwitch, -1, true) and
         SetAlias(arena, ownerModule, 'gu', 'Get-Unique') and
         SetAlias(arena, ownerModule, 'group', 'Group-Object') and
         SetAlias(arena, ownerModule, 'compare', 'Compare-Object') and
@@ -950,7 +1361,10 @@ begin
         AddParameter(arena, ownerModule, 'Format-Table', '-Property', apkRemaining, 0, true) and
         AddParameter(arena, ownerModule, 'Format-Table', '-InputObject', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Format-Table', '-AutoSize', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Format-Table', '-HideTableHeaders', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'Format-Table', '-GroupBy', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Format-List', '-Property', apkRemaining, 0, true) and
+        AddParameter(arena, ownerModule, 'Format-List', '-GroupBy', apkValue, -1, true) and
         AddParameter(arena, ownerModule, 'Format-List', '-InputObject', apkValue, -1, true);
 end;
 

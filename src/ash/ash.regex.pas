@@ -695,9 +695,8 @@ begin
     end;
 end;
 
-function MatchAt(var arena : TAshArena; var regex : TAshRegex; text : PChar; length, start : uint32; var matched : TAshRegexMatch; var budget : uint32) : TAshRegexResult;
+function MatchAt(var arena : TAshArena; var regex : TAshRegex; text : PChar; length, start : uint32; var matched : TAshRegexMatch; var budget : uint32; var state : TRegexState) : TAshRegexResult;
 var
-    state       : TRegexState;
     stack       : PRegexState;
     backup      : PRegexState;
     instruction : TRegexInstruction;
@@ -812,17 +811,25 @@ function FindRegexMatch(var arena : TAshArena; var regex : TAshRegex; text : PCh
 var
     length : uint32;
     status : TAshRegexResult;
+    state  : PRegexState;
 
 begin
     FindRegexMatch := arrNoMatch;
     if (text = nil) or (regex.Code = nil) then exit;
     length := TextLength(text);
     if length > uint32(High(sint32)) then exit(arrLimit);
+    if start > length then exit;
+    state := PRegexState(ArenaAlloc(arena, SizeOf(TRegexState)));
+    if state = nil then exit(arrLimit);
     while start <= length do begin
-        status := MatchAt(arena, regex, text, length, start, matched, budget);
-        if status <> arrNoMatch then exit(status);
+        status := MatchAt(arena, regex, text, length, start, matched, budget, state^);
+        if status <> arrNoMatch then begin
+            FindRegexMatch := status;
+            break;
+        end;
         inc(start);
     end;
+    ArenaFree(arena, state);
 end;
 
 function RegexGroupIndex(var regex : TAshRegex; name : PChar) : sint32;

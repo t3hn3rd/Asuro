@@ -23,7 +23,15 @@ type
         aptDecimal,
         aptBoolean,
         aptHashtable,
-        aptPSCustomObject
+        aptPSCustomObject,
+        aptByte,
+        aptSByte,
+        aptInt16,
+        aptUInt16,
+        aptUInt32,
+        aptUInt64,
+        aptReference,
+        aptNamed
     );
     PAshParameterRule = ^TAshParameterRule;
     TAshParameterRule = record
@@ -44,12 +52,14 @@ type
         Supported         : Boolean;
         DefaultExpression : PChar;
         ValueType         : TAshParameterType;
+        NamedType         : PChar;
         DeclarationOrder  : sint32;
         IsArray           : Boolean;
         Rules             : PAshParameterRule;
         Aliases           : PAshValue;
         CommonAlias       : PChar;
         Validations       : PAshValue;
+        CompletionChoices : PChar;
     end;
     PAshArgument = ^TAshArgument;
     TAshArgument = record
@@ -60,6 +70,7 @@ type
         IsDecimal      : Boolean;
         IsScriptBlock  : Boolean;
         IsExpression   : Boolean;
+        IsSplat        : Boolean;
         Expandable     : PChar;
         Resolved       : PAshValue;
         NamedToken     : Boolean;
@@ -81,6 +92,8 @@ type
         Next                  : PAshCommand;
         Owner                 : PAshModule;
         Name                  : PChar;
+        PublicName            : PChar;
+        ForwardTarget         : PAshCommand;
         Handler               : TAshCommandHandler;
         AliasTarget           : PChar;
         BodyOffset            : uint32;
@@ -118,6 +131,11 @@ type
         HelpText       : PChar;
         HelpOwned      : Boolean;
         ExportPatterns : PAshValue;
+        AliasPatterns  : PAshValue;
+        VariablePatterns : PAshValue;
+        ExportExplicit : Boolean;
+        ExportedVariables : PAshValue;
+        NestedOwner    : PAshModule;
         Path           : PChar;
         RootPath       : PChar;
         Version        : PChar;
@@ -138,6 +156,11 @@ procedure PublishModule(var modules : TAshModules; ownerModule : PAshModule);
 procedure UnpublishModule(var modules : TAshModules; ownerModule : PAshModule);
 function AttachScriptCommand(ownerModule, temporary : PAshModule; offset : uint32) : Boolean;
 function FindModuleCommand(ownerModule : PAshModule; name : PChar) : PAshCommand;
+function PublishedCommandName(command : PAshCommand) : PChar;
+function PublishedAliasTarget(command : PAshCommand) : PChar;
+function FindPublishedCommand(ownerModule : PAshModule; name : PChar) : PAshCommand;
+function EffectiveCommand(command : PAshCommand) : PAshCommand;
+function AddForwardCommand(var arena : TAshArena; owner : PAshModule; target : PAshCommand) : Boolean;
 procedure PublishScopedFunction(var arena : TAshArena; var modules : TAshModules; ownerModule : PAshModule; scope : Pointer; scopeDepth : uint32);
 procedure FreeScopedModules(var arena : TAshArena; var modules : TAshModules; scope : Pointer);
 function FindModule(var modules : TAshModules; name : PChar) : PAshModule;
@@ -145,6 +168,7 @@ function FindCommand(var modules : TAshModules; name : PChar) : PAshCommand;
 function QualifiedCommand(var modules : TAshModules; name : PChar; var qualified : Boolean) : PAshCommand;
 function AddParameter(var arena : TAshArena; ownerModule : PAshModule; commandName, name : PChar; kind : TAshParameterKind; position : sint32; supported : Boolean) : Boolean;
 function AddScriptParameter(var arena : TAshArena; ownerModule : PAshModule; commandName, name, defaultExpression : PChar; position : sint32; kind : TAshParameterKind; valueType : TAshParameterType) : Boolean;
+function ParseParameterType(name : PChar; var valueType : TAshParameterType) : Boolean;
 function AddCommonParameters(var arena : TAshArena; command : PAshCommand) : Boolean;
 function AddShouldProcessParameters(var arena : TAshArena; command : PAshCommand) : Boolean;
 function ParseConfirmImpact(value : PChar; var impact : TAshConfirmImpact) : Boolean;
@@ -154,6 +178,7 @@ function BoundArgument(arguments : PAshArgument; name : PChar) : PAshArgument;
 function CompleteParameter(command : PAshCommand; prefix : PChar; length, maxLength : uint32; previous : PChar; reverse : Boolean) : PChar;
 function CompleteCommand(var modules : TAshModules; prefix : PChar; length, maxLength : uint32; previous : PChar; reverse : Boolean) : PChar;
 function CompleteWithExecutables(var modules : TAshModules; executables : PAshDirectoryEntry; prefix : PChar; length, maxLength : uint32; previous : PChar; reverse : Boolean) : PChar;
+function CompleteWithModuleExports(var modules : TAshModules; moduleExports : PAshValue; executables : PAshDirectoryEntry; prefix : PChar; length, maxLength : uint32; previous : PChar; reverse : Boolean) : PChar;
 procedure FreeModule(var arena : TAshArena; ownerModule : PAshModule);
 procedure FreeModules(var arena : TAshArena; var modules : TAshModules);
 
@@ -161,6 +186,28 @@ implementation
 
 uses
     ash.strings;
+
+function ParseParameterType(name : PChar; var valueType : TAshParameterType) : Boolean;
+begin
+    if StartsWithName(name, 'System.', 7) then name := @name[7];
+    if SameName(name, 'string') then valueType := aptString
+    else if SameName(name, 'int') or SameName(name, 'int32') then valueType := aptInt32
+    else if SameName(name, 'long') or SameName(name, 'int64') then valueType := aptInt64
+    else if SameName(name, 'byte') then valueType := aptByte
+    else if SameName(name, 'sbyte') then valueType := aptSByte
+    else if SameName(name, 'short') or SameName(name, 'int16') then valueType := aptInt16
+    else if SameName(name, 'ushort') or SameName(name, 'uint16') then valueType := aptUInt16
+    else if SameName(name, 'uint') or SameName(name, 'uint32') then valueType := aptUInt32
+    else if SameName(name, 'ulong') or SameName(name, 'uint64') then valueType := aptUInt64
+    else if SameName(name, 'decimal') or SameName(name, 'double') or SameName(name, 'float') or SameName(name, 'single') then valueType := aptDecimal
+    else if SameName(name, 'bool') or SameName(name, 'boolean') then valueType := aptBoolean
+    else if SameName(name, 'hashtable') or SameName(name, 'Collections.Hashtable') then valueType := aptHashtable
+    else if SameName(name, 'PSCustomObject') or SameName(name, 'Management.Automation.PSCustomObject') then valueType := aptPSCustomObject
+    else if SameName(name, 'ref') or SameName(name, 'Management.Automation.PSReference') then valueType := aptReference
+    else if SameName(name, 'object') then valueType := aptAny
+    else exit(false);
+    ParseParameterType := true;
+end;
 
 function CreateModule(var arena : TAshArena; name : PChar) : PAshModule;
 var
@@ -186,6 +233,11 @@ begin
     item^.HelpText := nil;
     item^.HelpOwned := false;
     item^.ExportPatterns := nil;
+    item^.AliasPatterns := nil;
+    item^.VariablePatterns := nil;
+    item^.ExportExplicit := false;
+    item^.ExportedVariables := nil;
+    item^.NestedOwner := nil;
     item^.Path := nil;
     item^.RootPath := nil;
     item^.Version := nil;
@@ -230,6 +282,8 @@ begin
         exit;
     end;
     command^.Owner := ownerModule;
+    command^.PublicName := nil;
+    command^.ForwardTarget := nil;
     command^.Handler := nil;
     command^.AliasTarget := nil;
     command^.BodyOffset := 0;
@@ -289,6 +343,77 @@ begin
     AddScriptCommand := true;
 end;
 
+function PublishedCommandName(command : PAshCommand) : PChar;
+begin
+    if command = nil then exit(nil);
+    if command^.PublicName <> nil then exit(command^.PublicName);
+    PublishedCommandName := command^.Name;
+end;
+
+function PublishedAliasTarget(command : PAshCommand) : PChar;
+var
+    target : PAshCommand;
+
+begin
+    if (command = nil) or (command^.AliasTarget = nil) then exit(nil);
+    target := FindModuleCommand(command^.Owner, command^.AliasTarget);
+    if (target <> nil) and target^.Exported and target^.Unqualified then exit(PublishedCommandName(target));
+    PublishedAliasTarget := command^.AliasTarget;
+end;
+
+function FindPublishedCommand(ownerModule : PAshModule; name : PChar) : PAshCommand;
+var
+    command : PAshCommand;
+
+begin
+    if (ownerModule = nil) or (ownerModule^.NestedOwner <> nil) then exit(nil);
+    command := ownerModule^.Commands;
+    while command <> nil do begin
+        if command^.Exported and command^.Unqualified and SameName(PublishedCommandName(command), name) then exit(command);
+        command := command^.Next;
+    end;
+    FindPublishedCommand := nil;
+end;
+
+function EffectiveCommand(command : PAshCommand) : PAshCommand;
+begin
+    while (command <> nil) and (command^.ForwardTarget <> nil) do command := command^.ForwardTarget;
+    EffectiveCommand := command;
+end;
+
+function AddForwardCommand(var arena : TAshArena; owner : PAshModule; target : PAshCommand) : Boolean;
+var
+    command : PAshCommand;
+    name    : PChar;
+    next    : PAshCommand;
+    aliasText : PChar;
+
+begin
+    if FindExport(owner, target^.Name) <> nil then exit(true);
+    aliasText := nil;
+    if target^.AliasTarget <> nil then begin
+        aliasText := CopySpan(arena, target^.AliasTarget, TextLength(target^.AliasTarget));
+        if aliasText = nil then exit(false);
+    end;
+    command := AddCommand(arena, owner, target^.Name);
+    if command = nil then begin
+        ArenaFree(arena, aliasText);
+        exit(false);
+    end;
+    name := command^.Name;
+    next := command^.Next;
+    command^ := target^;
+    command^.Name := name;
+    command^.Next := next;
+    command^.Owner := owner;
+    command^.ForwardTarget := target;
+    command^.PublicName := nil;
+    command^.AliasTarget := aliasText;
+    command^.HelpOwned := false;
+    command^.Unqualified := true;
+    AddForwardCommand := true;
+end;
+
 function SetAlias(var arena : TAshArena; ownerModule : PAshModule; name, target : PChar) : Boolean;
 var
     command : PAshCommand;
@@ -299,7 +424,7 @@ begin
     if (ownerModule = nil) or (name = nil) or (target = nil) then exit;
     if (name^ = #0) or (target^ = #0) then exit;
     command := FindExport(ownerModule, name);
-    if (command <> nil) and (command^.AliasTarget = nil) then exit;
+    if (command <> nil) and ((command^.AliasTarget = nil) or (command^.ForwardTarget <> nil)) then exit;
     copy := CopySpan(arena, target, TextLength(target));
     if copy = nil then exit;
     if command = nil then command := AddCommand(arena, ownerModule, name);
@@ -406,7 +531,7 @@ begin
     FindModule := nil;
     ownerModule := modules.First;
     while ownerModule <> nil do begin
-        if (ownerModule^.ScopeOwner = nil) and (SameName(ownerModule^.Name, name) or
+        if (ownerModule^.ScopeOwner = nil) and (ownerModule^.NestedOwner = nil) and (SameName(ownerModule^.Name, name) or
            ((ownerModule^.Path <> nil) and SameName(ownerModule^.Path, name)) or
            ((ownerModule^.RootPath <> nil) and SameName(ownerModule^.RootPath, name))) then exit(ownerModule);
         ownerModule := ownerModule^.Next;
@@ -430,8 +555,9 @@ begin
     if (length = 0) or (name[length + 1] = #0) then exit;
     ownerModule := modules.First;
     while ownerModule <> nil do begin
-        if (ownerModule^.ScopeOwner = nil) and (TextLength(ownerModule^.Name) = length) and StartsWithName(name, ownerModule^.Name, length) then begin
+        if (ownerModule^.ScopeOwner = nil) and (ownerModule^.NestedOwner = nil) and (TextLength(ownerModule^.Name) = length) and StartsWithName(name, ownerModule^.Name, length) then begin
             command := FindModuleCommand(ownerModule, @name[length + 1]);
+            if command = nil then command := FindPublishedCommand(ownerModule, @name[length + 1]);
             if (command <> nil) and command^.Exported then exit(command);
             exit;
         end;
@@ -450,7 +576,7 @@ begin
     if qualified then exit;
     ownerModule := modules.First;
     while ownerModule <> nil do begin
-        command := FindExport(ownerModule, name);
+        command := FindPublishedCommand(ownerModule, name);
         if (command <> nil) and command^.Exported and command^.Unqualified then begin
             if command^.AliasTarget <> nil then exit(command);
             if FindCommand = nil then FindCommand := command
@@ -488,12 +614,14 @@ begin
     item^.Supported := supported;
     item^.DefaultExpression := nil;
     item^.ValueType := aptAny;
+    item^.NamedType := nil;
     item^.DeclarationOrder := -1;
     item^.IsArray := false;
     item^.Rules := nil;
     item^.Aliases := nil;
     item^.CommonAlias := nil;
     item^.Validations := nil;
+    item^.CompletionChoices := nil;
     item^.Next := command^.Parameters;
     command^.Parameters := item;
     AddParameter := true;
@@ -554,6 +682,8 @@ begin
         parameter := command^.Parameters;
         if kind = apkSwitch then parameter^.ValueType := aptBoolean else parameter^.ValueType := aptString;
         parameter^.CommonAlias := ALIASES[index];
+        if index in [1, 3, 10] then
+            parameter^.CompletionChoices := 'Continue'#0'SilentlyContinue'#0'Ignore'#0'Stop'#0#0;
     end;
     AddCommonParameters := true;
 end;
@@ -700,9 +830,16 @@ begin
 end;
 
 function CompleteWithExecutables(var modules : TAshModules; executables : PAshDirectoryEntry; prefix : PChar; length, maxLength : uint32; previous : PChar; reverse : Boolean) : PChar;
+begin
+    CompleteWithExecutables := CompleteWithModuleExports(modules, nil, executables, prefix, length, maxLength, previous, reverse);
+end;
+
+function CompleteWithModuleExports(var modules : TAshModules; moduleExports : PAshValue; executables : PAshDirectoryEntry; prefix : PChar; length, maxLength : uint32; previous : PChar; reverse : Boolean) : PChar;
 var
     ownerModule : PAshModule;
     command     : PAshCommand;
+    moduleEntry : PAshProperty;
+    item        : PAshValueItem;
     first       : PChar;
     following   : PChar;
 
@@ -713,17 +850,30 @@ begin
     while ownerModule <> nil do begin
         command := ownerModule^.Commands;
         while command <> nil do begin
-            if command^.Exported and command^.Unqualified then ConsiderCompletion(command^.Name, prefix, length, maxLength, previous, reverse, first, following);
+            if (ownerModule^.NestedOwner = nil) and command^.Exported and command^.Unqualified then ConsiderCompletion(PublishedCommandName(command), prefix, length, maxLength, previous, reverse, first, following);
             command := command^.Next;
         end;
         ownerModule := ownerModule^.Next;
+    end;
+    if moduleExports <> nil then begin
+        moduleEntry := moduleExports^.Properties;
+        while moduleEntry <> nil do begin
+            if FindModule(modules, moduleEntry^.Name) = nil then begin
+                item := moduleEntry^.Value^.First;
+                while item <> nil do begin
+                    ConsiderCompletion(item^.Value^.Text, prefix, length, maxLength, previous, reverse, first, following);
+                    item := item^.Next;
+                end;
+            end;
+            moduleEntry := moduleEntry^.Next;
+        end;
     end;
     while executables <> nil do begin
         ConsiderCompletion(executables^.Name, prefix, length, maxLength, previous, reverse, first, following);
         executables := executables^.Next;
     end;
     if following <> nil then exit(following);
-    CompleteWithExecutables := first;
+    CompleteWithModuleExports := first;
 end;
 
 procedure FreeModule(var arena : TAshArena; ownerModule : PAshModule);
@@ -738,10 +888,19 @@ begin
     command := ownerModule^.Commands;
     while command <> nil do begin
         next := command^.Next;
+        ArenaFree(arena, command^.PublicName);
+        if command^.ForwardTarget <> nil then begin
+            ArenaFree(arena, command^.Name);
+            ArenaFree(arena, command^.AliasTarget);
+            ArenaFree(arena, command);
+            command := next;
+            continue;
+        end;
         while command^.Parameters <> nil do begin
             parameter := command^.Parameters;
             command^.Parameters := parameter^.Next;
             ArenaFree(arena, parameter^.Name);
+            ArenaFree(arena, parameter^.NamedType);
             ArenaFree(arena, parameter^.DefaultExpression);
             while parameter^.Rules <> nil do begin
                 rule := parameter^.Rules;
@@ -764,6 +923,9 @@ begin
     ArenaFree(arena, ownerModule^.Source.Data);
     if ownerModule^.HelpOwned then ArenaFree(arena, ownerModule^.HelpText);
     ReleaseValue(arena, ownerModule^.ExportPatterns);
+    ReleaseValue(arena, ownerModule^.AliasPatterns);
+    ReleaseValue(arena, ownerModule^.VariablePatterns);
+    ReleaseValue(arena, ownerModule^.ExportedVariables);
     ReleaseValue(arena, ownerModule^.Descriptor);
     ReleaseValue(arena, ownerModule^.Dependencies);
     ArenaFree(arena, ownerModule^.Path);

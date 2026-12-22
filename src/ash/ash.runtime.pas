@@ -9,14 +9,16 @@ uses
     ash.history,
     ash.values,
     ash.processes,
-    ash.jobs;
+    ash.jobs,
+    ash.types;
 
 type
     PAshVariable = ^TAshVariable;
     TAshVariable = record
-        Next  : PAshVariable;
-        Name  : PChar;
-        Value : PAshValue;
+        Next    : PAshVariable;
+        Name    : PChar;
+        Storage : PAshValue;
+        ImportOwner : PAshModule;
     end;
     PAshScope = ^TAshScope;
     TAshScope = record
@@ -58,6 +60,15 @@ type
         aisEnabled,
         aisDisabled
     );
+    PAshClassInvocation = ^TAshClassInvocation;
+    TAshClassInvocation = record
+        Parent        : PAshClassInvocation;
+        Scope         : PAshScope;
+        DeclaringType : PAshTypeDefinition;
+        ReturnValue   : PAshValue;
+        HasReturn     : Boolean;
+        ReturnedValue : Boolean;
+    end;
     PAshDiagnosticFrame = ^TAshDiagnosticFrame;
     TAshDiagnosticFrame = record
         Parent                : PAshDiagnosticFrame;
@@ -73,11 +84,19 @@ type
         ConfirmationAll       : TAshInvocationSwitch;
     end;
     PAshSession = ^TAshSession;
+    TAshImportOptions = record
+        Prefix    : PChar;
+        Functions : PAshValue;
+        Aliases   : PAshValue;
+        Variables : PAshValue;
+    end;
     TAshSession = record
         Arena                : PAshArena;
         Host                 : TAshHost;
         Modules              : TAshModules;
         History              : TAshHistory;
+        LocationStacks       : PAshValue;
+        LocationStackName    : PChar;
         Scope                : PAshScope;
         Results              : PAshValue;
         PipelineInput        : PAshValue;
@@ -86,6 +105,8 @@ type
         Running              : Boolean;
         Console              : Boolean;
         ExecutableCacheValid : Boolean;
+        ModuleCacheValid     : Boolean;
+        ModuleExportCache    : PAshValue;
         Depth                : uint32;
         LastExitCode         : uint32;
         RandomState          : uint32;
@@ -104,6 +125,9 @@ type
         ModuleImportDepth    : uint32;
         ActiveRedirect       : PAshProcessStage;
         Jobs                 : TAshJobs;
+        Types                : PAshTypeDefinition;
+        NextTypeGroup        : uint32;
+        ClassInvocation      : PAshClassInvocation;
     end;
 
 procedure WriteText(var session : TAshSession; value : PChar);
@@ -115,12 +139,21 @@ function ReportDiagnostic(var session : TAshSession; kind : TAshDiagnosticKind; 
 function ShouldProcess(var session : TAshSession; target, action : PChar) : Boolean;
 function EmitValue(var session : TAshSession; value : PAshValue) : Boolean;
 function EmitSingleValue(var session : TAshSession; value : PAshValue) : Boolean;
+function DisplayValue(var session : TAshSession; value : PAshValue) : Boolean;
 function EmitTextValue(var session : TAshSession; value : PChar) : Boolean;
 function EvaluateExpression(var session : TAshSession; source : PChar; var value : PAshValue) : Boolean;
+function EvaluateScriptBlock(var session : TAshSession; block, inputValue : PAshValue; var value : PAshValue) : Boolean;
 function SelectProperty(var session : TAshSession; value : PAshValue; name : PChar; var selected : PAshValue) : Boolean;
+function StoreNamedValue(var session : TAshSession; name : PChar; value : PAshValue) : Boolean;
+function ConstructObject(var session : TAshSession; name : PChar; arguments : PAshValue; var value : PAshValue) : Boolean;
+function AssignObjectProperty(var session : TAshSession; receiver : PAshValue; name : PChar; value : PAshValue) : Boolean;
 function ImportModule(var session : TAshSession; name, minimum, maximum, required : PChar; force, noClobber : Boolean; var imported : PAshModule) : Boolean;
+function ImportModuleFiltered(var session : TAshSession; name, minimum, maximum, required : PChar; force, noClobber : Boolean; var options : TAshImportOptions; var imported : PAshModule) : Boolean;
+function AppendModulePatterns(var arena : TAshArena; arguments : PAshArgument; name : PChar; var patterns : PAshValue) : Boolean;
 function ModuleRecord(var session : TAshSession; owner : PAshModule) : PAshValue;
 function AutoLoadCommand(var session : TAshSession; name : PChar; var found : Boolean) : Boolean;
+procedure RefreshModuleCompletion(var session : TAshSession);
+function ResolveAliasTarget(var session : TAshSession; command : PAshCommand) : PAshCommand;
 function RegisterSessionCommands(var arena : TAshArena; ownerModule : PAshModule) : Boolean;
 function ExecuteSource(var session : TAshSession; source : PChar; length : uint32) : Boolean;
 function ExecuteScriptFile(var session : TAshSession; source : PChar; length : uint32; argumentData : PChar; argumentLength : uint32) : Boolean;
@@ -135,6 +168,7 @@ uses
     ash.strings,
     ash.decimal,
     ash.methods,
+    ash.streams,
     ash.regex,
     ash.regex.values,
     ash.lexer,
@@ -183,7 +217,6 @@ type
     end;
     PInputText = ^TInputText;
 
-function DisplayValue(var session : TAshSession; value : PAshValue) : Boolean; forward;
 
 function EmitBytes(var session : TAshSession; errorStream : Boolean; buffer : Pointer; length : uint32) : uint32;
 var
@@ -347,7 +380,7 @@ begin
         frame := frame^.Parent;
     end;
     variable := FindVariable(session.Scope, PREFERENCE_NAMES[kind], true);
-    if (variable <> nil) and ParseDiagnosticAction(ValueText(variable^.Value, @digits[0]), action) then exit(action);
+    if (variable <> nil) and ParseDiagnosticAction(ValueText(variable^.Storage^.ReferencedValue, @digits[0]), action) then exit(action);
     ParseDiagnosticAction(PREFERENCE_DEFAULTS[kind], action);
     DiagnosticAction := action;
 end;
@@ -365,7 +398,7 @@ begin
         frame := frame^.Parent;
     end;
     variable := FindVariable(session.Scope, 'WhatIfPreference', true);
-    EffectiveWhatIf := (variable <> nil) and ValueTruthy(variable^.Value);
+    EffectiveWhatIf := (variable <> nil) and ValueTruthy(variable^.Storage^.ReferencedValue);
 end;
 
 function EffectiveConfirm(var session : TAshSession; frame : PAshDiagnosticFrame) : TAshConfirmImpact;
@@ -384,7 +417,7 @@ begin
         frame := frame^.Parent;
     end;
     variable := FindVariable(session.Scope, 'ConfirmPreference', true);
-    if (variable <> nil) and ParseConfirmImpact(ValueText(variable^.Value, @digits[0]), impact) then exit(impact);
+    if (variable <> nil) and ParseConfirmImpact(ValueText(variable^.Storage^.ReferencedValue, @digits[0]), impact) then exit(impact);
     EffectiveConfirm := aciHigh;
 end;
 
@@ -710,12 +743,27 @@ end;
 function EmitValue(var session : TAshSession; value : PAshValue) : Boolean;
 var
     item : PAshValueItem;
+    index : uint32;
+    member : PAshValue;
+    success : Boolean;
 
 begin
     EmitValue := true;
     if value = nil then exit;
     if session.Results = nil then exit(DisplayValue(session, value));
-    if value^.Kind = avArray then begin
+    if value^.Kind = avBytes then begin
+        index := 0;
+        while index < value^.ByteCount do begin
+            member := NewTypedInteger(session.Arena^, value^.Bytes[index], aikByte);
+            success := (member <> nil) and AppendValue(session.Arena^, session.Results, member);
+            ReleaseValue(session.Arena^, member);
+            if not success then begin
+                WriteError(session, 'Ash: insufficient arena memory for command results.');
+                exit(false);
+            end;
+            inc(index);
+        end;
+    end else if value^.Kind = avArray then begin
         item := value^.First;
         while item <> nil do begin
             if (item^.Value <> nil) and not AppendValue(session.Arena^, session.Results, item^.Value) then begin
@@ -754,8 +802,13 @@ begin
     session.Host := host;
     session.Modules.First := nil;
     InitHistory(session.History);
+    session.LocationStacks := nil;
+    session.LocationStackName := nil;
     InitJobs(session.Jobs);
     session.Scope := nil;
+    session.Types := nil;
+    session.NextTypeGroup := 0;
+    session.ClassInvocation := nil;
     session.Results := nil;
     session.PipelineInput := nil;
     session.CurrentObject := nil;
@@ -763,6 +816,8 @@ begin
     session.Running := true;
     session.Console := false;
     session.ExecutableCacheValid := false;
+    session.ModuleCacheValid := false;
+    session.ModuleExportCache := nil;
     session.Depth := 0;
     session.LastExitCode := 0;
     session.RandomState := $9E3779B9 xor uint32(PtrUInt(arena.Memory));
@@ -836,19 +891,23 @@ begin
     PushScopeFrom := true;
 end;
 
-procedure ReleaseScopeVariables(var session : TAshSession; scope : PAshScope);
+procedure FreeVariableNodes(var arena : TAshArena; var variables : PAshVariable);
 var
     variable : PAshVariable;
 
 begin
-    if scope = nil then exit;
-    while scope^.Variables <> nil do begin
-        variable := scope^.Variables;
-        scope^.Variables := variable^.Next;
-        ArenaFree(session.Arena^, variable^.Name);
-        ReleaseValue(session.Arena^, variable^.Value);
-        ArenaFree(session.Arena^, variable);
+    while variables <> nil do begin
+        variable := variables;
+        variables := variable^.Next;
+        ArenaFree(arena, variable^.Name);
+        ReleaseValue(arena, variable^.Storage);
+        ArenaFree(arena, variable);
     end;
+end;
+
+procedure ReleaseScopeVariables(var session : TAshSession; scope : PAshScope);
+begin
+    if scope <> nil then FreeVariableNodes(session.Arena^, scope^.Variables);
 end;
 
 procedure PopScope(var session : TAshSession);
@@ -870,6 +929,8 @@ var
 
 begin
     FreeJobs(session.Host, session.Arena^, session.Jobs);
+    ReleaseValue(session.Arena^, session.ModuleExportCache);
+    session.ModuleExportCache := nil;
     ownerModule := session.Modules.First;
     while ownerModule <> nil do begin
         if ownerModule^.PrivateScope <> nil then begin
@@ -882,19 +943,53 @@ begin
     while session.Scope <> nil do PopScope(session);
     FreeModules(session.Arena^, session.Modules);
     FreeHistory(session.Arena^, session.History);
+    ReleaseValue(session.Arena^, session.LocationStacks);
+    ArenaFree(session.Arena^, session.LocationStackName);
     ReleaseValue(session.Arena^, session.Results);
     ReleaseValue(session.Arena^, session.ErrorHistory);
+    FreeTypes(session.Arena^, session.Types);
     session.ErrorHistory := nil;
     session.Results := nil;
     session.Running := false;
 end;
 
+procedure RemoveImportedVariables(var arena : TAshArena; scope : PAshScope; owner : PAshModule);
+var
+    item     : PAshVariable;
+    previous : PAshVariable;
+    next     : PAshVariable;
+
+begin
+    if scope = nil then exit;
+    previous := nil;
+    item := scope^.Variables;
+    while item <> nil do begin
+        next := item^.Next;
+        if item^.ImportOwner = owner then begin
+            if previous = nil then scope^.Variables := next else previous^.Next := next;
+            item^.Next := nil;
+            FreeVariableNodes(arena, item);
+        end else previous := item;
+        item := next;
+    end;
+end;
+
 procedure UnloadModule(var session : TAshSession; owner : PAshModule);
 var
     scope : PAshScope;
+    child : PAshModule;
 
 begin
     if owner = nil then exit;
+    repeat
+        child := session.Modules.First;
+        while (child <> nil) and (child^.NestedOwner <> owner) do child := child^.Next;
+        if child = nil then break;
+        UnloadModule(session, child);
+    until false;
+    if owner^.NestedOwner = nil then RemoveImportedVariables(session.Arena^, RootScope(session.Scope), owner)
+    else RemoveImportedVariables(session.Arena^, PAshScope(owner^.NestedOwner^.PrivateScope), owner);
+    DeactivateModuleTypes(session.Types, owner);
     UnpublishModule(session.Modules, owner);
     scope := PAshScope(owner^.PrivateScope);
     if scope <> nil then begin
@@ -991,7 +1086,430 @@ begin
     LoadDependencies := success;
 end;
 
-function InitializeImportedModule(var session : TAshSession; ownerModule : PAshModule; noClobber : Boolean) : Boolean;
+function SelectedExport(owner : PAshModule; patterns : PAshValue; name : PChar; defaultExport : Boolean) : Boolean;
+begin
+    if not owner^.ExportExplicit then exit(defaultExport);
+    SelectedExport := (patterns <> nil) and ExportMatches(patterns, name);
+end;
+
+function AppendModulePatterns(var arena : TAshArena; arguments : PAshArgument; name : PChar; var patterns : PAshValue) : Boolean;
+var
+    item    : PAshValueItem;
+    value   : PAshValue;
+    success : Boolean;
+
+begin
+    success := true;
+    while (arguments <> nil) and success do begin
+        if not arguments^.NamedToken and (arguments^.Binding <> nil) and SameName(arguments^.Binding^.Name, name) then begin
+            if patterns = nil then patterns := NewArray(arena);
+            if patterns = nil then exit(false);
+            if (arguments^.Resolved <> nil) and (arguments^.Resolved^.Kind = avArray) then begin
+                item := arguments^.Resolved^.First;
+                while (item <> nil) and success do begin
+                    success := (item^.Value <> nil) and (item^.Value^.Kind = avText) and AppendValue(arena, patterns, item^.Value);
+                    item := item^.Next;
+                end;
+            end else if arguments^.Resolved <> nil then begin
+                success := (arguments^.Resolved^.Kind = avText) and AppendValue(arena, patterns, arguments^.Resolved);
+            end else if not arguments^.IsVariable and not arguments^.IsExpression then begin
+                value := NewText(arena, arguments^.Value);
+                success := (value <> nil) and AppendValue(arena, patterns, value);
+                ReleaseValue(arena, value);
+            end;
+        end;
+        arguments := arguments^.Next;
+    end;
+    AppendModulePatterns := success;
+end;
+
+function BuildExportedVariables(var session : TAshSession; owner : PAshModule) : Boolean;
+var
+    scope    : PAshScope;
+    variable : PAshVariable;
+    success  : Boolean;
+
+begin
+    owner^.ExportedVariables := NewHashtable(session.Arena^);
+    if owner^.ExportedVariables = nil then exit(false);
+    scope := PAshScope(owner^.PrivateScope);
+    if scope = nil then exit(true);
+    variable := scope^.Variables;
+    success := true;
+    while (variable <> nil) and success do begin
+        if (FindVariable(scope, variable^.Name, false) = variable) and
+           SelectedExport(owner, owner^.VariablePatterns, variable^.Name, (variable^.ImportOwner <> nil) and (variable^.ImportOwner^.NestedOwner = owner)) and
+           ExportMatches(DescriptorProperty(owner^.Descriptor, 'VariablesToExport'), variable^.Name) then
+            success := AddProperty(session.Arena^, owner^.ExportedVariables, variable^.Name, variable^.Storage, true);
+        variable := variable^.Next;
+    end;
+    BuildExportedVariables := success;
+end;
+
+function VariableClobber(scope : PAshScope; owner : PAshModule; name : PChar) : Boolean;
+var
+    item : PAshVariable;
+
+begin
+    item := scope^.Variables;
+    while item <> nil do begin
+        if SameName(item^.Name, name) then begin
+            if (item^.ImportOwner = nil) or not SameName(item^.ImportOwner^.Name, owner^.Name) then exit(true);
+        end;
+        item := item^.Next;
+    end;
+    VariableClobber := false;
+end;
+
+function PrepareVariableBindings(var session : TAshSession; owner : PAshModule; scope : PAshScope; patterns : PAshValue; noClobber : Boolean; var bindings : PAshVariable) : Boolean;
+var
+    member : PAshProperty;
+    item   : PAshVariable;
+
+begin
+    bindings := nil;
+    if owner^.ExportedVariables = nil then exit(true);
+    member := owner^.ExportedVariables^.Properties;
+    while member <> nil do begin
+        if ExportMatches(patterns, member^.Name) and (not noClobber or not VariableClobber(scope, owner, member^.Name)) then begin
+            item := PAshVariable(ArenaAlloc(session.Arena^, SizeOf(TAshVariable)));
+            if item = nil then begin
+                FreeVariableNodes(session.Arena^, bindings);
+                exit(false);
+            end;
+            item^.Name := CopySpan(session.Arena^, member^.Name, TextLength(member^.Name));
+            if item^.Name = nil then begin
+                ArenaFree(session.Arena^, item);
+                FreeVariableNodes(session.Arena^, bindings);
+                exit(false);
+            end;
+            item^.Storage := RetainValue(member^.Value);
+            item^.ImportOwner := owner;
+            item^.Next := bindings;
+            bindings := item;
+        end;
+        member := member^.Next;
+    end;
+    PrepareVariableBindings := true;
+end;
+
+procedure PublishVariableBindings(var arena : TAshArena; owner : PAshModule; scope : PAshScope; bindings : PAshVariable);
+var
+    item : PAshVariable;
+
+begin
+    RemoveImportedVariables(arena, scope, owner);
+    if bindings = nil then exit;
+    item := bindings;
+    while item^.Next <> nil do item := item^.Next;
+    item^.Next := scope^.Variables;
+    scope^.Variables := bindings;
+end;
+
+function PublishNestedVariables(var session : TAshSession; owner : PAshModule) : Boolean;
+var
+    child    : PAshModule;
+    bindings : PAshVariable;
+    scope    : PAshScope;
+
+begin
+    scope := PAshScope(owner^.PrivateScope);
+    child := session.Modules.First;
+    while child <> nil do begin
+        if child^.NestedOwner = owner then begin
+            if not PrepareVariableBindings(session, child, scope, nil, true, bindings) then exit(false);
+            PublishVariableBindings(session.Arena^, child, scope, bindings);
+        end;
+        child := child^.Next;
+    end;
+    PublishNestedVariables := true;
+end;
+
+function ForwardNestedExports(var session : TAshSession; owner : PAshModule) : Boolean;
+var
+    child   : PAshModule;
+    command : PAshCommand;
+
+begin
+    child := session.Modules.First;
+    while child <> nil do begin
+        if child^.NestedOwner = owner then begin
+            command := child^.Commands;
+            while command <> nil do begin
+                if command^.Exported and not AddForwardCommand(session.Arena^, owner, command) then exit(false);
+                command := command^.Next;
+            end;
+        end;
+        child := child^.Next;
+    end;
+    ForwardNestedExports := true;
+end;
+
+type
+    PCommandPublication = ^TCommandPublication;
+    TCommandPublication = record
+        Next    : PCommandPublication;
+        Command : PAshCommand;
+        Name    : PChar;
+        Visible : Boolean;
+    end;
+
+function PrefixedName(var arena : TAshArena; name, prefix : PChar) : PChar;
+var
+    boundary : uint32;
+    size     : uint32;
+    length   : uint32;
+    index    : uint32;
+    text     : PChar;
+
+begin
+    size := TextLength(prefix);
+    length := TextLength(name);
+    if size = 0 then exit(nil);
+    if length >= High(uint32) - size then exit(nil);
+    boundary := 0;
+    while (boundary < length) and (name[boundary] <> '-') do inc(boundary);
+    if boundary = length then boundary := 0 else inc(boundary);
+    text := PChar(ArenaAlloc(arena, length + size + 1));
+    if text = nil then exit(nil);
+    index := 0;
+    while index < boundary do begin
+        text[index] := name[index];
+        inc(index);
+    end;
+    for index := 0 to size - 1 do text[boundary + index] := prefix[index];
+    for index := boundary to length do text[index + size] := name[index];
+    PrefixedName := text;
+end;
+
+procedure RefreshModuleCompletion(var session : TAshSession);
+var
+    catalog   : PAshModuleCandidate;
+    candidate : PAshModuleCandidate;
+    cache     : PAshValue;
+    member    : PAshProperty;
+    names     : PAshValue;
+    item      : PAshValueItem;
+    value     : PAshValue;
+    prefix    : PChar;
+    name      : PChar;
+    success   : Boolean;
+
+begin
+    if session.ModuleCacheValid then exit;
+    ReleaseValue(session.Arena^, session.ModuleExportCache);
+    session.ModuleExportCache := nil;
+    session.ModuleCacheValid := true;
+    if not DiscoverModules(session.Host, session.Arena^, nil, catalog) then exit;
+    if catalog = nil then exit;
+    cache := NewHashtable(session.Arena^);
+    success := cache <> nil;
+    candidate := catalog;
+    while (candidate <> nil) and success do begin
+        if (candidate^.ExportedNames <> nil) and (candidate^.ExportedNames^.Count > 0) then begin
+            member := FindProperty(cache, candidate^.Name);
+            if member = nil then begin
+                names := NewArray(session.Arena^);
+                success := (names <> nil) and AddProperty(session.Arena^, cache, candidate^.Name, names, true);
+                ReleaseValue(session.Arena^, names);
+                if not success then break;
+                member := FindProperty(cache, candidate^.Name);
+            end;
+            names := member^.Value;
+            prefix := DescriptorText(candidate^.Descriptor, 'DefaultCommandPrefix');
+            item := candidate^.ExportedNames^.First;
+            while (item <> nil) and success do begin
+                value := RetainValue(item^.Value);
+                if TextLength(prefix) <> 0 then begin
+                    ReleaseValue(session.Arena^, value);
+                    name := PrefixedName(session.Arena^, item^.Value^.Text, prefix);
+                    value := NewText(session.Arena^, name);
+                    ArenaFree(session.Arena^, name);
+                end;
+                success := value <> nil;
+                if success and not ExportMatches(names, value^.Text) then success := AppendValue(session.Arena^, names, value);
+                ReleaseValue(session.Arena^, value);
+                item := item^.Next;
+            end;
+        end;
+        candidate := candidate^.Next;
+    end;
+    FreeModuleCandidates(session.Arena^, catalog);
+    if success then session.ModuleExportCache := cache else ReleaseValue(session.Arena^, cache);
+end;
+
+function CommandClobber(var session : TAshSession; owner : PAshModule; name : PChar) : Boolean;
+var
+    other : PAshModule;
+
+begin
+    other := session.Modules.First;
+    while other <> nil do begin
+        if (other <> owner) and not SameName(other^.Name, owner^.Name) and (FindPublishedCommand(other, name) <> nil) then exit(true);
+        other := other^.Next;
+    end;
+    CommandClobber := false;
+end;
+
+function PublishModuleMembers(var session : TAshSession; owner : PAshModule; noClobber : Boolean; var options : TAshImportOptions) : Boolean;
+var
+    publication : PCommandPublication;
+    item        : PCommandPublication;
+    command     : PAshCommand;
+    prefix      : PChar;
+    name        : PChar;
+    success     : Boolean;
+    scope       : PAshScope;
+    variables   : PAshVariable;
+
+begin
+    if owner^.NestedOwner <> nil then exit(true);
+    prefix := options.Prefix;
+    if prefix = nil then prefix := DescriptorText(owner^.Descriptor, 'DefaultCommandPrefix');
+    publication := nil;
+    variables := nil;
+    success := true;
+    command := owner^.Commands;
+    while (command <> nil) and success do begin
+        item := PCommandPublication(ArenaAlloc(session.Arena^, SizeOf(TCommandPublication)));
+        if item = nil then begin
+            success := false;
+            break;
+        end;
+        item^.Next := publication;
+        publication := item;
+        item^.Command := command;
+        item^.Name := nil;
+        item^.Visible := command^.Exported;
+        if item^.Visible then begin
+            if command^.AliasTarget <> nil then item^.Visible := ExportMatches(options.Aliases, command^.Name)
+            else item^.Visible := ExportMatches(options.Functions, command^.Name);
+        end;
+        if item^.Visible and (TextLength(prefix) <> 0) then begin
+            item^.Name := PrefixedName(session.Arena^, command^.Name, prefix);
+            success := item^.Name <> nil;
+        end;
+        name := command^.Name;
+        if item^.Name <> nil then name := item^.Name;
+        if success and item^.Visible and noClobber then item^.Visible := not CommandClobber(session, owner, name);
+        command := command^.Next;
+    end;
+    scope := RootScope(session.Scope);
+    if success then success := PrepareVariableBindings(session, owner, scope, options.Variables, noClobber, variables);
+    if success then PublishVariableBindings(session.Arena^, owner, scope, variables);
+    while publication <> nil do begin
+        item := publication;
+        publication := item^.Next;
+        if success then begin
+            ArenaFree(session.Arena^, item^.Command^.PublicName);
+            item^.Command^.PublicName := item^.Name;
+            item^.Command^.Unqualified := item^.Visible;
+            item^.Name := nil;
+        end;
+        ArenaFree(session.Arena^, item^.Name);
+        ArenaFree(session.Arena^, item);
+    end;
+    if not success then WriteError(session, 'Import-Module: could not publish module members.');
+    PublishModuleMembers := success;
+end;
+
+function LoadCandidate(var session : TAshSession; candidate : PAshModuleCandidate; previous, nestedOwner : PAshModule; noClobber : Boolean; var options : TAshImportOptions; var imported : PAshModule) : Boolean; forward;
+
+procedure EmptyImportOptions(var options : TAshImportOptions);
+begin
+    options.Prefix := nil;
+    options.Functions := nil;
+    options.Aliases := nil;
+    options.Variables := nil;
+end;
+
+function LoadNestedModule(var session : TAshSession; owner : PAshModule; specification : PAshValue) : Boolean;
+var
+    name       : PChar;
+    path       : PChar;
+    constraint : TAshVersionConstraint;
+    catalog    : PAshModuleCandidate;
+    candidate  : PAshModuleCandidate;
+    ancestor   : PAshModule;
+    imported   : PAshModule;
+    child      : PAshModule;
+    options    : TAshImportOptions;
+    success    : Boolean;
+
+begin
+    if (specification = nil) or (session.ModuleImportDepth >= 16) then exit(false);
+    constraint.Minimum := nil;
+    constraint.Maximum := nil;
+    constraint.Required := nil;
+    if specification^.Kind = avText then name := specification^.Text
+    else if specification^.Kind = avHashtable then begin
+        name := DescriptorText(specification, 'ModuleName');
+        constraint.Minimum := DescriptorText(specification, 'ModuleVersion');
+        constraint.Maximum := DescriptorText(specification, 'MaximumVersion');
+        constraint.Required := DescriptorText(specification, 'RequiredVersion');
+        if (DescriptorProperty(specification, 'GUID') <> nil) or
+           ((DescriptorProperty(specification, 'ModuleVersion') <> nil) and (constraint.Minimum = nil)) or
+           ((DescriptorProperty(specification, 'MaximumVersion') <> nil) and (constraint.Maximum = nil)) or
+           ((DescriptorProperty(specification, 'RequiredVersion') <> nil) and (constraint.Required = nil)) then exit(false);
+    end else exit(false);
+    if (name = nil) or (name^ = #0) or not ValidVersionConstraint(constraint) then exit(false);
+    catalog := nil;
+    if IsModulePath(name) then begin
+        if name^ = '/' then path := CopySpan(session.Arena^, name, TextLength(name))
+        else path := ResolveRootPath(session.Host, session.Arena^, owner^.Path, name);
+        if path = nil then exit(false);
+        catalog := ModuleCandidate(session.Host, session.Arena^, path);
+        ArenaFree(session.Arena^, path);
+        candidate := catalog;
+    end else begin
+        if not DiscoverModules(session.Host, session.Arena^, name, catalog) then exit(false);
+        candidate := SelectModule(catalog, name, constraint);
+    end;
+    success := (candidate <> nil) and VersionMatches(candidate^.Version, constraint);
+    ancestor := owner;
+    while (ancestor <> nil) and success do begin
+        if SameName(candidate^.Path, ancestor^.Path) then success := false;
+        ancestor := ancestor^.NestedOwner;
+    end;
+    if success then begin
+        child := session.Modules.First;
+        while child <> nil do begin
+            if (child^.NestedOwner = owner) and SameName(child^.Path, candidate^.Path) then begin
+                FreeModuleCandidates(session.Arena^, catalog);
+                exit(true);
+            end;
+            child := child^.Next;
+        end;
+        EmptyImportOptions(options);
+        inc(session.ModuleImportDepth);
+        success := LoadCandidate(session, candidate, nil, owner, false, options, imported);
+        dec(session.ModuleImportDepth);
+    end;
+    FreeModuleCandidates(session.Arena^, catalog);
+    if not success then WriteError(session, 'Import-Module: could not load nested module.');
+    LoadNestedModule := success;
+end;
+
+function LoadNestedModules(var session : TAshSession; owner : PAshModule) : Boolean;
+var
+    nested  : PAshValue;
+    item    : PAshValueItem;
+    success : Boolean;
+
+begin
+    nested := DescriptorProperty(owner^.Descriptor, 'NestedModules');
+    if nested = nil then exit(true);
+    if nested^.Kind <> avArray then exit(LoadNestedModule(session, owner, nested));
+    item := nested^.First;
+    success := true;
+    while (item <> nil) and success do begin
+        success := LoadNestedModule(session, owner, item^.Value);
+        item := item^.Next;
+    end;
+    LoadNestedModules := success;
+end;
+
+function InitializeImportedModule(var session : TAshSession; ownerModule : PAshModule) : Boolean;
 var
     previousModule    : PAshModule;
     previousScope     : PAshScope;
@@ -1007,12 +1525,15 @@ var
     helpToken         : TAshToken;
     adjacentHelp      : PChar;
     command           : PAshCommand;
-    other             : PAshModule;
-    existing          : PAshCommand;
 
 begin
     InitializeImportedModule := false;
-    if not session.Host.LoadText(session.Host.Context, ownerModule^.RootPath, session.Arena^, ownerModule^.Source) then begin
+    if ownerModule^.RootPath^ = #0 then begin
+        ownerModule^.Source.Data := CopySpan(session.Arena^, '', 0);
+        ownerModule^.Source.Length := 0;
+        success := ownerModule^.Source.Data <> nil;
+    end else success := session.Host.LoadText(session.Host.Context, ownerModule^.RootPath, session.Arena^, ownerModule^.Source);
+    if not success then begin
         WriteError(session, 'Import-Module: could not load script module.');
         exit;
     end;
@@ -1062,7 +1583,8 @@ begin
     session.PipelineInput := nil;
     session.Capturing := true;
     session.LoopDepth := 0;
-    success := ExecuteSource(session, ownerModule^.Source.Data, ownerModule^.Source.Length);
+    success := PublishNestedVariables(session, ownerModule);
+    if success then success := ExecuteSource(session, ownerModule^.Source.Data, ownerModule^.Source.Length);
     if session.Flow = afReturn then session.Flow := afNone;
     session.ImportingModule := previousModule;
     session.Results := previousResults;
@@ -1076,26 +1598,20 @@ begin
         WriteError(session, 'Import-Module: module initialization failed.');
         exit;
     end;
+    if not ForwardNestedExports(session, ownerModule) then exit;
     command := ownerModule^.Commands;
     while command <> nil do begin
-        command^.Exported := ExportMatches(ownerModule^.ExportPatterns, command^.Name) and
+        if command^.AliasTarget <> nil then command^.Exported := SelectedExport(ownerModule, ownerModule^.AliasPatterns, command^.Name, true) and
+            ExportMatches(DescriptorProperty(ownerModule^.Descriptor, 'AliasesToExport'), command^.Name)
+        else command^.Exported := SelectedExport(ownerModule, ownerModule^.ExportPatterns, command^.Name, true) and
             ExportMatches(DescriptorProperty(ownerModule^.Descriptor, 'FunctionsToExport'), command^.Name);
-        if noClobber and command^.Exported then begin
-            other := session.Modules.First;
-            while other <> nil do begin
-                if (other <> ownerModule) and not SameName(other^.Name, ownerModule^.Name) then begin
-                    existing := FindModuleCommand(other, command^.Name);
-                    if (existing <> nil) and existing^.Exported and existing^.Unqualified then command^.Unqualified := false;
-                end;
-                other := other^.Next;
-            end;
-        end;
+        command^.Unqualified := false;
         command := command^.Next;
     end;
-    InitializeImportedModule := true;
+    InitializeImportedModule := BuildExportedVariables(session, ownerModule);
 end;
 
-function LoadCandidate(var session : TAshSession; candidate : PAshModuleCandidate; previous : PAshModule; noClobber : Boolean; var imported : PAshModule) : Boolean;
+function LoadCandidate(var session : TAshSession; candidate : PAshModuleCandidate; previous, nestedOwner : PAshModule; noClobber : Boolean; var options : TAshImportOptions; var imported : PAshModule) : Boolean;
 var
     owner : PAshModule;
 
@@ -1108,20 +1624,22 @@ begin
     owner^.RootPath := CopySpan(session.Arena^, candidate^.RootPath, TextLength(candidate^.RootPath));
     owner^.Version := CopySpan(session.Arena^, candidate^.Version, TextLength(candidate^.Version));
     owner^.Descriptor := RetainValue(candidate^.Descriptor);
+    owner^.NestedOwner := nestedOwner;
     if (owner^.Path = nil) or (owner^.RootPath = nil) or (owner^.Version = nil) then begin
         FreeModule(session.Arena^, owner);
         exit;
     end;
     owner^.Loading := true;
     PublishModule(session.Modules, owner);
-    if not LoadDependencies(session, owner) or not InitializeImportedModule(session, owner, noClobber) then exit;
+    if not LoadDependencies(session, owner) or not LoadNestedModules(session, owner) or not InitializeImportedModule(session, owner) or
+       not PublishModuleMembers(session, owner, noClobber, options) then exit;
     owner^.Loading := false;
     if previous <> nil then UnloadModule(session, previous);
     imported := owner;
     LoadCandidate := true;
 end;
 
-function ImportModule(var session : TAshSession; name, minimum, maximum, required : PChar; force, noClobber : Boolean; var imported : PAshModule) : Boolean;
+function ImportModuleInternal(var session : TAshSession; name, minimum, maximum, required : PChar; force, noClobber, republish : Boolean; var options : TAshImportOptions; var imported : PAshModule) : Boolean;
 var
     constraint    : TAshVersionConstraint;
     existing      : PAshModule;
@@ -1135,7 +1653,7 @@ var
     explicitPath  : Boolean;
 
 begin
-    ImportModule := false;
+    ImportModuleInternal := false;
     imported := nil;
     if (name = nil) or (name^ = #0) or (session.Host.LoadText = nil) then exit;
     if session.ModuleImportDepth >= 16 then begin
@@ -1168,6 +1686,7 @@ begin
                 exit;
             end;
             imported := existing;
+            if republish and (existing^.PrivateScope <> nil) then exit(PublishModuleMembers(session, existing, noClobber, options));
             exit(true);
         end;
         if (existing^.PrivateScope = nil) or ModuleInUse(session, existing) then begin
@@ -1210,6 +1729,7 @@ begin
                 if SameName(existing^.Path, candidate^.Path) and VersionMatches(existing^.Version, constraint) then begin
                     imported := existing;
                     FreeModuleCandidates(session.Arena^, catalog);
+                    if republish and (existing^.PrivateScope <> nil) then exit(PublishModuleMembers(session, existing, noClobber, options));
                     exit(true);
                 end;
                 WriteError(session, 'Import-Module: a different module with this name is already loaded.');
@@ -1223,14 +1743,28 @@ begin
     if success then begin
         checkpoint := session.Modules.First;
         inc(session.ModuleImportDepth);
-        success := LoadCandidate(session, candidate, existing, noClobber, imported);
+        success := LoadCandidate(session, candidate, existing, nil, noClobber, options, imported);
         dec(session.ModuleImportDepth);
         if not success then
             while (session.Modules.First <> nil) and (session.Modules.First <> checkpoint) do UnloadModule(session, session.Modules.First);
     end else if candidate = nil then WriteError(session, 'Import-Module: no valid module matched the requested name or version.')
     else if not VersionMatches(candidate^.Version, constraint) then WriteError(session, 'Import-Module: the module version does not satisfy the request.');
     FreeModuleCandidates(session.Arena^, catalog);
-    ImportModule := success;
+    ImportModuleInternal := success;
+end;
+
+function ImportModule(var session : TAshSession; name, minimum, maximum, required : PChar; force, noClobber : Boolean; var imported : PAshModule) : Boolean;
+var
+    options : TAshImportOptions;
+
+begin
+    EmptyImportOptions(options);
+    ImportModule := ImportModuleInternal(session, name, minimum, maximum, required, force, noClobber, false, options, imported);
+end;
+
+function ImportModuleFiltered(var session : TAshSession; name, minimum, maximum, required : PChar; force, noClobber : Boolean; var options : TAshImportOptions; var imported : PAshModule) : Boolean;
+begin
+    ImportModuleFiltered := ImportModuleInternal(session, name, minimum, maximum, required, force, noClobber, true, options, imported);
 end;
 
 function AutoLoadCommand(var session : TAshSession; name : PChar; var found : Boolean) : Boolean;
@@ -1243,6 +1777,10 @@ var
     command       : PChar;
     index         : uint32;
     exportedNames : PAshValue;
+    item          : PAshValueItem;
+    prefix        : PChar;
+    prefixed      : PChar;
+    matches       : Boolean;
 
 begin
     AutoLoadCommand := true;
@@ -1271,7 +1809,21 @@ begin
     while candidate <> nil do begin
         if FindModule(session.Modules, candidate^.Name) = nil then begin
             exportedNames := candidate^.ExportedNames;
-            if (exportedNames <> nil) and ExportMatches(exportedNames, command) then begin
+            matches := false;
+            prefix := DescriptorText(candidate^.Descriptor, 'DefaultCommandPrefix');
+            if exportedNames <> nil then begin
+                if (filter <> nil) or (TextLength(prefix) = 0) then matches := ExportMatches(exportedNames, command);
+                if not matches and (TextLength(prefix) <> 0) then begin
+                    item := exportedNames^.First;
+                    while (item <> nil) and not matches do begin
+                        prefixed := PrefixedName(session.Arena^, item^.Value^.Text, prefix);
+                        matches := SameName(prefixed, command);
+                        ArenaFree(session.Arena^, prefixed);
+                        item := item^.Next;
+                    end;
+                end;
+            end;
+            if matches then begin
                 if best = nil then best := candidate
                 else if SameName(best^.Name, candidate^.Name) and (CompareModuleVersions(candidate^.Version, best^.Version) > 0) then best := candidate;
             end;
@@ -1379,7 +1931,7 @@ begin
     else begin
         if SameName(identifier, 'null') then exit(true);
         variable := FindVariable(scope, identifier, searchParents);
-        if variable <> nil then value := RetainValue(variable^.Value);
+        if variable <> nil then value := RetainValue(variable^.Storage^.ReferencedValue);
         exit(true);
     end;
     EvaluateVariable := value <> nil;
@@ -1395,10 +1947,13 @@ begin
     selected := nil;
     SelectIndex := true;
     if value = nil then exit;
-    if value^.Kind = avArray then begin
-        count := value^.Count;
+    if value^.Kind in [avArray, avBytes] then begin
+        count := SequenceLength(value);
         if index < 0 then index := index + count;
-        if (index >= 0) and (index < count) then selected := RetainValue(ArrayItem(value, uint32(index)));
+        if (index >= 0) and (index < count) then begin
+            selected := SequenceItem(session.Arena^, value, uint32(index));
+            if (value^.Kind = avBytes) and (selected = nil) then SelectIndex := false;
+        end;
     end else if value^.Kind = avText then begin
         count := TextLength(value^.Text);
         if index < 0 then index := index + count;
@@ -1430,6 +1985,12 @@ begin
         end;
         exit;
     end;
+    if (value^.Kind = avReference) and SameName(name, 'Value') then begin
+        selected := RetainValue(value^.ReferencedValue);
+        exit;
+    end;
+    if value^.Kind = avEncoding then exit(ReadEncodingProperty(session.Arena^, value, name, selected));
+    if value^.Kind = avStream then exit(StreamProperty(session.Arena^, value, name, selected));
     if value^.Kind in [avObject, avHashtable] then begin
         propertyItem := FindProperty(value, name);
         if propertyItem <> nil then begin
@@ -1460,6 +2021,13 @@ begin
             selected := values;
         end;
         exit(true);
+    end;
+    if value^.Kind = avBytes then begin
+        if SameName(name, 'Count') or SameName(name, 'Length') then begin
+            selected := NewInteger(session.Arena^, value^.ByteCount);
+            SelectProperty := selected <> nil;
+        end;
+        exit;
     end;
     if value^.Kind = avArray then begin
         if SameName(name, 'Count') or SameName(name, 'Length') then begin
@@ -1569,7 +2137,15 @@ begin
 end;
 
 type
-    TAshMethodArguments = array[0..2] of PAshValue;
+    TAshMethodArguments = array[0..15] of PAshValue;
+
+function FindRuntimeType(var session : TAshSession; name : PChar) : PAshTypeDefinition; forward;
+function EnumNumber(definition : PAshTypeDefinition; value : PAshValue; var number : sint64) : Boolean; forward;
+function ConvertTypeValue(var session : TAshSession; name : PChar; isArray : Boolean; var value : PAshValue) : Boolean; forward;
+function InvokeClassMember(var session : TAshSession; definition : PAshTypeDefinition; receiver : PAshValue; name : PChar; var arguments : TAshMethodArguments; count : uint32; isStatic : Boolean; var value : PAshValue) : Boolean; forward;
+function ReadStaticMember(var session : TAshSession; definition : PAshTypeDefinition; name : PChar; var value : PAshValue) : Boolean; forward;
+function StoreStaticMember(var session : TAshSession; target : PChar; value : PAshValue) : Boolean; forward;
+function StoreClassField(var session : TAshSession; receiver : PAshValue; name : PChar; value : PAshValue) : Boolean; forward;
 
 function ReadMethodArguments(var session : TAshSession; var lexer : TAshLexer; var arguments : TAshMethodArguments; var count : uint32) : Boolean;
 var
@@ -1671,6 +2247,8 @@ var
     firstText  : array[0..20] of char;
     secondText : array[0..20] of char;
     thirdText  : array[0..20] of char;
+    beforeError : uint32;
+    methodError : PChar;
 
 begin
     InvokeMemberMethod := false;
@@ -1687,8 +2265,17 @@ begin
     for index := 0 to High(arguments) do arguments[index] := nil;
     success := ReadMethodArguments(session, lexer, arguments, count);
     if success and (frame = nil) then begin
-        success := InvokeValueMethod(session.Arena^, receiver, key^.Text, arguments, count, value);
-        if not success then WriteError(session, 'Ash: unsupported method, invalid arguments or insufficient memory.');
+        beforeError := session.ErrorSerial;
+        methodError := nil;
+        if (receiver^.TypeTag <> nil) and not receiver^.TypeTag^.IsEnum and not SameName(key^.Text, 'GetType') then
+            success := InvokeClassMember(session, PAshTypeDefinition(receiver^.TypeTag^.Definition), receiver, key^.Text, arguments, count, false, value)
+        else if (receiver^.Kind = avStream) and not SameName(key^.Text, 'GetType') and not SameName(key^.Text, 'ToString') then
+            success := StreamMethod(session.Arena^, receiver, key^.Text, arguments, count, value)
+        else success := InvokeValueMethod(session.Arena^, receiver, key^.Text, arguments, count, value, methodError);
+        if not success and (beforeError = session.ErrorSerial) then begin
+            if methodError = nil then methodError := 'Ash: unsupported method, invalid arguments or insufficient memory.';
+            WriteError(session, methodError);
+        end;
     end else if success then begin
         if SameName(key^.Text, 'ShouldProcess') and (count >= 1) and (count <= 3) then begin
             if not frame^.SupportsShouldProcess then begin
@@ -1734,6 +2321,8 @@ var
     indexed     : Boolean;
     success     : Boolean;
     beforeError : uint32;
+    byteIndex   : sint64;
+    byteNumber  : uint8;
 
 begin
     AccessReference := false;
@@ -1750,12 +2339,23 @@ begin
         beforeError := session.ErrorSerial;
         success := ReadReferenceKey(session, lexer, indexed, key);
         if success and assigning and (lexer.Offset = lexer.Length) then begin
-            success := (value <> nil) and (key <> nil) and (key^.Kind = avText) and
+            if indexed and (value <> nil) and (value^.Kind = avBytes) and (key <> nil) and (key^.Kind = avInteger) then begin
+                byteIndex := key^.Number;
+                if byteIndex < 0 then byteIndex := byteIndex + value^.ByteCount;
+                success := (byteIndex >= 0) and (byteIndex < value^.ByteCount) and ByteValue(replacement, byteNumber);
+                if success then value^.Bytes[uint32(byteIndex)] := byteNumber;
+            end else if not indexed and (value <> nil) and (value^.Kind = avReference) and (key <> nil) and (key^.Kind = avText) and SameName(key^.Text, 'Value') then
+                success := SetReferenceValue(session.Arena^, value, replacement)
+            else if not indexed and (value <> nil) and (value^.Kind = avStream) and (key <> nil) and (key^.Kind = avText) then
+                success := SetStreamProperty(value, key^.Text, replacement)
+            else if not indexed and (value <> nil) and (value^.Kind = avObject) and (value^.TypeTag <> nil) and (key <> nil) and (key^.Kind = avText) then
+                success := StoreClassField(session, value, key^.Text, replacement)
+            else success := (value <> nil) and (key <> nil) and (key^.Kind = avText) and
                 ((not indexed) or (value^.Kind = avHashtable)) and SetProperty(session.Arena^, value, key^.Text, replacement);
             ReleaseValue(session.Arena^, key);
             ReleaseValue(session.Arena^, value);
             value := nil;
-            if not success then WriteError(session, 'Ash: cannot assign this member (missing property, invalid key or cyclic reference).');
+            if not success and (beforeError = session.ErrorSerial) then WriteError(session, 'Ash: cannot assign this member (missing property, invalid key or cyclic reference).');
             exit(success);
         end;
         selected := nil;
@@ -1815,6 +2415,7 @@ begin
         StoreVariable := SetEnvironmentValue(session.Host, session.Arena^, @name[5], text);
         if not StoreVariable then WriteError(session, 'Ash: could not update the process environment.');
         if StoreVariable and SameName(@name[5], 'PATH') then session.ExecutableCacheValid := false;
+        if StoreVariable and SameName(@name[5], 'ASModulePath') then session.ModuleCacheValid := false;
         exit;
     end;
     scope := VariableScope(session, name, identifier, searchParents);
@@ -1849,14 +2450,19 @@ begin
             WriteError(session, 'Ash: insufficient arena memory.');
             exit;
         end;
-        variable^.Value := nil;
+        variable^.Storage := NewReference(session.Arena^, nil);
+        variable^.ImportOwner := nil;
+        if variable^.Storage = nil then begin
+            ArenaFree(session.Arena^, variable^.Name);
+            ArenaFree(session.Arena^, variable);
+            WriteError(session, 'Ash: insufficient arena memory.');
+            exit;
+        end;
         variable^.Next := scope^.Variables;
         scope^.Variables := variable;
     end;
-    RetainValue(value);
-    ReleaseValue(session.Arena^, variable^.Value);
-    variable^.Value := value;
-    StoreVariable := true;
+    StoreVariable := SetReferenceValue(session.Arena^, variable^.Storage, value);
+    if not StoreVariable then WriteError(session, 'Ash: assignment would create a cyclic reference.');
 end;
 
 function StoreTarget(var session : TAshSession; target : PChar; value : PAshValue) : Boolean;
@@ -1864,9 +2470,28 @@ var
     ignored : PAshValue;
 
 begin
+    if target^ = '[' then exit(StoreStaticMember(session, target, value));
     if target[ReferenceBaseLength(target)] = #0 then exit(StoreVariable(session, target, value));
     StoreTarget := AccessReference(session, target, true, value, ignored);
     ReleaseValue(session.Arena^, ignored);
+end;
+
+function StoreNamedValue(var session : TAshSession; name : PChar; value : PAshValue) : Boolean;
+var
+    fullName : PChar;
+    length   : uint32;
+    index    : uint32;
+
+begin
+    if (name = nil) or (name^ = #0) then exit(false);
+    if name^ = '$' then exit(CanAssign(session, name) and StoreVariable(session, name, value));
+    length := TextLength(name);
+    fullName := PChar(ArenaAlloc(session.Arena^, length + 2));
+    if fullName = nil then exit(false);
+    fullName[0] := '$';
+    for index := 0 to length do fullName[index + 1] := name[index];
+    StoreNamedValue := CanAssign(session, fullName) and StoreVariable(session, fullName, value);
+    ArenaFree(session.Arena^, fullName);
 end;
 
 function AppendInterpolation(var session : TAshSession; var data : PChar; var used, capacity : uint32; source : PChar; length : uint32) : Boolean;
@@ -1932,6 +2557,29 @@ begin
         if results^.Count = 1 then value := RetainValue(results^.First^.Value);
     end;
     ReleaseValue(session.Arena^, results);
+end;
+
+function EvaluateScriptBlock(var session : TAshSession; block, inputValue : PAshValue; var value : PAshValue) : Boolean;
+var
+    previousObject : PAshValue;
+    previousFlow   : TAshFlow;
+    previousLoop   : uint32;
+
+begin
+    value := nil;
+    if (block = nil) or (block^.Kind <> avScriptBlock) then exit(false);
+    if not PushScopeFrom(session, session.Scope, false, nil) then exit(false);
+    previousObject := session.CurrentObject;
+    previousFlow := session.Flow;
+    previousLoop := session.LoopDepth;
+    session.CurrentObject := inputValue;
+    session.Flow := afNone;
+    session.LoopDepth := 0;
+    EvaluateScriptBlock := CaptureSubexpression(session, block^.Text, TextLength(block^.Text), false, value);
+    session.CurrentObject := previousObject;
+    session.Flow := previousFlow;
+    session.LoopDepth := previousLoop;
+    PopScope(session);
 end;
 
 function Interpolate(var session : TAshSession; source : PChar; var value : PAshValue) : Boolean;
@@ -2021,11 +2669,16 @@ end;
 function ArgumentValue(var session : TAshSession; argument : PAshArgument; var value : PAshValue) : Boolean;
 var
     number   : sint64;
+    wide     : uint64;
     fraction : TAshDecimal;
 
 begin
     ArgumentValue := false;
     value := nil;
+    if argument^.IsScriptBlock then begin
+        value := NewScriptBlock(session.Arena^, argument^.Value);
+        exit(value <> nil);
+    end;
     if argument^.IsExpression then exit(EvaluateExpression(session, argument^.Value, value));
     if argument^.IsVariable then begin
         exit(EvaluateReference(session, argument^.Value, value));
@@ -2033,11 +2686,12 @@ begin
         exit(Interpolate(session, argument^.Expandable, value));
     end else begin
         if argument^.IsInteger then begin
-            if not ParseInteger(argument^.Value, number) then begin
+            if ParseInteger(argument^.Value, number) then value := NewInteger(session.Arena^, number)
+            else if ParseUnsigned(argument^.Value, wide) then value := NewUnsignedInteger(session.Arena^, wide)
+            else begin
                 WriteError(session, 'Ash: integer literal is out of range.');
                 exit;
             end;
-            value := NewInteger(session.Arena^, number);
         end else if argument^.IsDecimal then begin
             if not ParseDecimal(argument^.Value, fraction) then begin
                 WriteError(session, 'Ash: fractional literal is out of range.');
@@ -2121,27 +2775,12 @@ end;
 
 function AddCollectionValues(var session : TAshSession; left, right : PAshValue; var value : PAshValue) : Boolean;
 var
-    item    : PAshValueItem;
     success : Boolean;
 
 begin
     value := NewArray(session.Arena^);
     if value = nil then exit(false);
-    success := true;
-    item := left^.First;
-    while (item <> nil) and success do begin
-        success := AppendValue(session.Arena^, value, item^.Value);
-        item := item^.Next;
-    end;
-    if success then begin
-        if (right <> nil) and (right^.Kind = avArray) then begin
-            item := right^.First;
-            while (item <> nil) and success do begin
-                success := AppendValue(session.Arena^, value, item^.Value);
-                item := item^.Next;
-            end;
-        end else success := AppendValue(session.Arena^, value, right);
-    end;
+    success := AppendSequence(session.Arena^, value, left) and AppendSequence(session.Arena^, value, right);
     if not success then begin
         ReleaseValue(session.Arena^, value);
         value := nil;
@@ -2180,12 +2819,14 @@ var
     used     : uint32;
     capacity : uint32;
     item     : PAshValueItem;
+    index    : uint32;
+    member   : PAshValue;
     digits   : array[0..20] of char;
     success  : Boolean;
 
 begin
     value := nil;
-    if (left = nil) or (left^.Kind <> avArray) then begin
+    if (left = nil) or not (left^.Kind in [avArray, avBytes]) then begin
         value := NewText(session.Arena^, ValueText(left, @digits[0]));
         exit(value <> nil);
     end;
@@ -2193,12 +2834,27 @@ begin
     used := 0;
     capacity := 0;
     success := AppendInterpolation(session, data, used, capacity, '', 0);
-    item := left^.First;
-    while (item <> nil) and success do begin
-        if item <> left^.First then success := AppendInterpolation(session, data, used, capacity, separator, TextLength(separator));
-        text := ValueText(item^.Value, @digits[0]);
-        if success then success := AppendInterpolation(session, data, used, capacity, text, TextLength(text));
-        item := item^.Next;
+    if left^.Kind = avBytes then begin
+        index := 0;
+        while success and (index < left^.ByteCount) do begin
+            if index <> 0 then success := AppendInterpolation(session, data, used, capacity, separator, TextLength(separator));
+            member := NewTypedInteger(session.Arena^, left^.Bytes[index], aikByte);
+            if member = nil then success := false
+            else if success then begin
+                text := ValueText(member, @digits[0]);
+                success := AppendInterpolation(session, data, used, capacity, text, TextLength(text));
+            end;
+            ReleaseValue(session.Arena^, member);
+            inc(index);
+        end;
+    end else begin
+        item := left^.First;
+        while (item <> nil) and success do begin
+            if item <> left^.First then success := AppendInterpolation(session, data, used, capacity, separator, TextLength(separator));
+            text := ValueText(item^.Value, @digits[0]);
+            if success then success := AppendInterpolation(session, data, used, capacity, text, TextLength(text));
+            item := item^.Next;
+        end;
     end;
     if success then value := NewText(session.Arena^, data);
     ArenaFree(session.Arena^, data);
@@ -2212,7 +2868,6 @@ var
     offset  : uint32;
     index   : uint32;
     data    : PChar;
-    item    : PAshValueItem;
     success : Boolean;
 
 begin
@@ -2240,12 +2895,8 @@ begin
         value := NewArray(session.Arena^);
         if value = nil then exit(false);
         success := true;
-        while (left^.First <> nil) and (count > 0) and success do begin
-            item := left^.First;
-            while (item <> nil) and success do begin
-                success := AppendValue(session.Arena^, value, item^.Value);
-                item := item^.Next;
-            end;
+        while (SequenceLength(left) <> 0) and (count > 0) and success do begin
+            success := AppendSequence(session.Arena^, value, left);
             dec(count);
         end;
         if not success then begin
@@ -2275,9 +2926,20 @@ end;
 
 function CollectionContains(collection, needle : PAshValue; sensitive : Boolean) : Boolean;
 var
-    item : PAshValueItem;
+    item   : PAshValueItem;
+    index  : uint32;
+    number : uint8;
 
 begin
+    if (collection <> nil) and (collection^.Kind = avBytes) then begin
+        if not ByteValue(needle, number) then exit(false);
+        index := 0;
+        while index < collection^.ByteCount do begin
+            if collection^.Bytes[index] = number then exit(true);
+            inc(index);
+        end;
+        exit(false);
+    end;
     if (collection = nil) or (collection^.Kind <> avArray) then exit(EqualForOperator(collection, needle, sensitive));
     item := collection^.First;
     while item <> nil do begin
@@ -2313,10 +2975,8 @@ begin
     ScalarComparison := order >= 0;
 end;
 
-function RegexOperator(var session : TAshSession; var lexer : TAshLexer; token : TAshToken; left, right : PAshValue; var value : PAshValue) : Boolean;
+function RegexOperatorWithState(var session : TAshSession; var lexer : TAshLexer; token : TAshToken; left, right : PAshValue; var value : PAshValue; var regex : TAshRegex; var matched : TAshRegexMatch) : Boolean;
 var
-    regex       : TAshRegex;
-    matched     : TAshRegexMatch;
     pattern     : PAshValue;
     extra       : PAshValue;
     source      : PAshValue;
@@ -2426,7 +3086,71 @@ begin
         value := nil;
         WriteError(session, 'Ash: regular expression exceeded its limits or could not allocate its result.');
     end;
-    RegexOperator := success;
+    RegexOperatorWithState := success;
+end;
+
+function RegexOperator(var session : TAshSession; var lexer : TAshLexer; token : TAshToken; left, right : PAshValue; var value : PAshValue) : Boolean;
+type
+    PRegexOperatorState = ^TRegexOperatorState;
+    TRegexOperatorState = record
+        Regex   : TAshRegex;
+        Matched : TAshRegexMatch;
+    end;
+var
+    state : PRegexOperatorState;
+
+begin
+    value := nil;
+    state := PRegexOperatorState(ArenaAlloc(session.Arena^, SizeOf(TRegexOperatorState)));
+    if state = nil then begin
+        WriteError(session, 'Ash: insufficient arena memory for regular expression.');
+        exit(false);
+    end;
+    RegexOperator := RegexOperatorWithState(session, lexer, token, left, right, value, state^.Regex, state^.Matched);
+    ArenaFree(session.Arena^, state);
+end;
+
+function IsWideUnsigned(value : PAshValue) : Boolean;
+begin
+    IsWideUnsigned := (value <> nil) and ((value^.Kind = avUnsigned) or
+        ((value^.Kind = avInteger) and (value^.IntegerKind = aikUInt64)));
+end;
+
+function ApplyUnsignedOperator(var session : TAshSession; var lexer : TAshLexer; token : TAshToken; left, right : PAshValue; var value : PAshValue) : Boolean;
+var
+    a : uint64;
+    b : uint64;
+
+begin
+    value := nil;
+    if not IntegerBits(left, aikUInt64, a) or not IntegerBits(right, aikUInt64, b) then exit(false);
+    if TokenMatches(lexer, token, '+') then begin
+        if a > High(uint64) - b then exit(false);
+        a := a + b;
+    end else if TokenMatches(lexer, token, '-') then begin
+        if a < b then exit(false);
+        a := a - b;
+    end else if TokenMatches(lexer, token, '*') then begin
+        if (b <> 0) and (a > High(uint64) div b) then exit(false);
+        a := a * b;
+    end else if TokenMatches(lexer, token, '/') then begin
+        if (b = 0) or (a mod b <> 0) then exit(false);
+        a := a div b;
+    end else if TokenMatches(lexer, token, '%') then begin
+        if b = 0 then exit(false);
+        a := a mod b;
+    end else if TokenMatches(lexer, token, '-band') then a := a and b
+    else if TokenMatches(lexer, token, '-bor') then a := a or b
+    else if TokenMatches(lexer, token, '-bxor') then a := a xor b
+    else if TokenMatches(lexer, token, '-shl') then begin
+        if b > 63 then exit(false);
+        a := a shl uint32(b);
+    end else if TokenMatches(lexer, token, '-shr') then begin
+        if b > 63 then exit(false);
+        a := a shr uint32(b);
+    end else exit(false);
+    value := NewUnsignedInteger(session.Arena^, a);
+    ApplyUnsignedOperator := value <> nil;
 end;
 
 function ApplyOperator(var session : TAshSession; var lexer : TAshLexer; token : TAshToken; left, right : PAshValue; var value : PAshValue) : Boolean;
@@ -2440,6 +3164,7 @@ var
     decimalResult : TAshDecimal;
     item          : PAshValueItem;
     success       : Boolean;
+    zero          : TAshValue;
 
 begin
     value := nil;
@@ -2467,6 +3192,24 @@ begin
         value := NewBoolean(session.Arena^, truth);
         exit(value <> nil);
     end;
+    if (left = nil) and TokenMatches(lexer, token, '*') then exit(true);
+    if (left = nil) or (right = nil) then begin
+        zero.Kind := avInteger;
+        zero.TypeTag := nil;
+        zero.Number := 0;
+        zero.IntegerKind := aikInt32;
+        zero.EnumLabel := nil;
+        if TokenMatches(lexer, token, '-') or TokenMatches(lexer, token, '/') or TokenMatches(lexer, token, '%') then begin
+            if left = nil then left := @zero;
+            if right = nil then right := @zero;
+        end else if (right = nil) and (left <> nil) and (left^.Kind in [avInteger, avUnsigned, avDecimal]) and
+            (TokenMatches(lexer, token, '+') or TokenMatches(lexer, token, '*')) then right := @zero;
+    end;
+    if (IsWideUnsigned(left) or IsWideUnsigned(right)) and
+       ((OperatorPrecedence(lexer, token) in [3, 6]) or (OperatorPrecedence(lexer, token) >= 7)) and
+       (left <> nil) and (right <> nil) and (left^.Kind in [avInteger, avUnsigned]) and
+       (right^.Kind in [avInteger, avUnsigned]) then
+        exit(ApplyUnsignedOperator(session, lexer, token, left, right, value));
     if OperatorPrecedence(lexer, token) = 3 then begin
         if (left = nil) or (right = nil) or (left^.Kind <> avInteger) or (right^.Kind <> avInteger) then exit;
         a := left^.Number;
@@ -2474,7 +3217,11 @@ begin
         if TokenMatches(lexer, token, '-band') then a := a and b
         else if TokenMatches(lexer, token, '-bor') then a := a or b
         else a := a xor b;
-        value := NewInteger(session.Arena^, a);
+        if (left^.TypeTag <> nil) and left^.TypeTag^.IsEnum and IntegerFits(a, aikInt32) then
+            value := NewEnumValue(session.Arena^, PAshTypeDefinition(left^.TypeTag^.Definition), a)
+        else if (right^.TypeTag <> nil) and right^.TypeTag^.IsEnum and IntegerFits(a, aikInt32) then
+            value := NewEnumValue(session.Arena^, PAshTypeDefinition(right^.TypeTag^.Definition), a)
+        else value := NewInteger(session.Arena^, a);
         exit(value <> nil);
     end;
     if OperatorPrecedence(lexer, token) = 6 then begin
@@ -2493,11 +3240,11 @@ begin
             value := RetainValue(right);
             exit(true);
         end;
-        if left^.Kind = avArray then exit(AddCollectionValues(session, left, right, value));
+        if left^.Kind in [avArray, avBytes] then exit(AddCollectionValues(session, left, right, value));
         if left^.Kind = avText then exit(AddTextValues(session, left, right, value));
     end;
     if TokenMatches(lexer, token, '*') and (left <> nil) and (right <> nil) and
-        (left^.Kind in [avText, avArray]) and (right^.Kind = avInteger) then exit(RepeatValue(session, left, right^.Number, value));
+        (left^.Kind in [avText, avArray, avBytes]) and (right^.Kind = avInteger) then exit(RepeatValue(session, left, right^.Number, value));
     if OperatorPrecedence(lexer, token) >= 7 then begin
         if (left <> nil) and (right <> nil) and ((left^.Kind = avDecimal) or (right^.Kind = avDecimal)) then begin
             if not NumericValue(left, decimalA) or not NumericValue(right, decimalB) or (token.Length <> 1) then exit;
@@ -2565,7 +3312,9 @@ var
 begin
     if assignment = aaSet then exit(StoreTarget(session, target, value));
     AssignTarget := false;
-    if not EvaluateReference(session, target, current) then exit;
+    if target^ = '[' then success := EvaluateExpression(session, target, current)
+    else success := EvaluateReference(session, target, current);
+    if not success then exit;
     case assignment of
         aaAdd: symbol[0] := '+';
         aaSubtract: symbol[0] := '-';
@@ -2657,7 +3406,6 @@ var
     lookahead : TAshLexer;
     token     : TAshToken;
     child     : PAshValue;
-    item      : PAshValueItem;
     success   : Boolean;
 
 begin
@@ -2676,15 +3424,7 @@ begin
             exit(true);
         end;
         success := ReadExpressionValue(session, lexer, depth + 1, child);
-        if success then begin
-            if (child <> nil) and (child^.Kind = avArray) then begin
-                item := child^.First;
-                while (item <> nil) and success do begin
-                    success := AppendValue(session.Arena^, value, item^.Value);
-                    item := item^.Next;
-                end;
-            end else success := AppendValue(session.Arena^, value, child);
-        end;
+        if success then success := AppendSequence(session.Arena^, value, child);
         ReleaseValue(session.Arena^, child);
         if not success then break;
         token := NextToken(lexer);
@@ -2748,12 +3488,66 @@ begin
     value := nil;
 end;
 
+function ReadReferenceCast(var session : TAshSession; var lexer : TAshLexer; depth : uint32; attach : Boolean; var value : PAshValue) : Boolean;
+var
+    lookahead     : TAshLexer;
+    token         : TAshToken;
+    name          : PChar;
+    identifier    : PChar;
+    scope         : PAshScope;
+    variable      : PAshVariable;
+    searchParents : Boolean;
+    operand       : PAshValue;
+
+begin
+    value := nil;
+    lookahead := lexer;
+    token := NextToken(lookahead);
+    if attach and (token.Kind = atVariable) and ((lookahead.Offset = lookahead.Length) or not (lookahead.Source[lookahead.Offset] in ['.', '['])) then begin
+        lexer := lookahead;
+        name := DecodeToken(session.Arena^, lexer.Source, token);
+        if name = nil then exit(false);
+        if SameName(name, '$null') or SameName(name, '$true') or SameName(name, '$false') then begin
+            if EvaluateVariable(session, name, operand) then value := NewReference(session.Arena^, operand);
+            ReleaseValue(session.Arena^, operand);
+            ArenaFree(session.Arena^, name);
+            exit(value <> nil);
+        end;
+        variable := nil;
+        if not StartsWithName(name, '$env:', 5) and CanAssign(session, name) then begin
+            scope := VariableScope(session, name, identifier, searchParents);
+            if scope <> nil then variable := FindVariable(scope, identifier, searchParents);
+        end;
+        ArenaFree(session.Arena^, name);
+        if variable = nil then begin
+            WriteError(session, 'Ash: a reference requires an existing variable.');
+            exit(false);
+        end;
+        value := RetainValue(variable^.Storage);
+        exit(true);
+    end;
+    if not ReadOperand(session, lexer, depth + 1, operand) then exit(false);
+    value := NewReference(session.Arena^, operand);
+    ReleaseValue(session.Arena^, operand);
+    ReadReferenceCast := value <> nil;
+end;
+
 function ReadCast(var session : TAshSession; var lexer : TAshLexer; depth : uint32; var value : PAshValue) : Boolean;
 var
-    token     : TAshToken;
-    typeName  : PChar;
-    valueType : TAshParameterType;
-    success   : Boolean;
+    token      : TAshToken;
+    typeName   : PChar;
+    memberName : PChar;
+    staticType : PChar;
+    valueType  : TAshParameterType;
+    success    : Boolean;
+    isArray    : Boolean;
+    start      : uint32;
+    index      : uint32;
+    count      : uint32;
+    arguments  : TAshMethodArguments;
+    converted  : PAshValue;
+    definition : PAshTypeDefinition;
+    beforeError : uint32;
 
 begin
     value := nil;
@@ -2762,20 +3556,66 @@ begin
     if token.Kind <> atWord then exit;
     typeName := DecodeToken(session.Arena^, lexer.Source, token);
     if typeName = nil then exit;
+    definition := FindRuntimeType(session, typeName);
     token := NextToken(lexer);
+    isArray := token.Kind = atOpenBracket;
+    if isArray then begin
+        token := NextToken(lexer);
+        if token.Kind <> atCloseBracket then begin
+            ArenaFree(session.Arena^, typeName);
+            exit;
+        end;
+        token := NextToken(lexer);
+    end;
     success := token.Kind = atCloseBracket;
-    if success then success := ReadOperand(session, lexer, depth + 1, value);
-    if success then begin
-        valueType := aptAny;
-        if SameName(typeName, 'string') then valueType := aptString
-        else if SameName(typeName, 'int') or SameName(typeName, 'int32') then valueType := aptInt32
-        else if SameName(typeName, 'long') or SameName(typeName, 'int64') then valueType := aptInt64
-        else if SameName(typeName, 'decimal') or SameName(typeName, 'double') or SameName(typeName, 'float') or SameName(typeName, 'single') then valueType := aptDecimal
-        else if SameName(typeName, 'bool') or SameName(typeName, 'boolean') then valueType := aptBoolean
-        else if SameName(typeName, 'hashtable') then valueType := aptHashtable
-        else if SameName(typeName, 'PSCustomObject') then valueType := aptPSCustomObject
-        else if not SameName(typeName, 'object') then success := false;
-        if success then success := ConvertScriptValue(session, valueType, value);
+    if success and (lexer.Offset + 1 < lexer.Length) and (lexer.Source[lexer.Offset] = ':') and
+       (lexer.Source[lexer.Offset + 1] = ':') then begin
+        beforeError := session.ErrorSerial;
+        inc(lexer.Offset, 2);
+        start := lexer.Offset;
+        while (lexer.Offset < lexer.Length) and (lexer.Source[lexer.Offset] in ['a'..'z', 'A'..'Z', '0'..'9', '_']) do inc(lexer.Offset);
+        memberName := CopySpan(session.Arena^, @lexer.Source[start], lexer.Offset - start);
+        staticType := typeName;
+        if isArray then begin
+            if SameName(typeName, 'byte') or SameName(typeName, 'System.Byte') then staticType := 'Byte[]' else staticType := nil;
+        end;
+        success := (memberName <> nil) and (memberName^ <> #0) and (staticType <> nil);
+        if success and (lexer.Offset < lexer.Length) and (lexer.Source[lexer.Offset] = '(') then begin
+            for index := 0 to High(arguments) do arguments[index] := nil;
+            success := ReadMethodArguments(session, lexer, arguments, count);
+            if success then begin
+                if (definition <> nil) and not isArray then success := InvokeClassMember(session, definition, nil, memberName, arguments, count, true, value)
+                else if IsStreamType(staticType) then success := StreamStatic(session.Arena^, session.Host, staticType, memberName, arguments, count, value)
+                else success := InvokeStaticMethod(session.Arena^, staticType, memberName, arguments, count, value);
+            end;
+            for index := 0 to High(arguments) do ReleaseValue(session.Arena^, arguments[index]);
+        end else if success then begin
+            if (definition <> nil) and not isArray then success := ReadStaticMember(session, definition, memberName, value)
+            else if IsStreamType(staticType) then success := StreamStaticMember(session.Arena^, staticType, memberName, value)
+            else success := ReadBuiltinStaticMember(session.Arena^, staticType, memberName, value);
+        end;
+        ArenaFree(session.Arena^, memberName);
+        if not success and (beforeError = session.ErrorSerial) then WriteError(session, 'Ash: unsupported static member or invalid arguments.');
+    end else if success and ((definition <> nil) or IsStreamType(typeName)) then begin
+        success := ReadOperand(session, lexer, depth + 1, value);
+        if success then success := ConvertTypeValue(session, typeName, isArray, value);
+    end else if success then begin
+        success := ParseParameterType(typeName, valueType);
+        if success and (valueType = aptReference) and not isArray then begin
+            success := SameName(typeName, 'ref');
+            ArenaFree(session.Arena^, typeName);
+            exit(ReadReferenceCast(session, lexer, depth, success, value));
+        end;
+        if success then success := ReadOperand(session, lexer, depth + 1, value);
+        if success and isArray then begin
+            success := valueType = aptByte;
+            if success then begin
+                converted := ByteArrayFromValue(session.Arena^, value);
+                success := converted <> nil;
+                ReleaseValue(session.Arena^, value);
+                value := converted;
+            end;
+        end else if success then success := ConvertScriptValue(session, valueType, value);
     end;
     ArenaFree(session.Arena^, typeName);
     if not success then begin
@@ -2796,6 +3636,7 @@ var
     pattern  : PAshValue;
     success  : Boolean;
     fraction : TAshDecimal;
+    wideNumber : uint64;
 
 begin
     value := nil;
@@ -2818,10 +3659,12 @@ begin
     if TokenMatches(lexer, token, '+') or TokenMatches(lexer, token, '-') then begin
         if not ReadOperand(session, lexer, depth + 1, child) then exit;
         success := false;
-        if (child <> nil) and (child^.Kind in [avInteger, avDecimal]) then begin
+        if (child <> nil) and (child^.Kind in [avInteger, avDecimal, avUnsigned]) then begin
             if TokenMatches(lexer, token, '+') then value := RetainValue(child)
             else if child^.Kind = avInteger then begin
                 if child^.Number <> Low(sint64) then value := NewInteger(session.Arena^, -child^.Number);
+            end else if child^.Kind = avUnsigned then begin
+                if child^.UnsignedNumber = uint64(High(sint64)) + 1 then value := NewInteger(session.Arena^, Low(sint64));
             end else begin
                 fraction := child^.Fraction;
                 if fraction.Coefficient <> Low(sint64) then begin
@@ -2848,16 +3691,24 @@ begin
             pattern := NewText(session.Arena^, '\s+');
             success := (pattern <> nil) and RegexOperator(session, lexer, token, child, pattern, value);
             ReleaseValue(session.Arena^, pattern);
+        end else if IsWideUnsigned(child) then begin
+            if IntegerBits(child, aikUInt64, wideNumber) then value := NewUnsignedInteger(session.Arena^, not wideNumber);
+            success := value <> nil;
         end else if (child <> nil) and (child^.Kind = avInteger) then begin
-            value := NewInteger(session.Arena^, not child^.Number);
+            if (child^.TypeTag <> nil) and child^.TypeTag^.IsEnum then value := NewEnumValue(session.Arena^, PAshTypeDefinition(child^.TypeTag^.Definition), not child^.Number)
+            else value := NewInteger(session.Arena^, not child^.Number);
             success := value <> nil;
         end;
         ReleaseValue(session.Arena^, child);
         exit(success);
     end;
-    if not (token.Kind in [atVariable, atWord, atSingleQuoted, atDoubleQuoted]) then exit;
+    if not (token.Kind in [atVariable, atWord, atSingleQuoted, atDoubleQuoted, atOpenBrace]) then exit;
     if ParseArgument(session.Arena^, lexer, token, argument) <> apCommand then exit;
     if (token.Kind <> atWord) or argument^.IsInteger or argument^.IsDecimal then ReadOperand := ArgumentValue(session, argument, value)
+    else if ParseUnsigned(argument^.Value, wideNumber) then begin
+        value := NewUnsignedInteger(session.Arena^, wideNumber);
+        ReadOperand := value <> nil;
+    end
     else if RangeSeparator(lexer.Source, token, split) then begin
         argument^.Value[split] := #0;
         if ParseInteger(argument^.Value, first) and ParseInteger(@argument^.Value[split + 2], last) then
@@ -2969,7 +3820,9 @@ var
 begin
     ExpandArguments := false;
     while arguments <> nil do begin
-        if arguments^.IsVariable or arguments^.IsExpression or (arguments^.Expandable <> nil) then begin
+        if arguments^.IsSplat then begin
+            if not EvaluateVariable(session, arguments^.Value, arguments^.Resolved) then exit;
+        end else if arguments^.IsVariable or arguments^.IsExpression or (arguments^.Expandable <> nil) then begin
             if not ArgumentValue(session, arguments, arguments^.Resolved) then exit;
             text := ValueText(arguments^.Resolved, @digits[0]);
             value := CopySpan(session.Arena^, text, TextLength(text));
@@ -2979,7 +3832,8 @@ begin
             end;
             ArenaFree(session.Arena^, arguments^.Value);
             arguments^.Value := value;
-        end else if arguments^.IsInteger or arguments^.IsDecimal then begin
+            if (arguments^.Resolved <> nil) and (arguments^.Resolved^.Kind = avScriptBlock) then arguments^.IsScriptBlock := true;
+        end else if arguments^.IsInteger or arguments^.IsDecimal or arguments^.IsScriptBlock then begin
             if not ArgumentValue(session, arguments, arguments^.Resolved) then exit;
         end;
         arguments := arguments^.Next;
@@ -3051,7 +3905,9 @@ begin
     CaptureNativeText := offset;
 end;
 
-function PackArguments(var session : TAshSession; arguments : PAshArgument; var bytes : TAshText) : Boolean;
+function PrepareSplatArguments(var session : TAshSession; command : PAshCommand; arguments : PAshArgument; var expanded : PAshArgument) : Boolean; forward;
+
+function PackExpandedArguments(var session : TAshSession; arguments : PAshArgument; var bytes : TAshText) : Boolean;
 var
     item    : PAshArgument;
     length  : uint32;
@@ -3059,7 +3915,7 @@ var
     index   : uint32;
 
 begin
-    PackArguments := false;
+    PackExpandedArguments := false;
     bytes.Data := nil;
     bytes.Length := 0;
     item := arguments;
@@ -3089,7 +3945,19 @@ begin
             item := item^.Next;
         end;
     end;
-    PackArguments := true;
+    PackExpandedArguments := true;
+end;
+
+function PackArguments(var session : TAshSession; arguments : PAshArgument; var bytes : TAshText) : Boolean;
+var
+    expanded : PAshArgument;
+
+begin
+    bytes.Data := nil;
+    bytes.Length := 0;
+    if not PrepareSplatArguments(session, nil, arguments, expanded) then exit(false);
+    PackArguments := PackExpandedArguments(session, expanded, bytes);
+    if expanded <> arguments then FreeArguments(session.Arena^, expanded);
 end;
 
 function InvokeExternal(var session : TAshSession; name : PChar; arguments : PAshArgument) : Boolean;
@@ -3168,7 +4036,8 @@ begin
     name[index] := #0;
     BindingParameter := FindParameter(command, name);
     name[index] := ':';
-    if (BindingParameter <> nil) and not (SameName(BindingParameter^.Name, '-Verbose') or SameName(BindingParameter^.Name, '-Debug') or
+    if (BindingParameter <> nil) and (BindingParameter^.Kind <> apkSwitch) then BindingParameter := nil;
+    if (BindingParameter <> nil) and (command^.Handler <> nil) and not (SameName(BindingParameter^.Name, '-Verbose') or SameName(BindingParameter^.Name, '-Debug') or
         SameName(BindingParameter^.Name, '-WhatIf') or SameName(BindingParameter^.Name, '-Confirm')) then BindingParameter := nil;
 end;
 
@@ -3182,49 +4051,241 @@ begin
     CommonSwitchEnabled := (argument^.Value[index] = #0) or SameName(@argument^.Value[index + 1], '$true');
 end;
 
-function PipelineExact(parameter : PAshParameter; value : PAshValue) : Boolean;
+function AppendSplatArgument(var arena : TAshArena; var first, tail : PAshArgument; source : PAshArgument; text : PChar; value : PAshValue; named : Boolean) : Boolean;
+var
+    item : PAshArgument;
+
+begin
+    item := PAshArgument(ArenaAlloc(arena, SizeOf(TAshArgument)));
+    if item = nil then exit(false);
+    if source <> nil then item^ := source^ else begin
+        item^.IsVariable := false;
+        item^.IsInteger := false;
+        item^.IsDecimal := false;
+        item^.IsScriptBlock := false;
+        item^.IsExpression := not named;
+        item^.NamedToken := named;
+        item^.CommaSeparated := false;
+    end;
+    item^.Next := nil;
+    item^.IsSplat := false;
+    item^.Binding := nil;
+    item^.Expandable := nil;
+    item^.Value := CopySpan(arena, text, TextLength(text));
+    item^.Resolved := nil;
+    if item^.Value = nil then begin
+        ArenaFree(arena, item);
+        exit(false);
+    end;
+    item^.Resolved := RetainValue(value);
+    if tail = nil then first := item else tail^.Next := item;
+    tail := item;
+    AppendSplatArgument := true;
+end;
+
+function ExplicitSplatOverride(command : PAshCommand; arguments : PAshArgument; parameter : PAshParameter) : Boolean;
+begin
+    while arguments <> nil do begin
+        if arguments^.NamedToken and not arguments^.IsSplat and (BindingParameter(command, arguments^.Value) = parameter) then exit(true);
+        arguments := arguments^.Next;
+    end;
+    ExplicitSplatOverride := false;
+end;
+
+function AppendNamedSplat(var session : TAshSession; command : PAshCommand; arguments : PAshArgument; member : PAshProperty; var first, tail : PAshArgument) : Boolean;
+const
+    DISABLED_SUFFIX : PChar = ':$false';
+var
+    name      : PChar;
+    length    : uint32;
+    index     : uint32;
+    parameter : PAshParameter;
+    digits    : array[0..20] of char;
+    success   : Boolean;
+    enabled   : Boolean;
+
+begin
+    if command = nil then begin
+        WriteError(session, 'Ash: named splats require a cmdlet, function or script.');
+        exit(false);
+    end;
+    length := TextLength(member^.Name);
+    name := PChar(ArenaAlloc(session.Arena^, length + 9));
+    if name = nil then exit(false);
+    name[0] := '-';
+    for index := 0 to length do name[index + 1] := member^.Name[index];
+    parameter := FindParameter(command, name);
+    if parameter = nil then begin
+        ArenaFree(session.Arena^, name);
+        WriteError(session, 'Ash: unknown or ambiguous splatted parameter.');
+        exit(false);
+    end;
+    if ExplicitSplatOverride(command, arguments, parameter) then begin
+        ArenaFree(session.Arena^, name);
+        exit(true);
+    end;
+    if not parameter^.Supported then begin
+        ArenaFree(session.Arena^, name);
+        WriteError(session, 'Ash: this parameter is recognized but its behavior is not implemented yet.');
+        exit(false);
+    end;
+    if parameter^.Kind = apkSwitch then begin
+        enabled := ValueTruthy(member^.Value);
+        if not enabled then begin
+            inc(length);
+            for index := 0 to TextLength(DISABLED_SUFFIX) do name[length + index] := DISABLED_SUFFIX[index];
+        end;
+        { Native switches without explicit false syntax use absence as false. }
+        if not enabled and (BindingParameter(command, name) = nil) then success := true
+        else success := AppendSplatArgument(session.Arena^, first, tail, nil, name, nil, true);
+    end else begin
+        success := AppendSplatArgument(session.Arena^, first, tail, nil, name, nil, true);
+        if success then success := AppendSplatArgument(session.Arena^, first, tail, nil, ValueText(member^.Value, @digits[0]), member^.Value, false);
+    end;
+    ArenaFree(session.Arena^, name);
+    AppendNamedSplat := success;
+end;
+
+function PrepareSplatArguments(var session : TAshSession; command : PAshCommand; arguments : PAshArgument; var expanded : PAshArgument) : Boolean;
+var
+    argument : PAshArgument;
+    tail     : PAshArgument;
+    member   : PAshProperty;
+    item     : PAshValueItem;
+    value    : PAshValue;
+    entry    : PAshValue;
+    index    : uint32;
+    beforeError : uint32;
+    digits   : array[0..20] of char;
+    success  : Boolean;
+
+begin
+    expanded := arguments;
+    argument := arguments;
+    while (argument <> nil) and not argument^.IsSplat do argument := argument^.Next;
+    if argument = nil then exit(true);
+    expanded := nil;
+    tail := nil;
+    argument := arguments;
+    beforeError := session.ErrorSerial;
+    success := true;
+    while (argument <> nil) and success do begin
+        value := argument^.Resolved;
+        if not argument^.IsSplat then success := AppendSplatArgument(session.Arena^, expanded, tail, argument, argument^.Value, value, false)
+        else if value <> nil then begin
+            case value^.Kind of
+                avHashtable: begin
+                    member := value^.Properties;
+                    while (member <> nil) and success do begin
+                        success := AppendNamedSplat(session, command, arguments, member, expanded, tail);
+                        member := member^.Next;
+                    end;
+                end;
+                avArray: begin
+                    item := value^.First;
+                    while (item <> nil) and success do begin
+                        success := AppendSplatArgument(session.Arena^, expanded, tail, nil, ValueText(item^.Value, @digits[0]), item^.Value, false);
+                        item := item^.Next;
+                    end;
+                end;
+                avBytes: begin
+                    index := 0;
+                    while (index < value^.ByteCount) and success do begin
+                        entry := SequenceItem(session.Arena^, value, index);
+                        success := (entry <> nil) and AppendSplatArgument(session.Arena^, expanded, tail, nil, ValueText(entry, @digits[0]), entry, false);
+                        ReleaseValue(session.Arena^, entry);
+                        inc(index);
+                    end;
+                end;
+                else success := AppendSplatArgument(session.Arena^, expanded, tail, nil, ValueText(value, @digits[0]), value, false);
+            end;
+        end;
+        argument := argument^.Next;
+    end;
+    if not success then begin
+        FreeArguments(session.Arena^, expanded);
+        expanded := nil;
+        if beforeError = session.ErrorSerial then WriteError(session, 'Ash: could not expand splatted arguments.');
+    end;
+    PrepareSplatArguments := success;
+end;
+
+function ParameterIntegerKind(valueType : TAshParameterType; var kind : TAshIntegerKind) : Boolean;
+begin
+    case valueType of
+        aptInt32: kind := aikInt32;
+        aptInt64: kind := aikInt64;
+        aptByte: kind := aikByte;
+        aptSByte: kind := aikSByte;
+        aptInt16: kind := aikInt16;
+        aptUInt16: kind := aikUInt16;
+        aptUInt32: kind := aikUInt32;
+        aptUInt64: kind := aikUInt64;
+        else exit(false);
+    end;
+    ParameterIntegerKind := true;
+end;
+
+function PipelineExact(var session : TAshSession; parameter : PAshParameter; value : PAshValue) : Boolean;
+var
+    kind : TAshIntegerKind;
+
 begin
     if value = nil then exit(parameter^.ValueType = aptAny);
+    if parameter^.IsArray and (parameter^.ValueType = aptByte) then exit(value^.Kind = avBytes);
     if parameter^.IsArray and (value^.Kind = avArray) then exit(true);
+    if ParameterIntegerKind(parameter^.ValueType, kind) then begin
+        if value^.Kind = avUnsigned then exit(kind = aikUInt64);
+        exit((value^.Kind = avInteger) and (value^.IntegerKind = kind));
+    end;
     case parameter^.ValueType of
         aptAny: PipelineExact := true;
         aptString: PipelineExact := value^.Kind = avText;
-        aptInt32: PipelineExact := (value^.Kind = avInteger) and (value^.Number >= Low(sint32)) and (value^.Number <= High(sint32));
-        aptInt64: PipelineExact := value^.Kind = avInteger;
         aptDecimal: PipelineExact := value^.Kind = avDecimal;
         aptBoolean: PipelineExact := value^.Kind = avBoolean;
         aptHashtable: PipelineExact := value^.Kind = avHashtable;
         aptPSCustomObject: PipelineExact := value^.Kind = avObject;
+        aptReference: PipelineExact := value^.Kind = avReference;
+        aptNamed: PipelineExact := StreamTypeMatches(parameter^.NamedType, value) or IsTypeInstance(value, FindRuntimeType(session, parameter^.NamedType));
+        else PipelineExact := false;
     end;
 end;
 
-function PipelineConvertible(parameter : PAshParameter; value : PAshValue) : Boolean;
+function PipelineConvertible(var session : TAshSession; parameter : PAshParameter; value : PAshValue) : Boolean;
 var
-    number   : sint64;
+    bits     : uint64;
+    kind     : TAshIntegerKind;
     fraction : TAshDecimal;
+    item     : PAshValueItem;
+    number   : uint8;
+    definition : PAshTypeDefinition;
+    enumValue  : sint64;
 
 begin
-    if PipelineExact(parameter, value) then exit(true);
+    if PipelineExact(session, parameter, value) then exit(true);
     if value = nil then exit(true);
+    if parameter^.IsArray and (parameter^.ValueType = aptByte) and (value^.Kind = avArray) then begin
+        item := value^.First;
+        while item <> nil do begin
+            if not ByteValue(item^.Value, number) then exit(false);
+            item := item^.Next;
+        end;
+        exit(true);
+    end;
+    if ParameterIntegerKind(parameter^.ValueType, kind) then exit(IntegerBits(value, kind, bits));
     case parameter^.ValueType of
         aptString, aptBoolean: PipelineConvertible := true;
-        aptInt32, aptInt64: begin
-            if value^.Kind = avBoolean then exit(true);
-            if value^.Kind = avDecimal then begin
-                fraction := value^.Fraction;
-                if not DecimalInteger(fraction, number) then exit(false);
-            end else if value^.Kind = avText then begin
-                if not ParseDecimal(value^.Text, fraction) or not DecimalInteger(fraction, number) then exit(false);
-            end else exit(false);
-            PipelineConvertible := (parameter^.ValueType = aptInt64) or ((number >= Low(sint32)) and (number <= High(sint32)));
-        end;
         aptDecimal: PipelineConvertible := (value^.Kind in [avInteger, avBoolean]) or ((value^.Kind = avText) and ParseDecimal(value^.Text, fraction));
         aptPSCustomObject: PipelineConvertible := value^.Kind = avHashtable;
+        aptNamed: begin
+            definition := FindRuntimeType(session, parameter^.NamedType);
+            PipelineConvertible := (definition <> nil) and definition^.Tag.IsEnum and EnumNumber(definition, value, enumValue);
+        end;
         else PipelineConvertible := false;
     end;
 end;
 
-function PipelineParameterValue(parameter : PAshParameter; rule : PAshParameterRule; recordValue : PAshValue; var value : PAshValue) : Boolean;
+function PipelineParameterValue(var session : TAshSession; parameter : PAshParameter; rule : PAshParameterRule; recordValue : PAshValue; var value : PAshValue) : Boolean;
 var
     member    : PAshProperty;
     aliasItem : PAshValueItem;
@@ -3244,10 +4305,10 @@ begin
             end;
         end;
     end;
-    if rule^.FromPipeline and PipelineExact(parameter, recordValue) then value := recordValue
-    else if (member <> nil) and PipelineExact(parameter, member^.Value) then value := member^.Value
-    else if rule^.FromPipeline and PipelineConvertible(parameter, recordValue) then value := recordValue
-    else if (member <> nil) and PipelineConvertible(parameter, member^.Value) then value := member^.Value
+    if rule^.FromPipeline and PipelineExact(session, parameter, recordValue) then value := recordValue
+    else if (member <> nil) and PipelineExact(session, parameter, member^.Value) then value := member^.Value
+    else if rule^.FromPipeline and PipelineConvertible(session, parameter, recordValue) then value := recordValue
+    else if (member <> nil) and PipelineConvertible(session, parameter, member^.Value) then value := member^.Value
     else exit;
     PipelineParameterValue := true;
 end;
@@ -3362,7 +4423,7 @@ begin
             if (rule <> nil) and rule^.Mandatory and (BoundArgument(arguments, parameter^.Name) = nil) then begin
                 if (session.PipelineInput = nil) or
                     ((session.PipelineInput^.First = nil) and not (rule^.FromPipeline or rule^.FromProperty)) or
-                    ((session.PipelineInput^.First <> nil) and not PipelineParameterValue(parameter, rule, session.PipelineInput^.First^.Value, value)) then begin
+                    ((session.PipelineInput^.First <> nil) and not PipelineParameterValue(session, parameter, rule, session.PipelineInput^.First^.Value, value)) then begin
                     if report then WriteError(session, 'Ash: a mandatory parameter is missing.');
                     exit;
                 end;
@@ -3403,8 +4464,8 @@ begin
                 while parameter <> nil do begin
                     rule := ParameterRule(parameter, item^.Value^.Text);
                     if (BoundArgument(arguments, parameter^.Name) = nil) and
-                        PipelineParameterValue(parameter, rule, session.PipelineInput^.First^.Value, value) then begin
-                        if PipelineExact(parameter, value) then inc(score, 2) else inc(score);
+                        PipelineParameterValue(session, parameter, rule, session.PipelineInput^.First^.Value, value) then begin
+                        if PipelineExact(session, parameter, value) then inc(score, 2) else inc(score);
                     end;
                     parameter := parameter^.Next;
                 end;
@@ -3438,9 +4499,8 @@ begin
     InvokeBoundHandler := InvokeScript(session, command, arguments, setName, scriptRoot);
 end;
 
-function InvokeWithOutputCapture(var session : TAshSession; command : PAshCommand; arguments : PAshArgument; setName : PChar; scriptRoot : Boolean) : Boolean;
+function InvokeWithOutputCapture(var session : TAshSession; command : PAshCommand; arguments, outVariable : PAshArgument; setName : PChar; scriptRoot : Boolean) : Boolean;
 var
-    outVariable : PAshArgument;
     name        : PChar;
     length      : uint32;
     index       : uint32;
@@ -3450,9 +4510,6 @@ var
 
 begin
     InvokeWithOutputCapture := false;
-    outVariable := BoundArgument(arguments, '-OutVariable');
-    if (command^.Handler = nil) and not command^.Advanced then outVariable := nil;
-    if outVariable = nil then exit(InvokeBoundHandler(session, command, arguments, setName, scriptRoot));
     length := TextLength(outVariable^.Value);
     if (length = 0) or (outVariable^.Value[0] = '+') then begin
         WriteError(session, 'Ash: OutVariable requires a variable name; append mode is not implemented yet.');
@@ -3537,46 +4594,51 @@ begin
     PrepareDiagnosticCapture := success;
 end;
 
-function InvokeWithBinding(var session : TAshSession; command : PAshCommand; arguments : PAshArgument; scriptRoot : Boolean) : Boolean;
+function InvokePreparedBinding(var session : TAshSession; command : PAshCommand; arguments : PAshArgument; scriptRoot : Boolean) : Boolean;
 const
     ACTION_PARAMETERS : array[TAshDiagnosticKind] of PChar = ('-ErrorAction', '-WarningAction', '-Verbose', '-Debug', '-InformationAction');
     CAPTURE_PARAMETERS : array[TAshDiagnosticKind] of PChar = ('-ErrorVariable', '-WarningVariable', nil, nil, '-InformationVariable');
 var
-    frame    : TAshDiagnosticFrame;
+    frame    : PAshDiagnosticFrame;
     kind     : TAshDiagnosticKind;
     argument : PAshArgument;
     setName  : PChar;
     success  : Boolean;
 
 begin
-    InvokeWithBinding := false;
+    InvokePreparedBinding := false;
     if scriptRoot and (session.PipelineInput <> nil) and not command^.AcceptsPipeline then begin
         WriteError(session, 'Ash: this script does not support object pipeline input.');
         exit;
     end;
     if not SelectParameterSet(session, command, arguments, setName) then exit;
-    frame.Parent := session.Diagnostics;
-    frame.CommandName := command^.Name;
-    frame.CmdletObject := nil;
-    frame.SupportsShouldProcess := command^.SupportsShouldProcess;
-    frame.ConfirmImpact := command^.ConfirmImpact;
-    frame.WhatIfMode := aisInherited;
-    frame.ConfirmMode := aisInherited;
-    frame.PreferenceScope := nil;
-    frame.ConfirmationAll := aisInherited;
+    frame := PAshDiagnosticFrame(ArenaAlloc(session.Arena^, SizeOf(TAshDiagnosticFrame)));
+    if frame = nil then begin
+        WriteError(session, 'Ash: insufficient arena memory for command invocation.');
+        exit;
+    end;
+    frame^.Parent := session.Diagnostics;
+    frame^.CommandName := command^.Name;
+    frame^.CmdletObject := nil;
+    frame^.SupportsShouldProcess := command^.SupportsShouldProcess;
+    frame^.ConfirmImpact := command^.ConfirmImpact;
+    frame^.WhatIfMode := aisInherited;
+    frame^.ConfirmMode := aisInherited;
+    frame^.PreferenceScope := nil;
+    frame^.ConfirmationAll := aisInherited;
     if command^.SupportsShouldProcess then begin
         argument := BoundArgument(arguments, '-WhatIf');
         if argument <> nil then begin
-            if CommonSwitchEnabled(argument) then frame.WhatIfMode := aisEnabled else frame.WhatIfMode := aisDisabled;
+            if CommonSwitchEnabled(argument) then frame^.WhatIfMode := aisEnabled else frame^.WhatIfMode := aisDisabled;
         end;
         argument := BoundArgument(arguments, '-Confirm');
         if argument <> nil then begin
-            if CommonSwitchEnabled(argument) then frame.ConfirmMode := aisEnabled else frame.ConfirmMode := aisDisabled;
+            if CommonSwitchEnabled(argument) then frame^.ConfirmMode := aisEnabled else frame^.ConfirmMode := aisDisabled;
         end;
     end;
     for kind := Low(TAshDiagnosticKind) to High(TAshDiagnosticKind) do begin
-        frame.Actions[kind] := adaInherited;
-        frame.Captures[kind] := nil;
+        frame^.Actions[kind] := adaInherited;
+        frame^.Captures[kind] := nil;
     end;
     success := true;
     if (command^.Handler <> nil) or command^.Advanced then begin
@@ -3584,10 +4646,10 @@ begin
             argument := BoundArgument(arguments, ACTION_PARAMETERS[kind]);
             if argument <> nil then begin
                 if kind in [adVerbose, adDebug] then begin
-                    if CommonSwitchEnabled(argument) then frame.Actions[kind] := adaContinue
-                    else frame.Actions[kind] := adaSilentlyContinue;
+                    if CommonSwitchEnabled(argument) then frame^.Actions[kind] := adaContinue
+                    else frame^.Actions[kind] := adaSilentlyContinue;
                 end
-                else if not ParseDiagnosticAction(argument^.Value, frame.Actions[kind]) then begin
+                else if not ParseDiagnosticAction(argument^.Value, frame^.Actions[kind]) then begin
                     WriteError(session, 'Ash: unsupported diagnostic action. Use Continue, SilentlyContinue, Ignore or Stop.');
                     success := false;
                     break;
@@ -3598,26 +4660,37 @@ begin
             for kind := Low(TAshDiagnosticKind) to High(TAshDiagnosticKind) do begin
                 if CAPTURE_PARAMETERS[kind] = nil then continue;
                 argument := BoundArgument(arguments, CAPTURE_PARAMETERS[kind]);
-                if argument <> nil then success := PrepareDiagnosticCapture(session, argument, frame.Captures[kind]);
+                if argument <> nil then success := PrepareDiagnosticCapture(session, argument, frame^.Captures[kind]);
                 if not success then break;
             end;
     end;
     if success then begin
-        session.Diagnostics := @frame;
-        success := InvokeWithOutputCapture(session, command, arguments, setName, scriptRoot);
-        session.Diagnostics := frame.Parent;
+        session.Diagnostics := frame;
+        argument := nil;
+        if (command^.Handler <> nil) or command^.Advanced then argument := BoundArgument(arguments, '-OutVariable');
+        if argument <> nil then success := InvokeWithOutputCapture(session, command, arguments, argument, setName, scriptRoot)
+        else if command^.Handler <> nil then success := command^.Handler(@session, arguments)
+        else success := InvokeScript(session, command, arguments, setName, scriptRoot);
+        session.Diagnostics := frame^.Parent;
     end;
-    for kind := Low(TAshDiagnosticKind) to High(TAshDiagnosticKind) do ReleaseValue(session.Arena^, frame.Captures[kind]);
-    InvokeWithBinding := success;
+    for kind := Low(TAshDiagnosticKind) to High(TAshDiagnosticKind) do ReleaseValue(session.Arena^, frame^.Captures[kind]);
+    ArenaFree(session.Arena^, frame);
+    InvokePreparedBinding := success;
+end;
+
+function InvokeWithBinding(var session : TAshSession; command : PAshCommand; arguments : PAshArgument; scriptRoot : Boolean) : Boolean;
+var
+    expanded : PAshArgument;
+
+begin
+    if not PrepareSplatArguments(session, command, arguments, expanded) then exit(false);
+    InvokeWithBinding := InvokePreparedBinding(session, command, expanded, scriptRoot);
+    if expanded <> arguments then FreeArguments(session.Arena^, expanded);
 end;
 
 function ScriptArgumentValue(var session : TAshSession; argument : PAshArgument; var value : PAshValue) : Boolean;
 begin
     value := nil;
-    if argument^.IsScriptBlock then begin
-        WriteError(session, 'Ash: script blocks as function parameter values are not supported yet.');
-        exit(false);
-    end;
     if argument^.IsVariable or argument^.IsExpression or (argument^.Resolved <> nil) then begin
         value := RetainValue(argument^.Resolved);
         exit(true);
@@ -3629,7 +4702,8 @@ end;
 function ConvertScriptValue(var session : TAshSession; valueType : TAshParameterType; var value : PAshValue) : Boolean;
 var
     converted : PAshValue;
-    number    : sint64;
+    bits      : uint64;
+    kind      : TAshIntegerKind;
     digits    : array[0..20] of char;
     valid     : Boolean;
     fraction  : TAshDecimal;
@@ -3638,11 +4712,19 @@ begin
     if valueType = aptAny then exit(true);
     converted := nil;
     valid := true;
-    case valueType of
+    if ParameterIntegerKind(valueType, kind) then begin
+        if IntegerBits(value, kind, bits) then begin
+            if kind = aikUInt64 then converted := NewUnsignedInteger(session.Arena^, bits)
+            else converted := NewTypedInteger(session.Arena^, sint64(bits), kind);
+        end;
+    end else case valueType of
         aptString: converted := NewText(session.Arena^, ValueText(value, @digits[0]));
         aptBoolean: converted := NewBoolean(session.Arena^, ValueTruthy(value));
         aptHashtable: begin
             if (value = nil) or (value^.Kind = avHashtable) then exit(true);
+        end;
+        aptReference: begin
+            if (value = nil) or (value^.Kind = avReference) then exit(true);
         end;
         aptPSCustomObject: begin
             if (value = nil) or (value^.Kind = avObject) then exit(true);
@@ -3658,23 +4740,6 @@ begin
             end;
             if valid then converted := NewDecimal(session.Arena^, fraction);
         end;
-        aptInt32, aptInt64: begin
-            number := 0;
-            if value <> nil then begin
-                case value^.Kind of
-                    avInteger: number := value^.Number;
-                    avBoolean: number := Ord(value^.Truth);
-                    avDecimal: begin
-                        fraction := value^.Fraction;
-                        valid := DecimalInteger(fraction, number);
-                    end;
-                    avText: valid := ParseDecimal(value^.Text, fraction) and DecimalInteger(fraction, number);
-                    else valid := false;
-                end;
-            end;
-            if (valueType = aptInt32) and ((number < Low(sint32)) or (number > High(sint32))) then valid := false;
-            if valid then converted := NewInteger(session.Arena^, number);
-        end;
     end;
     if converted = nil then begin
         WriteError(session, 'Ash: could not convert the value to its requested type.');
@@ -3685,16 +4750,676 @@ begin
     ConvertScriptValue := true;
 end;
 
+function FindRelatedType(var session : TAshSession; context : PAshTypeDefinition; name : PChar) : PAshTypeDefinition;
+var
+    definition : PAshTypeDefinition;
+
+begin
+    definition := context;
+    while definition <> nil do begin
+        if SameName(definition^.Tag.Name, name) then exit(definition);
+        definition := definition^.BaseType;
+    end;
+    if (context <> nil) and (context^.OwnerGroup <> 0) then begin
+        definition := session.Types;
+        while definition <> nil do begin
+            if (definition^.OwnerGroup = context^.OwnerGroup) and SameName(definition^.Tag.Name, name) then exit(definition);
+            definition := definition^.Next;
+        end;
+    end;
+    FindRelatedType := FindType(session.Types, name);
+end;
+
+function FindRuntimeType(var session : TAshSession; name : PChar) : PAshTypeDefinition;
+begin
+    if session.ClassInvocation <> nil then exit(FindRelatedType(session, session.ClassInvocation^.DeclaringType, name));
+    FindRuntimeType := FindType(session.Types, name);
+end;
+
+function EnumNumber(definition : PAshTypeDefinition; value : PAshValue; var number : sint64) : Boolean;
+var
+    member : PAshProperty;
+    bits   : uint64;
+
+begin
+    if (value <> nil) and (value^.Kind = avText) then begin
+        member := FindProperty(definition^.EnumValues, value^.Text);
+        if member <> nil then begin
+            number := member^.Value^.Number;
+            exit(true);
+        end;
+    end;
+    if not IntegerBits(value, aikInt32, bits) then exit(false);
+    number := sint64(bits);
+    if IsTypeInstance(value, definition) then exit(true);
+    member := definition^.EnumValues^.Properties;
+    while member <> nil do begin
+        if member^.Value^.Number = number then exit(true);
+        member := member^.Next;
+    end;
+    EnumNumber := false;
+end;
+
+function ConvertTypeValue(var session : TAshSession; name : PChar; isArray : Boolean; var value : PAshValue) : Boolean;
+var
+    valueType  : TAshParameterType;
+    definition : PAshTypeDefinition;
+    number     : sint64;
+    converted  : PAshValue;
+    item       : PAshValueItem;
+    member     : PAshValue;
+    index      : uint32;
+    success    : Boolean;
+
+begin
+    if isArray then begin
+        if value = nil then exit(true);
+        if ParseParameterType(name, valueType) and (valueType = aptByte) then converted := ByteArrayFromValue(session.Arena^, value)
+        else begin
+            converted := NewArray(session.Arena^);
+            if converted = nil then exit(false);
+            success := true;
+            if value^.Kind = avArray then begin
+                item := value^.First;
+                while (item <> nil) and success do begin
+                    member := RetainValue(item^.Value);
+                    success := ConvertTypeValue(session, name, false, member) and AppendValue(session.Arena^, converted, member);
+                    ReleaseValue(session.Arena^, member);
+                    item := item^.Next;
+                end;
+            end else begin
+                index := 0;
+                while (index < SequenceLength(value)) and success do begin
+                    member := SequenceItem(session.Arena^, value, index);
+                    success := ConvertTypeValue(session, name, false, member) and AppendValue(session.Arena^, converted, member);
+                    ReleaseValue(session.Arena^, member);
+                    inc(index);
+                end;
+            end;
+            if not success then begin
+                ReleaseValue(session.Arena^, converted);
+                exit(false);
+            end;
+        end;
+        if converted = nil then exit(false);
+        ReleaseValue(session.Arena^, value);
+        value := converted;
+        exit(true);
+    end;
+    if ParseParameterType(name, valueType) then exit(ConvertScriptValue(session, valueType, value));
+    if IsStreamType(name) then exit((value = nil) or StreamTypeMatches(name, value));
+    definition := FindRuntimeType(session, name);
+    if definition <> nil then begin
+        if definition^.Tag.IsEnum then begin
+            if EnumNumber(definition, value, number) then begin
+                converted := NewEnumValue(session.Arena^, definition, number);
+                if converted = nil then exit(false);
+                ReleaseValue(session.Arena^, value);
+                value := converted;
+                exit(true);
+            end;
+        end else if (value = nil) or IsTypeInstance(value, definition) then exit(true);
+    end;
+    WriteError(session, 'Ash: value cannot be converted to the requested class or enum.');
+    ConvertTypeValue := false;
+end;
+
+function TypeConversionScore(var session : TAshSession; context : PAshTypeDefinition; field : PAshTypeField; value : PAshValue) : sint32;
+var
+    valueType  : TAshParameterType;
+    definition : PAshTypeDefinition;
+    kind       : TAshIntegerKind;
+    bits       : uint64;
+    number     : sint64;
+    fraction   : TAshDecimal;
+
+begin
+    if field^.IsArray then begin
+        if value = nil then exit(1);
+        if value^.Kind = avBytes then begin
+            if ParseParameterType(field^.TypeName, valueType) and (valueType = aptByte) then exit(4);
+            exit(1);
+        end;
+        if value^.Kind = avArray then exit(3);
+        exit(1);
+    end;
+    if ParseParameterType(field^.TypeName, valueType) then begin
+        if valueType = aptAny then exit(1);
+        if value = nil then exit(1);
+        if ParameterIntegerKind(valueType, kind) then begin
+            if not IntegerBits(value, kind, bits) then exit(-1);
+            if (value^.Kind = avInteger) and (value^.IntegerKind = kind) and (value^.TypeTag = nil) then exit(4);
+            if (value^.Kind = avUnsigned) and (kind = aikUInt64) then exit(4);
+            exit(2);
+        end;
+        case valueType of
+            aptString: if value^.Kind = avText then exit(4) else exit(1);
+            aptBoolean: if value^.Kind = avBoolean then exit(4) else exit(1);
+            aptDecimal: begin
+                if value^.Kind = avDecimal then exit(4);
+                if NumericValue(value, fraction) or ((value^.Kind = avText) and ParseDecimal(value^.Text, fraction)) then exit(2);
+            end;
+            aptHashtable: if value^.Kind = avHashtable then exit(4);
+            aptPSCustomObject: if value^.Kind = avObject then exit(4) else if value^.Kind = avHashtable then exit(2);
+            aptReference: if value^.Kind = avReference then exit(4);
+        end;
+        exit(-1);
+    end;
+    if IsStreamType(field^.TypeName) then begin
+        if value = nil then exit(1);
+        if StreamTypeMatches(field^.TypeName, value) then exit(3);
+        exit(-1);
+    end;
+    definition := FindRelatedType(session, context, field^.TypeName);
+    if definition = nil then exit(-1);
+    if IsTypeInstance(value, definition) then begin
+        if value^.TypeTag = @definition^.Tag then exit(4);
+        exit(3);
+    end;
+    if definition^.Tag.IsEnum then begin
+        if EnumNumber(definition, value, number) then exit(2);
+    end else if value = nil then exit(1);
+    TypeConversionScore := -1;
+end;
+
+function MatchingSignature(first, second : PAshTypeMethod) : Boolean;
+var
+    left  : PAshTypeField;
+    right : PAshTypeField;
+
+begin
+    if first^.Count <> second^.Count then exit(false);
+    left := first^.Parameters;
+    right := second^.Parameters;
+    while left <> nil do begin
+        if not SameName(left^.TypeName, right^.TypeName) or (left^.IsArray <> right^.IsArray) then exit(false);
+        left := left^.Next;
+        right := right^.Next;
+    end;
+    MatchingSignature := true;
+end;
+
+function SelectClassMethod(var session : TAshSession; definition : PAshTypeDefinition; name : PChar; var arguments : TAshMethodArguments; count : uint32; isStatic, constructorMethod : Boolean; var declaringType : PAshTypeDefinition; var ambiguous : Boolean) : PAshTypeMethod;
+var
+    method     : PAshTypeMethod;
+    best       : PAshTypeMethod;
+    field      : PAshTypeField;
+    index      : uint32;
+    score      : sint32;
+    fieldScore : sint32;
+    bestScore  : sint32;
+
+begin
+    best := nil;
+    bestScore := -1;
+    declaringType := nil;
+    ambiguous := false;
+    while definition <> nil do begin
+        method := definition^.Methods;
+        while method <> nil do begin
+            if (method^.IsStatic = isStatic) and (method^.ConstructorMethod = constructorMethod) and (method^.Count = count) and
+               (constructorMethod or SameName(method^.Name, name)) then begin
+                score := 0;
+                field := method^.Parameters;
+                for index := 0 to count do begin
+                    if index = count then break;
+                    fieldScore := TypeConversionScore(session, definition, field, arguments[index]);
+                    if fieldScore < 0 then begin
+                        score := -1;
+                        break;
+                    end;
+                    inc(score, fieldScore);
+                    field := field^.Next;
+                end;
+                if score >= 0 then begin
+                    if score > bestScore then begin
+                        best := method;
+                        bestScore := score;
+                        declaringType := definition;
+                        ambiguous := false;
+                    end else if (score = bestScore) and not MatchingSignature(best, method) then ambiguous := true;
+                end;
+            end;
+            method := method^.Next;
+        end;
+        if constructorMethod then break;
+        definition := definition^.BaseType;
+    end;
+    if ambiguous then exit(nil);
+    SelectClassMethod := best;
+end;
+
+function ConstructLevel(var session : TAshSession; definition : PAshTypeDefinition; receiver : PAshValue; var arguments : TAshMethodArguments; count : uint32) : Boolean; forward;
+function InitializeClass(var session : TAshSession; definition : PAshTypeDefinition) : Boolean; forward;
+
+function ClassParentScope(var session : TAshSession; definition : PAshTypeDefinition) : PAshScope;
+begin
+    if (definition^.Owner <> nil) and (definition^.Owner^.PrivateScope <> nil) then exit(PAshScope(definition^.Owner^.PrivateScope));
+    ClassParentScope := RootScope(session.Scope);
+end;
+
+function DefaultFieldValue(var session : TAshSession; field : PAshTypeField; var value : PAshValue) : Boolean;
+var
+    valueType  : TAshParameterType;
+    kind       : TAshIntegerKind;
+    definition : PAshTypeDefinition;
+
+begin
+    value := nil;
+    if field^.Initializer <> nil then begin
+        if not EvaluateExpression(session, field^.Initializer, value) then exit(false);
+        exit(ConvertTypeValue(session, field^.TypeName, field^.IsArray, value));
+    end;
+    if field^.IsArray then exit(true);
+    if ParseParameterType(field^.TypeName, valueType) then begin
+        if ParameterIntegerKind(valueType, kind) or (valueType in [aptBoolean, aptDecimal]) then
+            exit(ConvertScriptValue(session, valueType, value));
+        exit(true);
+    end;
+    definition := FindRuntimeType(session, field^.TypeName);
+    if definition = nil then begin
+        WriteError(session, 'Ash: unknown class property type.');
+        exit(false);
+    end;
+    if definition^.Tag.IsEnum then begin
+        value := NewEnumValue(session.Arena^, definition, 0);
+        exit(value <> nil);
+    end;
+    DefaultFieldValue := true;
+end;
+
+function InitializeClassFields(var session : TAshSession; definition : PAshTypeDefinition; receiver : PAshValue; isStatic : Boolean) : Boolean;
+var
+    field         : PAshTypeField;
+    value         : PAshValue;
+    previousScope : PAshScope;
+    frame         : TAshClassInvocation;
+    success       : Boolean;
+
+begin
+    previousScope := session.Scope;
+    if not PushScopeFrom(session, ClassParentScope(session, definition), false, nil) then exit(false);
+    frame.Parent := session.ClassInvocation;
+    frame.Scope := session.Scope;
+    frame.DeclaringType := definition;
+    frame.ReturnValue := nil;
+    frame.HasReturn := false;
+    frame.ReturnedValue := false;
+    session.ClassInvocation := @frame;
+    success := isStatic or StoreVariable(session, '$this', receiver);
+    field := definition^.Fields;
+    while (field <> nil) and success do begin
+        if field^.IsStatic = isStatic then begin
+            success := DefaultFieldValue(session, field, value);
+            if success then success := AddProperty(session.Arena^, receiver, field^.Name, value, not field^.Hidden);
+            ReleaseValue(session.Arena^, value);
+        end;
+        field := field^.Next;
+    end;
+    session.ClassInvocation := frame.Parent;
+    ReleaseValue(session.Arena^, frame.ReturnValue);
+    PopScope(session);
+    session.Scope := previousScope;
+    InitializeClassFields := success;
+end;
+
+function InvokeClassBody(var session : TAshSession; definition : PAshTypeDefinition; method : PAshTypeMethod; receiver : PAshValue; var arguments : TAshMethodArguments; var value : PAshValue) : Boolean;
+var
+    frame          : TAshClassInvocation;
+    previousScope  : PAshScope;
+    previousResult : PAshValue;
+    previousInput  : PAshValue;
+    previousObject : PAshValue;
+    previousFlow   : TAshFlow;
+    previousLoop   : uint32;
+    previousCapture : Boolean;
+    scratch        : PAshValue;
+    parameter      : PAshTypeField;
+    converted      : PAshValue;
+    index          : uint32;
+    baseArguments  : TAshMethodArguments;
+    baseCount      : uint32;
+    lexer          : TAshLexer;
+    success        : Boolean;
+
+begin
+    value := nil;
+    scratch := NewArray(session.Arena^);
+    if scratch = nil then exit(false);
+    previousScope := session.Scope;
+    if not PushScopeFrom(session, ClassParentScope(session, definition), false, nil) then begin
+        ReleaseValue(session.Arena^, scratch);
+        exit(false);
+    end;
+    frame.Parent := session.ClassInvocation;
+    frame.Scope := session.Scope;
+    frame.DeclaringType := definition;
+    frame.ReturnValue := nil;
+    frame.HasReturn := false;
+    frame.ReturnedValue := false;
+    session.ClassInvocation := @frame;
+    previousResult := session.Results;
+    previousInput := session.PipelineInput;
+    previousObject := session.CurrentObject;
+    previousFlow := session.Flow;
+    previousLoop := session.LoopDepth;
+    previousCapture := session.Capturing;
+    session.Results := scratch;
+    session.PipelineInput := nil;
+    session.CurrentObject := nil;
+    session.Flow := afNone;
+    session.LoopDepth := 0;
+    session.Capturing := true;
+    success := method^.IsStatic or StoreVariable(session, '$this', receiver);
+    parameter := method^.Parameters;
+    index := 0;
+    while (parameter <> nil) and success do begin
+        converted := RetainValue(arguments[index]);
+        success := ConvertTypeValue(session, parameter^.TypeName, parameter^.IsArray, converted);
+        if success then success := StoreVariable(session, parameter^.Name, converted);
+        ReleaseValue(session.Arena^, converted);
+        parameter := parameter^.Next;
+        inc(index);
+    end;
+    if success and method^.ConstructorMethod and not method^.IsStatic then begin
+        baseCount := 0;
+        for index := 0 to High(baseArguments) do baseArguments[index] := nil;
+        if method^.BaseCall <> nil then begin
+            InitLexer(lexer, method^.BaseCall, TextLength(method^.BaseCall));
+            success := (definition^.BaseType <> nil) and ReadMethodArguments(session, lexer, baseArguments, baseCount);
+        end;
+        if success and (definition^.BaseType <> nil) then success := ConstructLevel(session, definition^.BaseType, receiver, baseArguments, baseCount);
+        for index := 0 to High(baseArguments) do ReleaseValue(session.Arena^, baseArguments[index]);
+        if success then success := InitializeClassFields(session, definition, receiver, false);
+    end;
+    if success then success := ExecuteSource(session, method^.Body, TextLength(method^.Body));
+    if success then begin
+        if method^.ConstructorMethod or SameName(method^.ReturnType, 'void') then begin
+            if frame.ReturnedValue then begin
+                WriteError(session, 'Ash: void methods and constructors cannot return a value.');
+                success := false;
+            end;
+        end else if not frame.HasReturn then begin
+            WriteError(session, 'Ash: class method requires a return value.');
+            success := false;
+        end else begin
+            value := RetainValue(frame.ReturnValue);
+            success := ConvertTypeValue(session, method^.ReturnType, method^.ReturnArray, value);
+        end;
+    end;
+    if not success then begin
+        ReleaseValue(session.Arena^, value);
+        value := nil;
+    end;
+    ReleaseValue(session.Arena^, frame.ReturnValue);
+    session.Results := previousResult;
+    session.PipelineInput := previousInput;
+    session.CurrentObject := previousObject;
+    session.Flow := previousFlow;
+    session.LoopDepth := previousLoop;
+    session.Capturing := previousCapture;
+    session.ClassInvocation := frame.Parent;
+    PopScope(session);
+    session.Scope := previousScope;
+    ReleaseValue(session.Arena^, scratch);
+    InvokeClassBody := success;
+end;
+
+function ConstructLevel(var session : TAshSession; definition : PAshTypeDefinition; receiver : PAshValue; var arguments : TAshMethodArguments; count : uint32) : Boolean;
+var
+    method    : PAshTypeMethod;
+    declaring : PAshTypeDefinition;
+    ambiguous : Boolean;
+    value     : PAshValue;
+
+begin
+    method := SelectClassMethod(session, definition, definition^.Tag.Name, arguments, count, false, true, declaring, ambiguous);
+    if method <> nil then begin
+        ConstructLevel := InvokeClassBody(session, definition, method, receiver, arguments, value);
+        ReleaseValue(session.Arena^, value);
+        exit;
+    end;
+    if not ambiguous and (count = 0) then begin
+        method := definition^.Methods;
+        while method <> nil do begin
+            if method^.ConstructorMethod and not method^.IsStatic then break;
+            method := method^.Next;
+        end;
+        if method = nil then begin
+            if (definition^.BaseType <> nil) and not ConstructLevel(session, definition^.BaseType, receiver, arguments, 0) then exit(false);
+            exit(InitializeClassFields(session, definition, receiver, false));
+        end;
+    end;
+    WriteError(session, 'Ash: no unambiguous class constructor accepts those arguments.');
+    ConstructLevel := false;
+end;
+
+function InitializeClass(var session : TAshSession; definition : PAshTypeDefinition) : Boolean;
+var
+    method    : PAshTypeMethod;
+    arguments : TAshMethodArguments;
+    value     : PAshValue;
+    success   : Boolean;
+
+begin
+    if definition^.Tag.IsEnum or (definition^.InitState in [1, 2]) then exit(true);
+    if definition^.InitState = 3 then exit(false);
+    definition^.InitState := 1;
+    success := (definition^.BaseType = nil) or InitializeClass(session, definition^.BaseType);
+    if success then begin
+        definition^.StaticValues := NewObject(session.Arena^);
+        success := (definition^.StaticValues <> nil) and InitializeClassFields(session, definition, definition^.StaticValues, true);
+    end;
+    method := definition^.Methods;
+    while (method <> nil) and success do begin
+        if method^.ConstructorMethod and method^.IsStatic then begin
+            success := InvokeClassBody(session, definition, method, nil, arguments, value);
+            ReleaseValue(session.Arena^, value);
+            break;
+        end;
+        method := method^.Next;
+    end;
+    if success then definition^.InitState := 2 else definition^.InitState := 3;
+    InitializeClass := success;
+end;
+
+function InvokeClassMember(var session : TAshSession; definition : PAshTypeDefinition; receiver : PAshValue; name : PChar; var arguments : TAshMethodArguments; count : uint32; isStatic : Boolean; var value : PAshValue) : Boolean;
+var
+    method    : PAshTypeMethod;
+    declaring : PAshTypeDefinition;
+    ambiguous : Boolean;
+    methodError : PChar;
+
+begin
+    value := nil;
+    if definition^.Tag.IsEnum or not InitializeClass(session, definition) then exit(false);
+    if isStatic and SameName(name, 'new') then begin
+        value := NewObject(session.Arena^);
+        if value = nil then exit(false);
+        value^.TypeTag := @definition^.Tag;
+        if ConstructLevel(session, definition, value, arguments, count) then exit(true);
+        ReleaseValue(session.Arena^, value);
+        value := nil;
+        exit(false);
+    end;
+    method := SelectClassMethod(session, definition, name, arguments, count, isStatic, false, declaring, ambiguous);
+    if method = nil then begin
+        if not ambiguous and not isStatic then exit(InvokeValueMethod(session.Arena^, receiver, name, arguments, count, value, methodError));
+        exit(false);
+    end;
+    InvokeClassMember := InvokeClassBody(session, declaring, method, receiver, arguments, value);
+end;
+
+function ReadStaticMember(var session : TAshSession; definition : PAshTypeDefinition; name : PChar; var value : PAshValue) : Boolean;
+var
+    field     : PAshTypeField;
+    declaring : PAshTypeDefinition;
+    member    : PAshProperty;
+
+begin
+    value := nil;
+    if definition^.Tag.IsEnum then begin
+        member := FindProperty(definition^.EnumValues, name);
+        if member = nil then exit(false);
+        value := NewEnumValue(session.Arena^, definition, member^.Value^.Number);
+        exit(value <> nil);
+    end;
+    if not InitializeClass(session, definition) then exit(false);
+    field := FindTypeField(definition, name, true, declaring);
+    if field = nil then exit(false);
+    member := FindProperty(declaring^.StaticValues, name);
+    if member = nil then exit(false);
+    value := RetainValue(member^.Value);
+    ReadStaticMember := true;
+end;
+
+function ConvertClassField(var session : TAshSession; declaring : PAshTypeDefinition; field : PAshTypeField; var value : PAshValue) : Boolean;
+var
+    frame : TAshClassInvocation;
+
+begin
+    frame.Parent := session.ClassInvocation;
+    frame.Scope := nil;
+    frame.DeclaringType := declaring;
+    frame.ReturnValue := nil;
+    frame.HasReturn := false;
+    frame.ReturnedValue := false;
+    session.ClassInvocation := @frame;
+    ConvertClassField := ConvertTypeValue(session, field^.TypeName, field^.IsArray, value);
+    session.ClassInvocation := frame.Parent;
+end;
+
+function StoreClassField(var session : TAshSession; receiver : PAshValue; name : PChar; value : PAshValue) : Boolean;
+var
+    field     : PAshTypeField;
+    declaring : PAshTypeDefinition;
+    converted : PAshValue;
+
+begin
+    field := FindTypeField(PAshTypeDefinition(receiver^.TypeTag^.Definition), name, false, declaring);
+    if field = nil then exit(SetProperty(session.Arena^, receiver, name, value));
+    converted := RetainValue(value);
+    StoreClassField := ConvertClassField(session, declaring, field, converted) and SetProperty(session.Arena^, receiver, name, converted);
+    ReleaseValue(session.Arena^, converted);
+end;
+
+function AssignObjectProperty(var session : TAshSession; receiver : PAshValue; name : PChar; value : PAshValue) : Boolean;
+begin
+    if (receiver = nil) or not (receiver^.Kind in [avObject, avHashtable]) then exit(false);
+    if receiver^.TypeTag <> nil then exit(StoreClassField(session, receiver, name, value));
+    if FindProperty(receiver, name) <> nil then exit(SetProperty(session.Arena^, receiver, name, value));
+    AssignObjectProperty := not ContainsReference(value, receiver, 0) and AddProperty(session.Arena^, receiver, name, value, true);
+end;
+
+function ConstructObject(var session : TAshSession; name : PChar; arguments : PAshValue; var value : PAshValue) : Boolean;
+var
+    definition : PAshTypeDefinition;
+    members    : TAshMethodArguments;
+    count      : uint32;
+    index      : uint32;
+    arrayLength : uint64;
+    valueType  : TAshParameterType;
+    success    : Boolean;
+
+begin
+    value := nil;
+    count := SequenceLength(arguments);
+    if count > Length(members) then exit(false);
+    for index := 0 to High(members) do members[index] := nil;
+    index := 0;
+    while index < count do begin
+        members[index] := SequenceItem(session.Arena^, arguments, index);
+        inc(index);
+    end;
+    definition := FindRuntimeType(session, name);
+    success := false;
+    if definition <> nil then success := InvokeClassMember(session, definition, nil, 'new', members, count, true, value)
+    else if IsStreamType(name) then success := StreamStatic(session.Arena^, session.Host, name, 'new', members, count, value)
+    else if SameName(name, 'PSObject') or SameName(name, 'System.Management.Automation.PSObject') or
+            SameName(name, 'PSCustomObject') or SameName(name, 'System.Management.Automation.PSCustomObject') or
+            SameName(name, 'Object') or SameName(name, 'System.Object') then begin
+        if count = 0 then value := NewObject(session.Arena^)
+        else if (count = 1) and (members[0] <> nil) and (members[0]^.Kind = avHashtable) then value := ObjectFromHashtable(session.Arena^, members[0]);
+        success := value <> nil;
+    end else if SameName(name, 'Hashtable') or SameName(name, 'System.Collections.Hashtable') then begin
+        if count = 0 then value := NewHashtable(session.Arena^);
+        success := value <> nil;
+    end else if SameName(name, 'Byte[]') or SameName(name, 'System.Byte[]') then
+        success := InvokeStaticMethod(session.Arena^, 'Byte[]', 'new', members, count, value)
+    else if SameName(name, 'Object[]') or SameName(name, 'System.Object[]') then begin
+        if (count = 1) and IntegerBits(members[0], aikUInt32, arrayLength) then begin
+            value := NewArray(session.Arena^);
+            success := value <> nil;
+            while (arrayLength > 0) and success do begin
+                success := AppendValue(session.Arena^, value, nil);
+                dec(arrayLength);
+            end;
+        end;
+    end else if (count <= 1) and ParseParameterType(name, valueType) then begin
+        value := RetainValue(members[0]);
+        success := ConvertScriptValue(session, valueType, value) and (value <> nil);
+    end;
+    for index := 0 to High(members) do ReleaseValue(session.Arena^, members[index]);
+    if not success then begin
+        ReleaseValue(session.Arena^, value);
+        value := nil;
+    end;
+    ConstructObject := success;
+end;
+
+function StoreStaticMember(var session : TAshSession; target : PChar; value : PAshValue) : Boolean;
+var
+    boundary   : uint32;
+    typeName   : PChar;
+    definition : PAshTypeDefinition;
+    declaring  : PAshTypeDefinition;
+    field      : PAshTypeField;
+    converted  : PAshValue;
+    name       : PChar;
+
+begin
+    boundary := 1;
+    while not (target[boundary] in [#0, ']']) do inc(boundary);
+    if target[boundary] <> ']' then exit(false);
+    typeName := CopySpan(session.Arena^, @target[1], boundary - 1);
+    if typeName = nil then exit(false);
+    definition := FindRuntimeType(session, typeName);
+    ArenaFree(session.Arena^, typeName);
+    if (definition = nil) or definition^.Tag.IsEnum then begin
+        WriteError(session, 'Ash: static assignment requires a class property.');
+        exit(false);
+    end;
+    if not InitializeClass(session, definition) then exit(false);
+    name := @target[boundary + 3];
+    field := FindTypeField(definition, name, true, declaring);
+    if field = nil then begin
+        WriteError(session, 'Ash: static class property was not found.');
+        exit(false);
+    end;
+    converted := RetainValue(value);
+    StoreStaticMember := ConvertClassField(session, declaring, field, converted) and SetProperty(session.Arena^, declaring^.StaticValues, name, converted);
+    ReleaseValue(session.Arena^, converted);
+end;
+
 function ConvertParameterValue(var session : TAshSession; parameter : PAshParameter; var value : PAshValue) : Boolean;
 var
     converted : PAshValue;
     member    : PAshValue;
     item      : PAshValueItem;
+    index     : uint32;
     valid     : Boolean;
 
 begin
+    if parameter^.ValueType = aptNamed then exit(ConvertTypeValue(session, parameter^.NamedType, parameter^.IsArray or (parameter^.Kind = apkRemaining), value));
     if not parameter^.IsArray and (parameter^.Kind <> apkRemaining) then exit(ConvertScriptValue(session, parameter^.ValueType, value));
     if value = nil then exit(true);
+    if parameter^.IsArray and (parameter^.ValueType = aptByte) then begin
+        converted := ByteArrayFromValue(session.Arena^, value);
+        if converted = nil then exit(false);
+        ReleaseValue(session.Arena^, value);
+        value := converted;
+        exit(true);
+    end;
     converted := NewArray(session.Arena^);
     if converted = nil then exit(false);
     valid := true;
@@ -3706,6 +5431,15 @@ begin
             if valid then valid := AppendValue(session.Arena^, converted, member);
             ReleaseValue(session.Arena^, member);
             item := item^.Next;
+        end;
+    end else if value^.Kind = avBytes then begin
+        index := 0;
+        while (index < value^.ByteCount) and valid do begin
+            member := SequenceItem(session.Arena^, value, index);
+            valid := (member <> nil) and ConvertScriptValue(session, parameter^.ValueType, member);
+            if valid then valid := AppendValue(session.Arena^, converted, member);
+            ReleaseValue(session.Arena^, member);
+            inc(index);
         end;
     end else begin
         member := RetainValue(value);
@@ -3735,7 +5469,7 @@ begin
     if SameName(rule^.Name, 'ValidateNotNullOrEmpty') then begin
         if value = nil then exit(false);
         if value^.Kind = avText then exit(value^.Text^ <> #0);
-        if value^.Kind = avArray then exit(value^.Count <> 0);
+        if value^.Kind in [avArray, avBytes] then exit(SequenceLength(value) <> 0);
         exit(true);
     end;
     if SameName(rule^.Name, 'ValidateSet') then begin
@@ -3749,7 +5483,7 @@ begin
     if value = nil then exit(false);
     if SameName(rule^.Name, 'ValidateLength') then number := TextLength(ValueText(value, @digits[0]))
     else if SameName(rule^.Name, 'ValidateCount') then begin
-        if value^.Kind = avArray then number := value^.Count else number := 1;
+        number := SequenceLength(value);
     end else begin
         if not NumericValue(value, fraction) and not ParseDecimal(ValueText(value, @digits[0]), fraction) then exit(false);
         if not NumericValue(ArrayItem(rule^.Value, 0), minimum) or not NumericValue(ArrayItem(rule^.Value, 1), maximum) then exit(false);
@@ -3763,12 +5497,24 @@ var
     rule  : PAshProperty;
     item  : PAshValueItem;
     valid : Boolean;
+    index : uint32;
+    member : PAshValue;
 
 begin
     if parameter^.Validations = nil then exit(true);
     rule := parameter^.Validations^.Properties;
     while rule <> nil do begin
-        if (value <> nil) and (value^.Kind = avArray) and not SameName(rule^.Name, 'ValidateCount') then begin
+        if (value <> nil) and (value^.Kind = avBytes) and not SameName(rule^.Name, 'ValidateCount') then begin
+            valid := true;
+            if SameName(rule^.Name, 'ValidateNotNullOrEmpty') then valid := value^.ByteCount <> 0;
+            index := 0;
+            while valid and (index < value^.ByteCount) do begin
+                member := NewTypedInteger(session.Arena^, value^.Bytes[index], aikByte);
+                valid := (member <> nil) and ValidateParameterMember(rule, member);
+                ReleaseValue(session.Arena^, member);
+                inc(index);
+            end;
+        end else if (value <> nil) and (value^.Kind = avArray) and not SameName(rule^.Name, 'ValidateCount') then begin
             valid := true;
             if SameName(rule^.Name, 'ValidateNotNullOrEmpty') then valid := value^.Count <> 0;
             item := value^.First;
@@ -3799,7 +5545,7 @@ begin
     value := nil;
     if argument = nil then exit(true);
     if parameter^.Kind = apkSwitch then begin
-        value := NewBoolean(session.Arena^, true);
+        value := NewBoolean(session.Arena^, CommonSwitchEnabled(argument));
         exit(value <> nil);
     end;
     if not (parameter^.Kind in [apkList, apkRemaining]) then exit(ScriptArgumentValue(session, argument, value));
@@ -3828,7 +5574,7 @@ function CheckMandatoryValue(var session : TAshSession; rule : PAshParameterRule
 begin
     if (rule = nil) or not rule^.Mandatory then exit(true);
     if (value = nil) or ((value^.Kind = avText) and (value^.Text^ = #0)) or
-        ((value^.Kind = avArray) and (value^.Count = 0)) then begin
+        ((value^.Kind in [avArray, avBytes]) and (SequenceLength(value) = 0)) then begin
         WriteError(session, 'Ash: a mandatory parameter cannot be null or empty.');
         exit(false);
     end;
@@ -3922,7 +5668,7 @@ begin
     while parameter <> nil do begin
         rule := ParameterRule(parameter, setName);
         if (rule <> nil) and (rule^.FromPipeline or rule^.FromProperty) and (BoundArgument(arguments, parameter^.Name) = nil) then begin
-            matched := PipelineParameterValue(parameter, rule, recordValue, value);
+            matched := PipelineParameterValue(session, parameter, rule, recordValue, value);
             if not matched and rule^.Mandatory then begin
                 WriteError(session, 'Ash: pipeline record could not bind a mandatory parameter.');
                 exit(false);
@@ -4041,7 +5787,7 @@ begin
     confirm := EffectiveConfirm(session, frame);
     variable := FindVariable(session.Scope, 'WhatIfPreference', true);
     success := true;
-    if (frame^.WhatIfMode <> aisInherited) or (whatIf <> ((variable <> nil) and ValueTruthy(variable^.Value))) then begin
+    if (frame^.WhatIfMode <> aisInherited) or (whatIf <> ((variable <> nil) and ValueTruthy(variable^.Storage^.ReferencedValue))) then begin
         value := NewBoolean(session.Arena^, whatIf);
         success := (value <> nil) and StoreVariable(session, '$WhatIfPreference', value);
         ReleaseValue(session.Arena^, value);
@@ -4049,7 +5795,7 @@ begin
     end;
     variable := FindVariable(session.Scope, 'ConfirmPreference', true);
     localImpact := aciHigh;
-    if variable <> nil then ParseConfirmImpact(ValueText(variable^.Value, @digits[0]), localImpact);
+    if variable <> nil then ParseConfirmImpact(ValueText(variable^.Storage^.ReferencedValue, @digits[0]), localImpact);
     if success and ((frame^.ConfirmMode <> aisInherited) or (confirm <> localImpact)) then begin
         value := NewText(session.Arena^, CONFIRM_NAMES[confirm]);
         success := (value <> nil) and StoreVariable(session, '$ConfirmPreference', value);
@@ -4153,6 +5899,7 @@ begin
         item^.IsDecimal := DecimalLiteral(item^.Value, TextLength(item^.Value));
         item^.IsScriptBlock := false;
         item^.IsExpression := false;
+        item^.IsSplat := false;
         item^.Expandable := nil;
         item^.Resolved := nil;
         item^.NamedToken := not item^.IsInteger and not item^.IsDecimal and (item^.Value[0] = '-') and (item^.Value[1] <> #0);
@@ -4196,6 +5943,23 @@ begin
     ScopeIncludes := false;
 end;
 
+function FindNestedExport(var session : TAshSession; owner : PAshModule; name : PChar) : PAshCommand;
+var
+    child   : PAshModule;
+    command : PAshCommand;
+
+begin
+    child := session.Modules.First;
+    while child <> nil do begin
+        if child^.NestedOwner = owner then begin
+            command := FindModuleCommand(child, name);
+            if (command <> nil) and command^.Exported then exit(command);
+        end;
+        child := child^.Next;
+    end;
+    FindNestedExport := nil;
+end;
+
 function ResolveCommand(var session : TAshSession; name : PChar) : PAshCommand;
 var
     ownerModule   : PAshModule;
@@ -4210,12 +5974,14 @@ begin
     ownerModule := session.Modules.First;
     while ownerModule <> nil do begin
         if ScopeIncludes(session.Scope, ownerModule^.ScopeOwner) then begin
-            command := FindModuleCommand(ownerModule, name);
+            command := FindPublishedCommand(ownerModule, name);
             if (command <> nil) and command^.Exported and command^.Unqualified then begin
-                if command^.AliasTarget <> nil then exit(command);
                 if ResolveCommand = nil then ResolveCommand := command
-                else if (command^.Handler = nil) and ((ResolveCommand^.Handler <> nil) or
-                    (ownerModule^.ScopeDepth > ResolveCommand^.Owner^.ScopeDepth)) then ResolveCommand := command;
+                else if ResolveCommand^.AliasTarget = nil then begin
+                    if command^.AliasTarget <> nil then ResolveCommand := command
+                    else if (command^.Handler = nil) and ((ResolveCommand^.Handler <> nil) or
+                        (ownerModule^.ScopeDepth > ResolveCommand^.Owner^.ScopeDepth)) then ResolveCommand := command;
+                end;
             end;
         end;
         ownerModule := ownerModule^.Next;
@@ -4224,8 +5990,26 @@ begin
     while (moduleScope <> nil) and (moduleScope^.ModuleOwner = nil) do moduleScope := moduleScope^.Parent;
     if moduleScope <> nil then begin
         moduleCommand := FindModuleCommand(moduleScope^.ModuleOwner, name);
+        if moduleCommand = nil then moduleCommand := FindNestedExport(session, moduleScope^.ModuleOwner, name);
         if (moduleCommand <> nil) and ((ResolveCommand = nil) or (ResolveCommand^.Owner^.ScopeDepth <= moduleScope^.Depth)) then ResolveCommand := moduleCommand;
     end;
+end;
+
+function ResolveAliasTarget(var session : TAshSession; command : PAshCommand) : PAshCommand;
+var
+    owner  : PAshModule;
+    target : PChar;
+
+begin
+    command := EffectiveCommand(command);
+    owner := command^.Owner;
+    target := command^.AliasTarget;
+    if owner^.PrivateScope <> nil then begin
+        ResolveAliasTarget := FindModuleCommand(owner, target);
+        if ResolveAliasTarget = nil then ResolveAliasTarget := FindNestedExport(session, owner, target);
+        if ResolveAliasTarget <> nil then exit;
+    end;
+    ResolveAliasTarget := ResolveCommand(session, target);
 end;
 
 function InvokeCommand(var session : TAshSession; name : PChar; arguments : PAshArgument) : Boolean;
@@ -4235,7 +6019,7 @@ var
 
 begin
     InvokeCommand := false;
-    command := ResolveCommand(session, name);
+    command := EffectiveCommand(ResolveCommand(session, name));
     hops := 0;
     while (command <> nil) and (command^.AliasTarget <> nil) do begin
         if hops = 32 then begin
@@ -4244,7 +6028,7 @@ begin
         end;
         inc(hops);
         name := command^.AliasTarget;
-        command := ResolveCommand(session, name);
+        command := EffectiveCommand(ResolveAliasTarget(session, command));
     end;
     if (command <> nil) and (arguments <> nil) and
        (arguments^.Next = nil) and arguments^.NamedToken and SameName(arguments^.Value, '-?') then
@@ -4354,10 +6138,10 @@ begin
         stage^.Name := name;
     end;
     name := stage^.Name;
-    command := ResolveCommand(session, name);
+    command := EffectiveCommand(ResolveCommand(session, name));
     if command = nil then begin
         if not AutoLoadCommand(session, name, loaded) then exit(false);
-        if loaded then command := ResolveCommand(session, name);
+        if loaded then command := EffectiveCommand(ResolveCommand(session, name));
     end;
     hops := 0;
     while (command <> nil) and (command^.AliasTarget <> nil) do begin
@@ -4367,10 +6151,10 @@ begin
         end;
         inc(hops);
         name := command^.AliasTarget;
-        command := ResolveCommand(session, name);
+        command := EffectiveCommand(ResolveAliasTarget(session, command));
         if command = nil then begin
             if not AutoLoadCommand(session, name, loaded) then exit(false);
-            if loaded then command := ResolveCommand(session, name);
+            if loaded then command := EffectiveCommand(ResolveCommand(session, name));
         end;
     end;
     if (command = nil) and not IsAshScriptPath(name) then stage^.NativeName := name;
@@ -4850,6 +6634,8 @@ var
 
 begin
     value := nil;
+    if RequiresStatementCapture(@source[offset], length) then
+        exit(CaptureSubexpression(session, @source[offset], length, false, value));
     expression := CopySpan(session.Arena^, @source[offset], length);
     if expression = nil then exit(false);
     EvaluateSpan := EvaluateExpression(session, expression, value);
@@ -4924,6 +6710,8 @@ var
     variable   : PChar;
     values     : PAshValue;
     item       : PAshValueItem;
+    member     : PAshValue;
+    index      : uint32;
     success    : Boolean;
     stop       : Boolean;
 
@@ -4945,7 +6733,19 @@ begin
     until token.Kind <> atNewLine;
     if success then success := (token.Kind = atOpenBrace) and ReadBlock(lexer, token, bodyStart, bodyLength);
     if success and (values <> nil) then begin
-        if values^.Kind = avArray then begin
+        if values^.Kind = avBytes then begin
+            index := 0;
+            while (index < values^.ByteCount) and success and session.Running do begin
+                member := NewTypedInteger(session.Arena^, values^.Bytes[index], aikByte);
+                success := (member <> nil) and StoreVariable(session, variable, member);
+                ReleaseValue(session.Arena^, member);
+                if success then begin
+                    success := ExecuteLoopBody(session, @lexer.Source[bodyStart], bodyLength, stop);
+                    if stop then break;
+                end;
+                inc(index);
+            end;
+        end else if values^.Kind = avArray then begin
             item := values^.First;
             while (item <> nil) and success and session.Running do begin
                 success := StoreVariable(session, variable, item^.Value);
@@ -5264,6 +7064,8 @@ var
     bodyLength    : uint32;
     values        : PAshValue;
     item          : PAshValueItem;
+    member        : PAshValue;
+    index         : uint32;
     previous      : PAshValue;
     wildcard      : Boolean;
     regex         : Boolean;
@@ -5301,7 +7103,20 @@ begin
     previous := session.CurrentObject;
     stopAll := false;
     success := true;
-    if (values <> nil) and (values^.Kind = avArray) then begin
+    if (values <> nil) and (values^.Kind = avBytes) then begin
+        index := 0;
+        while (index < values^.ByteCount) and success and not stopAll do begin
+            member := NewTypedInteger(session.Arena^, values^.Bytes[index], aikByte);
+            success := member <> nil;
+            if success then begin
+                session.CurrentObject := member;
+                success := ExecuteSwitchValue(session, @lexer.Source[bodyStart], bodyLength, member, wildcard, regex, caseSensitive, stopAll);
+                session.CurrentObject := previous;
+                ReleaseValue(session.Arena^, member);
+            end;
+            inc(index);
+        end;
+    end else if (values <> nil) and (values^.Kind = avArray) then begin
         item := values^.First;
         while (item <> nil) and success and not stopAll do begin
             session.CurrentObject := item^.Value;
@@ -5564,6 +7379,99 @@ begin
     DefineFunction := true;
 end;
 
+function DefineType(var session : TAshSession; var lexer : TAshLexer; isEnum : Boolean) : Boolean;
+var
+    definition : PAshTypeDefinition;
+    existing   : PAshTypeDefinition;
+    base       : PAshTypeDefinition;
+    declaring  : PAshTypeDefinition;
+    field      : PAshTypeField;
+    scope      : PAshScope;
+    valueType  : TAshParameterType;
+    depth      : uint32;
+    success    : Boolean;
+
+begin
+    success := ParseTypeDeclaration(session.Arena^, lexer, isEnum, definition);
+    if success then begin
+        scope := session.Scope;
+        while (scope <> nil) and (scope^.ModuleOwner = nil) do scope := scope^.Parent;
+        if scope <> nil then definition^.Owner := scope^.ModuleOwner;
+        existing := FindType(session.Types, definition^.Tag.Name);
+        if existing <> nil then success := (existing^.Owner <> nil) and (definition^.Owner <> nil) and
+            (existing^.Owner <> definition^.Owner) and SameName(existing^.Owner^.Name, definition^.Owner^.Name);
+        if ParseParameterType(definition^.Tag.Name, valueType) or SameName(definition^.Tag.Name, 'void') or
+           SameName(definition^.Tag.Name, 'BitConverter') or SameName(definition^.Tag.Name, 'Convert') then success := false;
+        if success and (definition^.BaseName <> nil) then begin
+            definition^.BaseType := FindRuntimeType(session, definition^.BaseName);
+            base := definition^.BaseType;
+            success := (base <> nil) and not base^.Tag.IsEnum and not SameName(base^.Tag.Name, definition^.Tag.Name);
+            if success then begin
+                definition^.Tag.Base := @base^.Tag;
+                depth := 0;
+                while (base <> nil) and (depth < 32) do begin
+                    base := base^.BaseType;
+                    inc(depth);
+                end;
+                success := base = nil;
+            end;
+            field := definition^.Fields;
+            while (field <> nil) and success do begin
+                if not field^.IsStatic then success := FindTypeField(definition^.BaseType, field^.Name, false, declaring) = nil;
+                field := field^.Next;
+            end;
+        end;
+    end;
+    if not success then begin
+        FreeTypeDefinition(session.Arena^, definition);
+        WriteError(session, 'Ash: invalid, duplicate or unsupported class or enum declaration.');
+        exit(false);
+    end;
+    if definition^.Owner <> nil then begin
+        existing := session.Types;
+        while existing <> nil do begin
+            if existing^.Owner = definition^.Owner then begin
+                definition^.OwnerGroup := existing^.OwnerGroup;
+                break;
+            end;
+            existing := existing^.Next;
+        end;
+        if definition^.OwnerGroup = 0 then begin
+            inc(session.NextTypeGroup);
+            definition^.OwnerGroup := session.NextTypeGroup;
+        end;
+    end;
+    definition^.Active := true;
+    definition^.Next := session.Types;
+    session.Types := definition;
+    DefineType := true;
+end;
+
+function CaptureClassReturn(var session : TAshSession; var lexer : TAshLexer; var ended : Boolean) : Boolean;
+var
+    frame    : PAshClassInvocation;
+    previous : PAshValue;
+    values   : PAshValue;
+
+begin
+    frame := session.ClassInvocation;
+    values := NewArray(session.Arena^);
+    if values = nil then exit(false);
+    previous := session.Results;
+    session.Results := values;
+    CaptureClassReturn := ExecuteStatement(session, lexer, ended);
+    session.Results := previous;
+    if CaptureClassReturn then begin
+        ReleaseValue(session.Arena^, frame^.ReturnValue);
+        frame^.HasReturn := true;
+        frame^.ReturnedValue := values^.Count <> 0;
+        if values^.Count = 1 then frame^.ReturnValue := RetainValue(values^.First^.Value)
+        else if values^.Count > 1 then frame^.ReturnValue := RetainValue(values)
+        else frame^.ReturnValue := nil;
+    end;
+    ReleaseValue(session.Arena^, values);
+end;
+
 function ExecuteControl(var session : TAshSession; var lexer : TAshLexer; var handled : Boolean) : Boolean;
 var
     lookahead   : TAshLexer;
@@ -5606,6 +7514,11 @@ begin
         lexer := keyword;
         exit(DefineFunction(session, lexer, token.Offset));
     end;
+    if TokenMatches(keyword, token, 'class') or TokenMatches(keyword, token, 'enum') then begin
+        handled := true;
+        lexer := keyword;
+        exit(DefineType(session, lexer, TokenMatches(keyword, token, 'enum')));
+    end;
     if TokenMatches(keyword, token, 'throw') then begin
         handled := true;
         lexer := keyword;
@@ -5624,7 +7537,15 @@ begin
         if next.Kind in [atEnd, atNewLine, atSemicolon] then begin
             lexer := lookahead;
             ExecuteControl := true;
-        end else ExecuteControl := ExecuteStatement(session, lexer, ended);
+            if (session.ClassInvocation <> nil) and (session.ClassInvocation^.Scope = session.Scope) then begin
+                ReleaseValue(session.Arena^, session.ClassInvocation^.ReturnValue);
+                session.ClassInvocation^.ReturnValue := nil;
+                session.ClassInvocation^.HasReturn := true;
+                session.ClassInvocation^.ReturnedValue := false;
+            end;
+        end else if (session.ClassInvocation <> nil) and (session.ClassInvocation^.Scope = session.Scope) then
+            ExecuteControl := CaptureClassReturn(session, lexer, ended)
+        else ExecuteControl := ExecuteStatement(session, lexer, ended);
         if ExecuteControl then session.Flow := afReturn;
         exit;
     end;
@@ -5752,9 +7673,9 @@ begin
     found := false;
     variable := scope^.Variables;
     while success and (variable <> nil) do begin
-        if (name = nil) or MatchWildcard(variable^.Name, name^.Value) then begin
+        if (FindVariable(scope, variable^.Name, false) = variable) and ((name = nil) or MatchWildcard(variable^.Name, name^.Value)) then begin
             found := true;
-            success := EmitVariableRecord(session^, variable^.Name, variable^.Value, valueOnly);
+            success := EmitVariableRecord(session^, variable^.Name, variable^.Storage^.ReferencedValue, valueOnly);
         end;
         variable := variable^.Next;
     end;
@@ -5811,6 +7732,24 @@ begin
     CmdSetVariable := success;
 end;
 
+function CmdNewVariable(context : Pointer; arguments : PAshArgument) : Boolean;
+var
+    session : PAshSession;
+    scope   : PAshScope;
+    name    : PAshArgument;
+
+begin
+    session := PAshSession(context);
+    scope := CmdletVariableScope(session^, arguments);
+    name := BoundArgument(arguments, '-Name');
+    if (scope = nil) or (name = nil) then exit(false);
+    if (FindVariable(scope, name^.Value, false) <> nil) and (BoundArgument(arguments, '-Force') = nil) then begin
+        WriteError(session^, 'New-Variable: variable already exists.');
+        exit(false);
+    end;
+    CmdNewVariable := CmdSetVariable(context, arguments);
+end;
+
 function ChangeVariables(context : Pointer; arguments : PAshArgument; remove : Boolean) : Boolean;
 var
     session  : PAshSession;
@@ -5820,6 +7759,8 @@ var
     previous : PAshVariable;
     next     : PAshVariable;
     found    : Boolean;
+    removed  : PAshVariable;
+    prior    : PAshVariable;
 
 begin
     session := PAshSession(context);
@@ -5828,10 +7769,13 @@ begin
     if (name = nil) or (scope = nil) then exit(false);
     variable := scope^.Variables;
     previous := nil;
+    removed := nil;
     found := false;
     while variable <> nil do begin
         next := variable^.Next;
-        if MatchWildcard(variable^.Name, name^.Value) then begin
+        prior := removed;
+        while (prior <> nil) and not SameName(prior^.Name, variable^.Name) do prior := prior^.Next;
+        if (prior = nil) and (FindVariable(scope, variable^.Name, false) = variable) and MatchWildcard(variable^.Name, name^.Value) then begin
             found := true;
             if not ShouldProcess(session^, variable^.Name, nil) then begin
                 previous := variable;
@@ -5841,6 +7785,7 @@ begin
             if SameName(variable^.Name, 'Error') then begin
                 if remove then begin
                     WriteError(session^, 'Ash: the Error automatic variable is read-only.');
+                    FreeVariableNodes(session^.Arena^, removed);
                     exit(false);
                 end;
                 ClearErrorHistory(session^);
@@ -5848,16 +7793,18 @@ begin
                 variable := next;
                 continue;
             end;
-            ReleaseValue(session^.Arena^, variable^.Value);
-            variable^.Value := nil;
             if remove then begin
                 if previous = nil then scope^.Variables := next else previous^.Next := next;
-                ArenaFree(session^.Arena^, variable^.Name);
-                ArenaFree(session^.Arena^, variable);
-            end else previous := variable;
+                variable^.Next := removed;
+                removed := variable;
+            end else begin
+                SetReferenceValue(session^.Arena^, variable^.Storage, nil);
+                previous := variable;
+            end;
         end else previous := variable;
         variable := next;
     end;
+    FreeVariableNodes(session^.Arena^, removed);
     if not found then exit(WriteNonTerminatingError(session^, 'Ash: matching variable was not found in the requested scope.'));
     ChangeVariables := found;
 end;
@@ -5983,6 +7930,10 @@ begin
        AddTextProperty(session.Arena^, value, 'Author', DescriptorText(descriptor, 'Author'), false) and
        AddTextProperty(session.Arena^, value, 'GUID', DescriptorText(descriptor, 'GUID'), false) and
        AddProperty(session.Arena^, value, 'RequiredModules', DescriptorProperty(descriptor, 'RequiredModules'), false) and
+       AddProperty(session.Arena^, value, 'NestedModules', DescriptorProperty(descriptor, 'NestedModules'), false) and
+       AddTextProperty(session.Arena^, value, 'DefaultCommandPrefix', DescriptorText(descriptor, 'DefaultCommandPrefix'), false) and
+       AddProperty(session.Arena^, value, 'AliasesToExport', DescriptorProperty(descriptor, 'AliasesToExport'), false) and
+       AddProperty(session.Arena^, value, 'VariablesToExport', DescriptorProperty(descriptor, 'VariablesToExport'), false) and
        AddProperty(session.Arena^, value, 'ExportedCommands', names, false) then MakeModuleRecord := value
     else ReleaseValue(session.Arena^, value);
 end;
@@ -5993,24 +7944,61 @@ var
     command : PAshCommand;
     text    : PAshValue;
     success : Boolean;
+    aliases : PAshValue;
+    variables : PAshValue;
+    nested  : PAshValue;
+    recordValue : PAshValue;
+    member  : PAshProperty;
+    child   : PAshModule;
 
 begin
     ModuleRecord := nil;
     if owner = nil then exit;
     names := NewArray(session.Arena^);
-    if names = nil then exit;
-    success := true;
+    aliases := NewHashtable(session.Arena^);
+    variables := NewHashtable(session.Arena^);
+    nested := NewArray(session.Arena^);
+    success := (names <> nil) and (aliases <> nil) and (variables <> nil) and (nested <> nil);
     command := owner^.Commands;
     while success and (command <> nil) do begin
-        if command^.Exported and (command^.AliasTarget = nil) then begin
-            text := NewText(session.Arena^, command^.Name);
+        if command^.Exported then begin
+            text := NewText(session.Arena^, PublishedCommandName(command));
             success := (text <> nil) and AppendValue(session.Arena^, names, text);
             ReleaseValue(session.Arena^, text);
+            if success and (command^.AliasTarget <> nil) then success := AddTextProperty(session.Arena^, aliases, PublishedCommandName(command), command^.AliasTarget, true);
         end;
         command := command^.Next;
     end;
-    if success then ModuleRecord := MakeModuleRecord(session, owner^.Name, owner^.Path, owner^.RootPath, owner^.Version, owner^.Descriptor, names);
+    if success and (owner^.ExportedVariables <> nil) then begin
+        member := owner^.ExportedVariables^.Properties;
+        while (member <> nil) and success do begin
+            recordValue := NewObject(session.Arena^);
+            success := (recordValue <> nil) and AddTextProperty(session.Arena^, recordValue, 'Name', member^.Name, true) and
+                AddProperty(session.Arena^, recordValue, 'Value', member^.Value^.ReferencedValue, true) and
+                AddProperty(session.Arena^, variables, member^.Name, recordValue, true);
+            ReleaseValue(session.Arena^, recordValue);
+            member := member^.Next;
+        end;
+    end;
+    child := session.Modules.First;
+    while (child <> nil) and success do begin
+        if child^.NestedOwner = owner then begin
+            recordValue := ModuleRecord(session, child);
+            success := (recordValue <> nil) and AppendValue(session.Arena^, nested, recordValue);
+            ReleaseValue(session.Arena^, recordValue);
+        end;
+        child := child^.Next;
+    end;
+    if success then begin
+        recordValue := MakeModuleRecord(session, owner^.Name, owner^.Path, owner^.RootPath, owner^.Version, owner^.Descriptor, names);
+        success := (recordValue <> nil) and AddProperty(session.Arena^, recordValue, 'ExportedAliases', aliases, false) and
+            AddProperty(session.Arena^, recordValue, 'ExportedVariables', variables, false) and SetProperty(session.Arena^, recordValue, 'NestedModules', nested);
+        if success then ModuleRecord := recordValue else ReleaseValue(session.Arena^, recordValue);
+    end;
     ReleaseValue(session.Arena^, names);
+    ReleaseValue(session.Arena^, aliases);
+    ReleaseValue(session.Arena^, variables);
+    ReleaseValue(session.Arena^, nested);
 end;
 
 function CmdGetModule(context : Pointer; arguments : PAshArgument) : Boolean;
@@ -6034,7 +8022,7 @@ begin
     success := true;
     owner := session^.Modules.First;
     while success and (owner <> nil) do begin
-        if (owner^.ScopeOwner = nil) and not owner^.Loading and (not available or (owner^.Path = nil)) and ModuleNameMatches(owner, pattern) then begin
+        if (owner^.ScopeOwner = nil) and (owner^.NestedOwner = nil) and not owner^.Loading and (not available or (owner^.Path = nil)) and ModuleNameMatches(owner, pattern) then begin
             value := ModuleRecord(session^, owner);
             success := (value <> nil) and EmitSingleValue(session^, value);
             ReleaseValue(session^.Arena^, value);
@@ -6080,7 +8068,7 @@ begin
     if declined = nil then exit(false);
     owner := session^.Modules.First;
     while owner <> nil do begin
-        if (owner^.PrivateScope <> nil) and ModuleNameMatches(owner, filter^.Value) then begin
+        if (owner^.NestedOwner = nil) and (owner^.PrivateScope <> nil) and ModuleNameMatches(owner, filter^.Value) then begin
             if ModuleInUse(session^, owner) then blocked := true
             else begin
                 found := true;
@@ -6116,10 +8104,6 @@ function CmdExportModuleMember(context : Pointer; arguments : PAshArgument) : Bo
 var
     session : PAshSession;
     owner   : PAshModule;
-    item    : PAshArgument;
-    pattern : PAshValueItem;
-    value   : PAshValue;
-    success : Boolean;
 
 begin
     session := PAshSession(context);
@@ -6128,32 +8112,24 @@ begin
         WriteError(session^, 'Export-ModuleMember: invoke during module initialization.');
         exit(false);
     end;
-    if owner^.ExportPatterns = nil then owner^.ExportPatterns := NewArray(session^.Arena^);
-    success := owner^.ExportPatterns <> nil;
-    item := arguments;
-    while success and (item <> nil) do begin
-        if not item^.NamedToken and (item^.Binding <> nil) and SameName(item^.Binding^.Name, '-Function') then begin
-            if (item^.Resolved <> nil) and (item^.Resolved^.Kind = avArray) then begin
-                pattern := item^.Resolved^.First;
-                while success and (pattern <> nil) do begin
-                    success := (pattern^.Value <> nil) and (pattern^.Value^.Kind = avText) and
-                        AppendValue(session^.Arena^, owner^.ExportPatterns, pattern^.Value);
-                    pattern := pattern^.Next;
-                end;
-            end else begin
-                value := NewText(session^.Arena^, item^.Value);
-                success := (value <> nil) and AppendValue(session^.Arena^, owner^.ExportPatterns, value);
-                ReleaseValue(session^.Arena^, value);
-            end;
-        end;
-        item := item^.Next;
-    end;
-    CmdExportModuleMember := success;
+    owner^.ExportExplicit := true;
+    CmdExportModuleMember := AppendModulePatterns(session^.Arena^, arguments, '-Function', owner^.ExportPatterns) and
+        AppendModulePatterns(session^.Arena^, arguments, '-Alias', owner^.AliasPatterns) and
+        AppendModulePatterns(session^.Arena^, arguments, '-Variable', owner^.VariablePatterns);
+    if not CmdExportModuleMember then WriteError(session^, 'Export-ModuleMember: export patterns must be strings.');
 end;
 
 function RegisterSessionCommands(var arena : TAshArena; ownerModule : PAshModule) : Boolean;
 begin
     RegisterSessionCommands :=
+        AddNativeCommand(arena, ownerModule, 'New-Variable', @CmdNewVariable, false) and
+        AddParameter(arena, ownerModule, 'New-Variable', '-Name', apkValue, 0, true) and
+        AddParameter(arena, ownerModule, 'New-Variable', '-Value', apkValue, 1, true) and
+        AddParameter(arena, ownerModule, 'New-Variable', '-Scope', apkValue, -1, true) and
+        AddParameter(arena, ownerModule, 'New-Variable', '-PassThru', apkSwitch, -1, true) and
+        AddParameter(arena, ownerModule, 'New-Variable', '-Force', apkSwitch, -1, true) and
+        AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'New-Variable')) and
+        SetAlias(arena, ownerModule, 'nv', 'New-Variable') and
         AddNativeCommand(arena, ownerModule, 'Get-Error', @CmdGetError, true) and
         AddParameter(arena, ownerModule, 'Get-Error', '-Newest', apkValue, 0, true) and
         AddParameter(arena, ownerModule, 'Get-Error', '-InputObject', apkValue, -1, true) and
@@ -6190,7 +8166,9 @@ begin
         AddShouldProcessParameters(arena, FindModuleCommand(ownerModule, 'Remove-Module')) and
         SetAlias(arena, ownerModule, 'rmo', 'Remove-Module') and
         AddNativeCommand(arena, ownerModule, 'Export-ModuleMember', @CmdExportModuleMember, false) and
-        AddParameter(arena, ownerModule, 'Export-ModuleMember', '-Function', apkList, 0, true);
+        AddParameter(arena, ownerModule, 'Export-ModuleMember', '-Function', apkList, 0, true) and
+        AddParameter(arena, ownerModule, 'Export-ModuleMember', '-Alias', apkList, -1, true) and
+        AddParameter(arena, ownerModule, 'Export-ModuleMember', '-Variable', apkList, -1, true);
 end;
 
 end.

@@ -8,6 +8,7 @@ implementation
 
 uses
     ash,
+    ash.completion,
     ash.lexer,
     ash.memory,
     ash.host,
@@ -16,6 +17,7 @@ uses
     ash.modules,
     ash.runtime,
     ash.version,
+    ash.values,
     core.strings,
     memory.heap,
     test.harness;
@@ -30,8 +32,13 @@ type
         Location     : PChar;
         Input        : PChar;
         ScanCount    : uint32;
+        PathScanCount : uint32;
+        ModuleScanCount : uint32;
         FileData     : array[0..511] of char;
         FileLength   : uint32;
+        ClearCount   : uint32;
+        Revision     : uint64;
+        AppendOnWait : Boolean;
     end;
 
 function CaptureText(buffer : Pointer; length : uint32; target : PChar; capacity : uint32; var used : uint32) : uint32;
@@ -77,6 +84,12 @@ begin
     text.Length := 0;
     if SameName(path, '/demo.psm1') then source := 'function Get-Greeting { Write-Output ''hello from module'' } function Get-Add { param([int]$Left, [int]$Right = 2) return $Left + $Right }'
     else if SameName(path, '/private.psm1') then source := '$script:counter = 0; function Get-PrivateCount { $script:counter++; $script:counter }'
+    else if SameName(path, '/class-types.asm') then source := 'enum ModuleState { Ready = 9 }; class ModuleValue { [ModuleState]$State = [ModuleState]::Ready; [int] Read() { return [int][ModuleState]::Ready } }; function New-ModuleValue { [ModuleValue]::new() }'
+    else if SameName(path, '/exports-all.asm') then source := '$sharedCount = 3; $hiddenVar = 9; function Get-Shared { $sharedCount }; function Get-Secret { $sharedCount }; Set-Alias share Get-Secret; Set-Alias hush Get-Secret; Export-ModuleMember -Function Get-Shared -Alias share -Variable sharedCount'
+    else if SameName(path, '/nested-parent.asd') then source := '@{ RootModule = ''nested-parent.asm''; ModuleVersion = ''1.0.0''; NestedModules = @(''nested-child.asm''); FunctionsToExport = @(''Get-Outer'',''Get-Child''); AliasesToExport = ''nc''; VariablesToExport = ''childValue''; DefaultCommandPrefix = ''Demo'' }'
+    else if SameName(path, '/nested-parent.asm') then source := 'function Get-Outer { Get-Child }; Export-ModuleMember -Function Get-Outer,Get-Child -Alias nc -Variable childValue'
+    else if SameName(path, '/nested-child.asm') then source := '$childValue = 7; function Get-Child { $childValue }; function Get-HiddenChild { 999 }; Set-Alias nc Get-Child; Export-ModuleMember -Function Get-Child -Alias nc -Variable childValue'
+    else if SameName(path, '/nested-only.asd') then source := '@{ ModuleVersion = ''1.0.0''; NestedModules = ''nested-child.asm''; FunctionsToExport = ''Get-Child''; VariablesToExport = ''childValue'' }'
     else if SameName(path, '/exports.psm1') then source := 'function Get-PrivateSample { 42 }; function Get-PublicSample { Get-PrivateSample }; Export-ModuleMember -Function @(''Get-PublicSample'')'
     else if SameName(path, '/sys/ash/modules/Tools/1.0.0/Tools.asd') then source := '@{ RootModule = ''Tools.asm''; ModuleVersion = ''1.0.0''; FunctionsToExport = @(''Get-Tool''); RequiredModules = @(@{ ModuleName = ''Support''; ModuleVersion = ''1.0.0'' }) }'
     else if SameName(path, '/sys/ash/modules/Tools/2.0.0/Tools.asd') then source := '@{ RootModule = ''Tools.asm''; ModuleVersion = ''2.0.0''; FunctionsToExport = @(''Get-Tool''); RequiredModules = @(''Support'') }'
@@ -84,6 +97,8 @@ begin
     else if SameName(path, '/sys/ash/modules/Tools/2.0.0/Tools.asm') then source := 'function Get-Tool { Get-Support; ''v2'' }; function Get-PrivateTool { 100 }'
     else if SameName(path, '/sys/ash/modules/Support/Support.asd') then source := '@{ RootModule = ''Support.asm''; ModuleVersion = ''1.0.0''; FunctionsToExport = ''Get-Support'' }'
     else if SameName(path, '/sys/ash/modules/Support/Support.asm') then source := 'function Get-Support { ''support'' }'
+    else if SameName(path, '/sys/ash/modules/Prefixed.asd') then source := '@{ RootModule = ''Prefixed.asm''; ModuleVersion = ''1.0.0''; FunctionsToExport = ''Get-Prefixed''; AliasesToExport = ''pf''; DefaultCommandPrefix = ''Demo'' }'
+    else if SameName(path, '/sys/ash/modules/Prefixed.asm') then source := 'Write-Output ''prefixed module loaded''; function Get-Prefixed { 9 }; Set-Alias pf Get-Prefixed; Export-ModuleMember -Function Get-Prefixed -Alias pf'
     else if SameName(path, '/sys/ash/modules/Standalone.asm') then source := 'function Get-AutoSample { 7 }; Export-ModuleMember -Function @(''Get-AutoSample'')'
     else if SameName(path, '/sys/ash/modules/Unsafe.asd') then source := '@{ RootModule = ''Unsafe.asm''; ModuleVersion = ''1.0.0''; Description = $(Write-Output unsafe) }'
     else if SameName(path, '/sys/ash/modules/Unsafe.asm') then source := 'function Get-Unsafe { 1 }'
@@ -93,7 +108,11 @@ begin
     else if SameName(path, '/sys/ash/modules/CycleB.asd') then source := '@{ RootModule = ''CycleB.asm''; ModuleVersion = ''1.0.0''; RequiredModules = ''CycleA'' }'
     else if SameName(path, '/sys/ash/modules/CycleA.asm') or SameName(path, '/sys/ash/modules/CycleB.asm') then source := '# empty module'
     else if SameName(path, '/sample.ass') then source := '42'
-    else if SameName(path, '/output') then source := @PTestHost(context)^.FileData[0]
+    else if SameName(path, '/output') then begin
+        text.Length := PTestHost(context)^.FileLength;
+        text.Data := CopySpan(arena, @PTestHost(context)^.FileData[0], text.Length);
+        exit(text.Data <> nil);
+    end
     else if SameName(path, '/script.ps1') then source := 'param([int]$Number, [int]$Factor = 2) $script:marker = ''script''; function Get-ScriptNumber { $script:marker; $Number * $Factor }; Get-ScriptNumber; $args[0]'
     else if SameName(path, '/bad.psm1') then source := 'function Get-Bad { Write-Output bad }; invalid'
     else exit(false);
@@ -105,6 +124,21 @@ end;
 function RunText(var session : TAshSession; source : PChar) : Boolean;
 begin
     RunText := ExecuteSource(session, source, TextLength(source));
+end;
+
+function CompletionMatches(var session : TAshSession; source, expected : PChar) : Boolean;
+var
+    completion : TAshCompletionContext;
+    candidate  : PChar;
+
+begin
+    CompletionMatches := AnalyzeCompletion(session, source, TextLength(source), TextLength(source), completion) and
+        (completion.Kind = ackMetadata);
+    if CompletionMatches then begin
+        candidate := CompleteMetadata(completion.Candidates, nil, 4096, false);
+        CompletionMatches := SameName(candidate, expected);
+    end;
+    ReleaseValue(session.Arena^, completion.Candidates);
 end;
 
 function GetTestLocation(context : Pointer; var arena : TAshArena) : PChar;
@@ -150,6 +184,7 @@ begin
     stream.Handle := 0;
     stream.Offset := 0;
     stream.Device := false;
+    stream.ZeroOffset := false;
     if not SameName(path, '/output') then exit(false);
     stream.Handle := 1;
     if mode = afmAppend then stream.Offset := state^.FileLength
@@ -203,6 +238,62 @@ begin
     stream.Handle := 0;
 end;
 
+function ClearTestItem(context : Pointer; path : PChar; allowCreate : Boolean) : Boolean;
+var
+    state : PTestHost;
+
+begin
+    if not SameName(path, '/output') then exit(false);
+    state := PTestHost(context);
+    state^.FileLength := 0;
+    state^.FileData[0] := #0;
+    inc(state^.ClearCount);
+    ClearTestItem := true;
+end;
+
+function OpenTestWatch(context : Pointer; path : PChar; var stream : TAshFileStream) : Boolean;
+begin
+    OpenTestWatch := OpenTestStream(context, path, afmRead, stream);
+end;
+
+function TestWatchRevision(context : Pointer; handle : TAshHandle; scope : TAshWatchScope; var revision : uint64) : Boolean;
+begin
+    if handle <> 1 then exit(false);
+    revision := PTestHost(context)^.Revision;
+    TestWatchRevision := true;
+end;
+
+function TestAwaitRevision(context : Pointer; handle : TAshHandle; scope : TAshWatchScope; var revision : uint64; timeoutMilliseconds : uint64) : TAshWatchResult;
+var
+    state : PTestHost;
+    text  : PChar;
+    index : uint32;
+
+begin
+    if handle <> 1 then exit(awrFailed);
+    state := PTestHost(context);
+    if revision <> state^.Revision then begin
+        revision := state^.Revision;
+        exit(awrChanged);
+    end;
+    if (timeoutMilliseconds <> 0) and state^.AppendOnWait then begin
+        state^.AppendOnWait := false;
+        text := 'two'#10;
+        index := 0;
+        while text[index] <> #0 do begin
+            state^.FileData[state^.FileLength] := text[index];
+            inc(state^.FileLength);
+            inc(index);
+        end;
+        state^.FileData[state^.FileLength] := #0;
+        inc(state^.Revision);
+        revision := state^.Revision;
+        exit(awrChanged);
+    end;
+    if timeoutMilliseconds = High(uint64) then exit(awrCancelled);
+    TestAwaitRevision := awrTimeout;
+end;
+
 function AddTestEntry(var arena : TAshArena; var listing : TAshDirectoryListing; name : PChar; kind : TAshDirectoryKind; size : uint32) : Boolean;
 var
     item : PAshDirectoryEntry;
@@ -226,12 +317,20 @@ end;
 
 function TestListItems(context : Pointer; path : PChar; var arena : TAshArena; var listing : TAshDirectoryListing) : Boolean;
 begin
+    if (path <> nil) and StartsWithName(path, '/sys/ash/modules', 16) then inc(PTestHost(context)^.ModuleScanCount)
+    else inc(PTestHost(context)^.PathScanCount);
     listing.First := nil;
+    if SameName(path, '/quoted/') then begin
+        listing.Path := CopySpan(arena, '/quoted', 7);
+        TestListItems := (listing.Path <> nil) and AddTestEntry(arena, listing, 'space file.txt', adFile, 0);
+        if not TestListItems then FreeAshDirectoryListing(arena, listing);
+        exit;
+    end;
     if (path <> nil) and StartsWithName(path, '/sys/ash/modules', 16) then begin
         listing.Path := CopySpan(arena, path, TextLength(path));
         if listing.Path = nil then exit(false);
         if SameName(path, '/sys/ash/modules') then TestListItems := AddTestEntry(arena, listing, 'Tools', adDirectory, 0) and
-            AddTestEntry(arena, listing, 'Support', adDirectory, 0) and AddTestEntry(arena, listing, 'Standalone.asm', adFile, 0) and
+            AddTestEntry(arena, listing, 'Support', adDirectory, 0) and AddTestEntry(arena, listing, 'Standalone.asm', adFile, 0) and AddTestEntry(arena, listing, 'Prefixed.asd', adFile, 0) and
             AddTestEntry(arena, listing, 'Unsafe.asd', adFile, 0) and AddTestEntry(arena, listing, 'Unsafe.asm', adFile, 0) and
             AddTestEntry(arena, listing, 'Broken.asd', adFile, 0) and AddTestEntry(arena, listing, 'CycleA.asd', adFile, 0) and
             AddTestEntry(arena, listing, 'CycleB.asd', adFile, 0)
@@ -327,6 +426,7 @@ var
     version      : TAshVersionBuffer;
     expected     : PChar;
     scriptSource : PChar;
+    moduleScans  : uint32;
 
 begin
     memory := Pointer(kalloc(262144));
@@ -343,6 +443,11 @@ begin
     state.Error[0] := #0;
     state.Location := '/';
     state.FileLength := 0;
+    state.PathScanCount := 0;
+    state.ModuleScanCount := 0;
+    state.ClearCount := 0;
+    state.Revision := 1;
+    state.AppendOnWait := false;
     state.FileData[0] := #0;
     host.Context := @state;
     host.ReadInput := nil;
@@ -369,13 +474,23 @@ begin
     host.ReadStream := @ReadTestStream;
     host.WriteStream := @WriteTestStream;
     host.CloseStream := @CloseTestStream;
+    host.OpenWatch := @OpenTestWatch;
+    host.WatchRevision := @TestWatchRevision;
+    host.AwaitRevision := @TestAwaitRevision;
     host.ItemInfo := @TestItemInfo;
     host.CreateItem := nil;
+    host.ClearItem := @ClearTestItem;
     host.DeleteItem := nil;
     host.RenameItem := nil;
     host.ReadClock := nil;
     host.MonotonicTime := nil;
     host.Sleep := nil;
+    host.OpenPersistent := nil;
+    host.ReadPersistent := nil;
+    host.WritePersistent := nil;
+    host.SeekPersistent := nil;
+    host.SizePersistent := nil;
+    host.FlushPersistent := nil;
     if not InitSession(session, arena, host) then begin
         test.harness.Assert(context, false, 'initialize module registry');
         kfree(void(memory));
@@ -395,6 +510,22 @@ begin
     test.harness.Assert(context, CompleteCommand(session.Modules, 'get-', 4, 3, nil, false) = nil, 'completion respects line capacity');
     command := FindCommand(session.Modules, 'Get-History');
     test.harness.Assert(context, SameName(CompleteParameter(command, '-Cou', 4, 32, nil, false), '-Count'), 'parameter completion uses command metadata');
+    test.harness.Assert(context, CompletionMatches(session, '[System.Te', 'System.Text.Encoding]'), 'complete qualified built-in type names');
+    test.harness.Assert(context, CompletionMatches(session, '[Text.Encoding]::Uni', 'Unicode'), 'complete static encoding properties');
+    test.harness.Assert(context, CompletionMatches(session, '[Text.Encoding]::UTF8.GetBytes', 'GetBytes('), 'complete methods on a known static property');
+    test.harness.Assert(context, RunText(session, 'enum CompletionState { Ready; Waiting }; function Set-CompletionState { param([CompletionState]$State) $State }; function Select-CompletionColor { param([ValidateSet("Red","Green","Blue Sky")][string]$Color) $Color }'), 'declare completion metadata');
+    test.harness.Assert(context, CompletionMatches(session, '[CompletionState]::Re', 'Ready'), 'complete declared enum members');
+    test.harness.Assert(context, CompletionMatches(session, 'Set-CompletionState -State Wa', 'Waiting'), 'complete enum parameter values');
+    test.harness.Assert(context, CompletionMatches(session, 'Select-CompletionColor -Color Gre', 'Green'), 'complete ValidateSet parameter values');
+    test.harness.Assert(context, CompletionMatches(session, 'Select-CompletionColor -Color ''Blue', '''Blue Sky'''), 'quote incomplete ValidateSet values');
+    test.harness.Assert(context, CompletionMatches(session, 'Get-Content -Encoding BigEndianU', 'BigEndianUnicode'), 'complete native encoding values');
+    test.harness.Assert(context, CompletionMatches(session, '(Get-Content /bin/sample.txt -Ra', '-Raw'), 'complete parameters within nested commands');
+    test.harness.Assert(context, RunText(session, '$completionObject = [PSCustomObject]@{Name="Ash";FullName="/bin/ash"}'), 'create object for member completion');
+    test.harness.Assert(context, CompletionMatches(session, '$completionObj', '$completionObject'), 'complete session variables');
+    test.harness.Assert(context, CompletionMatches(session, '$completionObject.Fu', 'FullName'), 'complete object properties without evaluation');
+    test.harness.Assert(context, CompletionMatches(session, '$completionObject | Select-Object -Property Fu', 'FullName'), 'complete pipeline property names');
+    test.harness.Assert(context, CompletionMatches(session, 'Get-ChildItem | Select-Object -Property Le', 'Length'), 'complete known directory object properties without reading disk');
+    test.harness.Assert(context, RunText(session, '$completionObject = $null; Remove-Variable completionObject'), 'release completion fixture');
     test.harness.Assert(context, RunText(session, '$help = Get-Help gc; $help.Name; $help.Synopsis; $help = $null'), 'resolve alias help as a structured object');
     test.harness.Assert(context, stringEquals(@state.Output[0], 'Get-Content'#10'Reads content from a VFS item.'#10), 'help retains command name and synopsis');
     state.OutputLength := 0;
@@ -425,6 +556,55 @@ begin
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, '$decoded | Export-Csv /output; $csv = Import-Csv /output; $csv.Name; $csv.Count; $decoded = $null; $csv = $null'), 'round trip an object through CSV streams');
     test.harness.Assert(context, stringEquals(@state.Output[0], 'Ash'#10'2'#10), 'CSV preserves text columns');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$row = New-Object PSObject -Property @{Name="Ash"; Count=2}; $row | Add-Member NoteProperty Extra 3; $row.Extra; $row.Name'), 'construct and extend objects');
+    test.harness.Assert(context, stringEquals(@state.Output[0], '3'#10'Ash'#10), 'note properties persist on the original object');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$csv = $row | ConvertTo-Csv -Delimiter '';'' | ConvertFrom-Csv -Delimiter '';''; $csv.Name; $csv.Count; $csv.Extra'), 'round trip pipeline CSV without touching a file');
+    test.harness.Assert(context, stringEquals(@state.Output[0], 'Ash'#10'2'#10'3'#10), 'CSV pipeline preserves named columns');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$kv = ConvertFrom-StringData "Name=Ash`nCount=2"; $kv.Name; $kv.Count; $kv["Count"]'), 'convert key-value strings into a hashtable');
+    test.harness.Assert(context, stringEquals(@state.Output[0], 'Ash'#10'2'#10'2'#10), 'string data preserves values');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '1..3 | Tee-Object -Variable captured | Out-Null; $captured[1]; New-Alias temporary Write-Output; temporary hi; Remove-Alias temporary; New-Variable sampleNew 42; $sampleNew'), 'tee objects and manage aliases and variables');
+    test.harness.Assert(context, stringEquals(@state.Output[0], '2'#10'hi'#10'42'#10) and (FindCommand(session.Modules, 'temporary') = nil), 'tee retains typed output and alias removal hides the alias');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Set-Location /; Push-Location /bin -StackName Work; (Get-Location -StackName Work).Path; (Get-Location).Path; Pop-Location -StackName Work; (Get-Location).Path'), 'push and restore named locations');
+    test.harness.Assert(context, stringEquals(@state.Output[0], '/'#10'/bin'#10'/'#10), 'named location stacks retain the original path');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$selector = { $_ * 2 }; $calculated = 1..3 | Select-Object @{Name="Double";Expression=$selector}; $calculated[2].Double; (1..3 | Measure-Object -Property $selector -Sum).Sum'), 'store and reuse calculated scriptblock values');
+    test.harness.Assert(context, stringEquals(@state.Output[0], '6'#10'12'#10), 'calculated properties preserve numeric values and pipeline context');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '1,3,2 | Sort-Object { 0 - $_ }; (1,2,3,4 | Group-Object { $_ % 2 } | Measure-Object).Count'), 'sort and group by calculated keys');
+    test.harness.Assert(context, stringEquals(@state.Output[0], '3'#10'2'#10'1'#10'2'#10), 'calculated sorting and grouping return original records');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$formatRow = [PSCustomObject]@{Name="Ash"; Number=1234.567}; $formatRow | Format-Table Name,@{Label="Total";Expression="Number";FormatString="N2";Width=12;Alignment="Right"}'), 'format a calculated table column');
+    test.harness.Assert(context, stringContains(@state.Output[0], 'Total') and stringContains(@state.Output[0], '1,234.57'), 'numeric formatting rounds and groups digits');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Get-ChildItem /bin | Format-Table Name,@{Name="KB";Expression={$_.Length / 1024};FormatString="N2"}'), 'calculate sizes for files and directories together');
+    test.harness.Assert(context, stringContains(@state.Output[0], 'app') and stringContains(@state.Output[0], 'sample.txt') and
+        stringContains(@state.Output[0], '0.00') and stringContains(@state.Output[0], '0.04'), 'null directory length converts to zero during division');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$null / 1024; 5 + $null; $null - 5; 5 * $null; $null * 5') and
+        stringEquals(@state.Output[0], '0'#10'5'#10'-5'#10'0'#10), 'arithmetic follows numeric null conversion rules');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$formatRow | Format-Table Name -HideTableHeaders; $formatRow | Format-List @{Name="Rounded";Expression="Number";FormatString="F1"} -GroupBy Name'), 'format a hidden table header and grouped list');
+    test.harness.Assert(context, stringContains(@state.Output[0], 'Rounded : 1234.6') and stringContains(@state.Output[0], 'Name: Ash'), 'list display includes calculated text and group heading');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$formatRow | Format-Table @{n="Hex";e={255};f="X8"},@{n="Decimal";e={7};f="D4"}'), 'format integer hexadecimal and zero-padded decimal columns');
+    test.harness.Assert(context, stringContains(@state.Output[0], '000000FF') and stringContains(@state.Output[0], '0007'), 'integer formats preserve requested precision');
     state.OutputLength := 0;
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, 'Write-Output 1,1,2 | Get-Unique'), 'remove adjacent duplicate pipeline values');
@@ -588,6 +768,11 @@ begin
     state.OutputLength := 0;
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, 'history -Count 0') and (state.OutputLength = 0), 'history alias accepts an empty selection');
+    SaveHistory(arena, session.History, 'Write-Output replayed', 21, true);
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Invoke-History 3; Clear-History -Id 2; (Get-History -Count 1).Id'), 'invoke and selectively clear history');
+    test.harness.Assert(context, stringEquals(@state.Output[0], 'replayed'#10'3'#10) and (session.History.Count = 2), 'history removal preserves remaining IDs');
     state.ErrorLength := 0;
     state.Error[0] := #0;
     test.harness.Assert(context, not RunText(session, 'no-such-command'), 'reject unknown command');
@@ -649,15 +834,72 @@ begin
     test.harness.Assert(context, RunText(session, '0,65,255 | Set-Content /output -AsByteStream'), 'write binary byte values directly');
     test.harness.Assert(context, (state.FileLength = 3) and (state.FileData[0] = #0) and (state.FileData[1] = 'A') and (state.FileData[2] = #$FF), 'binary writes preserve embedded zeros');
     test.harness.Assert(context, RunText(session, 'Get-Content /output -AsByteStream -Raw | Set-Content /output -AsByteStream'), 'copy binary content through the object pipeline');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$binary = Get-Content /output -AsByteStream -Raw; $binary.GetType().Name; $binary.Length; $binary[1]; $binary -join '',''') and
+        stringEquals(@state.Output[0], 'Byte[]'#10'3'#10'65'#10'0,65,255'#10), 'raw content retains compact byte-array type and indexing');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$binary = [BitConverter]::GetBytes([uint32]305419896); $binary -join '',''; [BitConverter]::ToUInt32($binary,0); [Convert]::ToBase64String($binary)') and
+        stringEquals(@state.Output[0], '120,86,52,18'#10'305419896'#10'eFY0Eg=='#10), 'round-trip UInt32 bytes and Base64');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$binary = [Convert]::FromBase64String(''AAH/''); $binary[1] = 42; $binary -join '',''; [BitConverter]::ToUInt64([BitConverter]::GetBytes([uint64]''18446744073709551615''),0)') and
+        stringEquals(@state.Output[0], '0,42,255'#10'18446744073709551615'#10), 'mutate byte arrays and round-trip maximum UInt64');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
     test.harness.Assert(context, not RunText(session, 'Set-Content /output -AsByteStream 256') and (state.FileLength = 3) and (state.FileData[2] = #$FF), 'invalid bytes do not truncate existing content');
     test.harness.Assert(context, RunText(session, 'Set-Content /output -Value unchanged -WhatIf') and (state.FileLength = 3), 'WhatIf leaves content unchanged');
     test.harness.Assert(context, RunText(session, 'Set-Content /output -Value x -NoNewline -Encoding utf8BOM; Add-Content /output -Value y -NoNewline -Encoding utf8BOM'), 'write and append UTF-8 with a byte-order mark');
     test.harness.Assert(context, (state.FileLength = 5) and (state.FileData[0] = #$EF) and (state.FileData[1] = #$BB) and (state.FileData[2] = #$BF) and (state.FileData[3] = 'x') and (state.FileData[4] = 'y'), 'append does not duplicate the BOM');
     test.harness.Assert(context, not RunText(session, 'Clear-Content /missing -ErrorAction Stop') and (state.FileLength = 5), 'clear requires an existing item');
-    test.harness.Assert(context, RunText(session, 'clc /output') and (state.FileLength = 0), 'clear content leaves an empty file');
+    test.harness.Assert(context, RunText(session, 'clc /output') and (state.FileLength = 0) and (state.ClearCount = 1), 'clear content uses explicit host clear');
+    test.harness.Assert(context, RunText(session, 'Set-Content /output -Value original; Set-Content /output -Value '''' -NoNewline') and
+        (state.FileLength = 0) and (state.ClearCount = 2), 'zero-length replacement uses explicit host clear');
     state.OutputLength := 0;
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, 'Get-Content /output') and (state.OutputLength = 0), 'empty file remains readable');
+    test.harness.Assert(context, RunText(session, 'Set-Content /output one'), 'prepare content for change notification');
+    state.AppendOnWait := true;
+    test.harness.Assert(context, RunText(session, 'Get-Content /output -Wait -TotalCount 2') and
+        stringEquals(@state.Output[0], 'one'#10'two'#10), 'wait for appended content and return at the count limit');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$notification = Watch-Item /output -Revision 1 -TimeoutMilliseconds 0; $notification.Revision; $notification.Changed') and
+        stringEquals(@state.Output[0], '2'#10'True'#10), 'watch an explicitly supplied previous revision');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Watch-Item /output -TimeoutMilliseconds 0') and (state.OutputLength = 0), 'a watch timeout produces no event');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$enc = [System.Text.Encoding]::Unicode; $encBytes = $enc.GetBytes(''A'#$C3#$A9#$F0#$9F#$98#$80'''); $encBytes -join '',''; $enc.GetString($encBytes); $enc.GetPreamble() -join '',''; $enc = $null; $encBytes = $null') and
+        stringEquals(@state.Output[0], '65,0,233,0,61,216,0,222'#10'A'#$C3#$A9#$F0#$9F#$98#$80#10'255,254'#10), 'UTF-16 handles supplementary Unicode scalars and preambles');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '[Text.Encoding]::UTF8.GetByteCount('''#$C3#$A9'''); [Text.Encoding]::ASCII.GetBytes('''#$C3#$A9''') -join '',''; $enc = [Text.Encoding]::GetEncoding(12001); $enc.GetBytes(''A'') -join '',''; $enc.CodePage; $enc = $null') and
+        stringEquals(@state.Output[0], '2'#10'63'#10'0,0,0,65'#10'12001'#10), 'encoding objects support UTF-8 byte counts, ASCII fallback and numeric code pages');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Set-Content /output -Value A -Encoding Unicode -NoNewline; Add-Content /output -Value B -NoNewline; Get-Content /output -Raw; (Get-Content /output -AsByteStream -Raw) -join '',''') and
+        stringEquals(@state.Output[0], 'AB'#10'255,254,65,0,66,0'#10), 'content appends in the existing UTF-16 encoding without another BOM');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Set-Content /output -Value A -Encoding BigEndianUTF32 -NoNewline; Get-Content /output -Raw; (Get-Content /output -AsByteStream -Raw) -join '',''') and
+        stringEquals(@state.Output[0], 'A'#10'0,0,254,255,0,0,0,65'#10), 'UTF-32 BOM detection and raw byte preservation');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '[PSCustomObject]@{Name="first";Number=1} | Export-Csv /output -Encoding Unicode; [PSCustomObject]@{Number=2;Name="second"} | Export-Csv /output -Append; (Import-Csv /output).Name') and
+        stringEquals(@state.Output[0], 'first'#10'second'#10), 'CSV append preserves the original encoding and header order');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Write-Output one | Out-File /output -Encoding BigEndianUnicode; Write-Output two | Out-File /output -Append; Get-Content /output') and
+        stringEquals(@state.Output[0], 'one'#10'two'#10), 'formatted file output preserves encoding across appends');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    state.ErrorLength := 0;
+    state.Error[0] := #0;
+    test.harness.Assert(context, not RunText(session, '[Text.Encoding]::UTF8.GetString([byte[]]@(65,0,66))') and
+        stringContains(@state.Error[0], 'embedded NUL'), 'decoded text rejects embedded NUL with a specific diagnostic');
     state.ErrorLength := 0;
     state.Error[0] := #0;
     test.harness.Assert(context, RunText(session, 'Import-Module /demo.psm1'), 'import script module through host');
@@ -691,6 +933,10 @@ begin
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, 'function Get-Calc([int]$Number, [int]$Extra = 2, [switch]$Double) { if ($Double) { return ($Number + $Extra) * 2 }; return $Number + $Extra; Write-Output unreachable }; Get-Calc 3; Get-Calc -Number 3 -Double'), 'bind inline typed parameters and return from a conditional');
     test.harness.Assert(context, stringEquals(@state.Output[0], '5'#10'10'#10), 'defaults, switches and return have the expected behavior');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'function Test-Condition([int]$Number) { return ($Number -gt 0) }; if (Test-Condition 1) { ''yes'' }; if (Test-Condition 0) { ''unexpected'' } else { ''no'' }') and
+        stringEquals(@state.Output[0], 'yes'#10'no'#10), 'evaluate command results in control-flow conditions');
     state.OutputLength := 0;
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, 'function Get-Args { $args.Count; $args[1] }; Get-Args one two'), 'collect undeclared positional arguments');
@@ -760,6 +1006,17 @@ begin
     test.harness.Assert(context, FindModule(session.Modules, '/bad.psm1') = nil, 'failed module is not registered');
     test.harness.Assert(context, FindCommand(session.Modules, 'Get-Bad') = nil, 'failed import leaves no exported command');
     session.Host.LoadEnvironment := @LoadTestEnvironment;
+    RefreshModuleCompletion(session);
+    moduleScans := state.ModuleScanCount;
+    test.harness.Assert(context, SameName(CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-To', 6, 32, nil, false), 'Get-Tool') and
+        (FindModule(session.Modules, 'Tools') = nil), 'complete descriptor exports from versioned modules without importing');
+    test.harness.Assert(context, SameName(CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-DemoP', 9, 32, nil, false), 'Get-DemoPrefixed') and
+        SameName(CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Demop', 5, 32, nil, false), 'Demopf') and
+        (FindModule(session.Modules, 'Prefixed') = nil), 'complete default-prefixed descriptor functions and aliases');
+    test.harness.Assert(context, (CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-PrivateTool', 15, 32, nil, false) = nil) and
+        (CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-Unsafe', 10, 32, nil, false) = nil), 'exclude private commands and invalid descriptors from completion');
+    RefreshModuleCompletion(session);
+    test.harness.Assert(context, state.ModuleScanCount = moduleScans, 'reuse the module export cache without rescanning');
     state.OutputLength := 0;
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, '$available = Get-Module -ListAvailable Tools; $available.Count; (Get-Module Tools).Count; $available = $null') and
@@ -946,7 +1203,103 @@ begin
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, '$methodArray = 1,2,3; $methodArray.Contains(2); $methodArray.IndexOf(3); 2 -in $methodArray; 1,2,3 -join ''-''; 5 -band 3; 1 -shl 3') and
         stringEquals(@state.Output[0], 'True'#10'2'#10'True'#10'1-2-3'#10'1'#10'8'#10), 'array methods, containment, join and bitwise operators');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$splat = @{ Number = 3; Extra = 4; Double = $true }; Get-Calc @splat; Get-Calc @splat -Number 5; $splat.Double = $false; Get-Calc @splat') and
+        stringEquals(@state.Output[0], '14'#10'18'#10'7'#10), 'bind named splats, explicit overrides and switch values');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$positional = 3,4; Get-Calc @positional; $nativeArgs = ''one two'','''',''last''; $splatOutput = /demo @nativeArgs; $splatOutput[1]') and
+        stringEquals(@state.Output[0], '7'#10'two'#10), 'splat typed positional arguments and preserve native empty arguments');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'function Invoke-Forward { [CmdletBinding()] param([int]$Number, [int]$Extra) Get-Calc @PSBoundParameters }; Invoke-Forward -Number 3 -Extra 5') and
+        stringEquals(@state.Output[0], '8'#10), 'forward bound parameters through a typed hashtable splat');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'function Set-Ref { param([ref]$Target) $Target.Value += 2 }; $number = 10; Set-Ref ([ref]$number); $number; $reference = [ref]$number; $number = 20; $reference.Value') and
+        stringEquals(@state.Output[0], '12'#10'20'#10), 'references share variable storage across calls and assignments');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'function New-LocalRef { $localNumber = 7; return ([ref]$localNumber) }; $escaped = New-LocalRef; $escaped.Value += 1; $escaped.Value') and
+        stringEquals(@state.Output[0], '8'#10), 'a reference retains a variable after its function scope exits');
+    test.harness.Assert(context, not RunText(session, '$number = $reference'), 'reject a cyclic variable reference');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'enum TestState { Idle; Ready = 4; Busy; Mask = 0x10 }; [TestState]::Busy; [int][TestState]::Busy; [TestState]''Ready''; [TestState]::Ready -band [TestState]::Busy; [int][TestState]::Mask') and
+        stringEquals(@state.Output[0], 'Busy'#10'5'#10'Ready'#10'Ready'#10'16'#10), 'declare integral enums, convert labels and preserve bitwise values');
+    test.harness.Assert(context, RunText(session, 'class TestCounter { [int]$Value; hidden [string]$Secret = ''hidden''; TestCounter([int]$n) { $this.Value = $n }; [int] Add([int]$n) { $this.Value += $n; Write-Output ignored; return $this.Value } }'), 'declare typed class properties, a constructor and an instance method');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$classCounter = [TestCounter]::new(3); $classCounter.Add(2); $classCounter.Value; $classCounter.Secret; $classCounter.GetType().Name') and
+        stringEquals(@state.Output[0], '5'#10'5'#10'hidden'#10'TestCounter'#10), 'construct objects, mutate typed fields and expose class identity');
+    test.harness.Assert(context, not RunText(session, '$classCounter.Value = ''invalid'''), 'reject a value incompatible with a typed class property');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '($classCounter | Get-Member -Name Secret).Count; ($classCounter | Get-Member -Force -Name Secret).Name; ($classCounter | Get-Member -Name Add).MemberType') and
+        stringEquals(@state.Output[0], '0'#10'Secret'#10'Method'#10), 'discover class methods and hidden properties');
+    test.harness.Assert(context, RunText(session, 'class TestStatic { static [int]$Count = 2; static TestStatic() { [TestStatic]::Count += 1 }; static [int] Read() { return [TestStatic]::Count } }'), 'declare static fields and a static constructor');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '[TestStatic]::Read(); [TestStatic]::Count = 8; [TestStatic]::Read()') and
+        stringEquals(@state.Output[0], '3'#10'8'#10), 'initialize and update static class properties');
+    test.harness.Assert(context, RunText(session, 'class BaseValue { [int]$Value; BaseValue([int]$n) { $this.Value = $n }; [int] Read() { return $this.Value } }'), 'declare a base class');
+    test.harness.Assert(context, RunText(session, 'class DerivedValue : BaseValue { DerivedValue([int]$n) : base($n) { }; [int] Read() { return $this.Value + 1 } }'), 'declare a derived class with base constructor chaining');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'function Read-Base([BaseValue]$InputObject) { $InputObject.Read() }; $derived = [DerivedValue]::new(6); Read-Base $derived; $derived.Value') and
+        stringEquals(@state.Output[0], '7'#10'6'#10), 'bind derived objects to base parameters and dispatch overridden methods');
+    test.harness.Assert(context, RunText(session, 'class TestOverload { [string] Pick([int]$n) { return ''integer'' }; [string] Pick([string]$n) { return ''text'' } }'), 'declare typed method overloads');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$overload = [TestOverload]::new(); $overload.Pick(3); $overload.Pick(''3'')') and
+        stringEquals(@state.Output[0], 'integer'#10'text'#10), 'select overloads using typed arguments');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Import-Module /class-types.asm; $moduleInstance = New-ModuleValue; Remove-Module class-types; $moduleInstance.Read()') and
+        stringEquals(@state.Output[0], '9'#10), 'retain class instances after their module is removed');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$sharedCount = 99; Import-Module /exports-all.asm; $sharedCount; $sharedCount = 5; Get-Shared; share; Remove-Module exports-all; $sharedCount') and
+        stringEquals(@state.Output[0], '3'#10'5'#10'5'#10'99'#10), 'publish aliases to private functions and shared variables, then restore shadowed bindings');
+    test.harness.Assert(context, (FindCommand(session.Modules, 'share') = nil) and (FindCommand(session.Modules, 'hush') = nil) and
+        (FindCommand(session.Modules, 'Get-Secret') = nil), 'remove module aliases and preserve private exports');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Import-Module /exports-all.asm -NoClobber; $sharedCount; Get-Shared; (Get-Module exports-all).ExportedVariables.sharedCount.Value; Remove-Module exports-all') and
+        stringEquals(@state.Output[0], '99'#10'3'#10'3'#10), 'respect NoClobber for module variables and retain exported variable metadata');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Import-Module /nested-parent.asd; Get-DemoOuter; Get-DemoChild; Demonc; $childValue; (Get-Module nested-parent).NestedModules.Count') and
+        stringEquals(@state.Output[0], '7'#10'7'#10'7'#10'7'#10'1'#10), 'import nested modules with a manifest prefix and shared exports');
+    test.harness.Assert(context, (FindModule(session.Modules, 'nested-child') = nil) and (FindCommand(session.Modules, 'Get-HiddenChild') = nil), 'keep nested modules and their private functions out of the public namespace');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Import-Module /nested-parent.asd -Prefix X -Function Get-Outer -Alias @() -Variable @(); Get-XOuter; $childValue') and
+        stringEquals(@state.Output[0], '7'#10), 'republish a loaded module with selected exports and a different prefix');
+    test.harness.Assert(context, (FindCommand(session.Modules, 'Get-DemoOuter') = nil) and (FindCommand(session.Modules, 'Get-XChild') = nil) and
+        (FindCommand(session.Modules, 'Xnc') = nil), 'remove previous and filtered public command names');
+    test.harness.Assert(context, RunText(session, 'Remove-Module nested-parent'), 'remove a parent module and its nested modules');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, 'Import-Module /nested-only.asd; Get-Child; $childValue; Remove-Module nested-only') and
+        stringEquals(@state.Output[0], '7'#10'7'#10), 'import a manifest with nested modules and no root script');
     test.harness.Assert(context, RunText(session, '$Matches = $null; $fractionJson = $null; $foundLines = $null; $methodMap = $null; $methodArray = $null; $Error.Clear()'), 'release language expansion test values');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$stream = [IO.MemoryStream]::new(); $aliasStream = $stream; $stream.WriteByte(42); $aliasStream.Position = 0; $buffer = [byte[]]::new(3); $stream.Read($buffer,1,1); $buffer[1]; $stream.Dispose(); $aliasStream.CanRead') and
+        stringEquals(@state.Output[0], '1'#10'42'#10'False'#10), 'share stream lifetime, cursor and mutable read buffers');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$stream = [IO.MemoryStream]::new(); $binaryWriter = [IO.BinaryWriter]::new($stream); $binaryWriter.Write([byte]7); $binaryWriter.Write([int]12345); ' +
+        '$stream.Position = 0; $binaryReader = [IO.BinaryReader]::new($stream); $binaryReader.ReadByte(); $binaryReader.ReadInt32(); $binaryReader.Close(); $stream.CanRead') and
+        stringEquals(@state.Output[0], '7'#10'12345'#10'False'#10), 'binary readers and writers preserve byte widths and base stream lifetime');
+    state.OutputLength := 0;
+    state.Output[0] := #0;
+    test.harness.Assert(context, RunText(session, '$stream = [IO.MemoryStream]::new(); $textWriter = [IO.StreamWriter]::new($stream); $textWriter.WriteLine(''hello''); $textWriter.Write(''world''); ' +
+        '$stream.Position = 0; $textReader = [IO.StreamReader]::new($stream); $textReader.ReadLine(); $textReader.ReadToEnd(); $textReader.Close(); ' +
+        '$stream = $null; $aliasStream = $null; $binaryWriter = $null; $binaryReader = $null; $textWriter = $null; $textReader = $null; $buffer = $null') and
+        stringEquals(@state.Output[0], 'hello'#10'world'#10), 'text wrappers encode and decode stream data');
     test.harness.Assert(context, RunText(session, 'exit') and not session.Running, 'exit command ends session');
     CloseSession(session);
     state.OutputLength := 0;
@@ -964,6 +1317,34 @@ begin
     test.harness.Assert(context, StartsWithName(@state.Output[0], 'AsuroShell ', 11) and
         StartsWithName(@state.Output[11], expected, TextLength(expected)), 'startup banner uses the current Ash version');
     test.harness.Assert(context, state.ScanCount = 3, 'reuse executable completion across lines and refresh for location and PATH changes');
+    state.OutputLength := 0;
+    state.ErrorLength := 0;
+    state.Location := '/';
+    state.ScanCount := 0;
+    state.PathScanCount := 0;
+    state.ModuleScanCount := 0;
+    state.Input := 'Get-Chi'#9#3'Get-Content /bin/s'#9#3'cd /bin/a'#9#3'exit'#10;
+    test.harness.Assert(context, ash.Run(arena, host) = 0, 'complete cmdlets and filesystem paths interactively');
+    test.harness.Assert(context, state.ScanCount = 0, 'registered command completion never scans PATH');
+    test.harness.Assert(context, state.PathScanCount = 1, 'reuse the same parent directory across path completion edits');
+    test.harness.Assert(context, stringContains(@state.Output[0], 'Get-ChildItem') and stringContains(@state.Output[0], '/bin/sample.txt') and
+        stringContains(@state.Output[0], '/bin/app/'), 'complete files and append a directory separator');
+    moduleScans := state.ModuleScanCount;
+    state.OutputLength := 0;
+    state.ErrorLength := 0;
+    state.ModuleScanCount := 0;
+    state.ScanCount := 0;
+    state.Input := 'Get-To'#9#3'Get-DemoP'#9#3'exit'#10;
+    test.harness.Assert(context, ash.Run(arena, host) = 0, 'complete available module exports in an interactive session');
+    test.harness.Assert(context, (moduleScans > 0) and (state.ModuleScanCount = moduleScans) and (state.ScanCount = 0) and
+        stringContains(@state.Output[0], 'Get-Tool') and stringContains(@state.Output[0], 'Get-DemoPrefixed') and
+        not stringContains(@state.Output[0], 'prefixed module loaded'), 'prepare descriptor completion at startup and avoid disk scans or imports during Tab completion');
+    state.OutputLength := 0;
+    state.ErrorLength := 0;
+    state.Input := 'Write-Output ''/quoted/sp'#9#10'cd /bin/s'#9#3'exit'#10;
+    test.harness.Assert(context, ash.Run(arena, host) = 0, 'complete an unfinished quoted path');
+    test.harness.Assert(context, stringContains(@state.Output[0], '/quoted/space file.txt'#10) and
+        not stringContains(@state.Output[0], '/bin/sample.txt'), 'quote filenames containing spaces and exclude files from location completion');
     state.OutputLength := 0;
     state.ErrorLength := 0;
     state.Location := '/';

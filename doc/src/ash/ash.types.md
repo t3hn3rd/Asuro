@@ -1,0 +1,9 @@
+# ash.types
+
+Defines the portable metadata and declaration parser for Ash classes and enums. A session owns its type definitions, including their names, property definitions, method bodies, typed parameters, inherited types, enum labels and static property values. No OS-specific services or .NET runtime are required.
+
+Class declarations support typed instance and static properties with optional initializers, hidden members, constructors, methods with typed parameters and return values, and single inheritance. Constructor declarations may specify a base constructor argument list. Methods and constructors accept up to sixteen arguments in this initial implementation. The parser rejects duplicate members with identical signatures and invalid declarations, and releases partially allocated metadata on failure through FreeTypeDefinition.
+
+Enums use signed 32-bit integral values, explicit decimal or hexadecimal integer assignments and automatic consecutive values. NewEnumValue attaches the declared type and a matching label to a normal Ash integer. The existing numeric representation supports integer casts, comparisons and bitwise operations. Additional underlying types and Flags attributes remain compatibility work.
+
+FindType resolves active definitions by case-insensitive name. Type identities and method bodies remain valid until the session closes, including for instances of types belonging to removed modules. DeactivateModuleTypes removes those definitions from ordinary type lookup and clears their module references. Type definitions retain a module generation identifier so methods on existing instances can still resolve other types from the same generation. The module's private variable scope is released on unload. FreeTypes releases the retained metadata and static values at session close.

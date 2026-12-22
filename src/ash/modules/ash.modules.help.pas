@@ -231,11 +231,19 @@ var
 begin
     if parameter^.Kind = apkSwitch then exit('SwitchParameter');
     if parameter^.Kind = apkScriptBlock then exit('ScriptBlock');
+    if parameter^.ValueType = aptNamed then exit(parameter^.NamedType);
     if parameter^.IsArray or ((command^.Handler = nil) and (parameter^.Kind = apkRemaining)) then begin
         case parameter^.ValueType of
             aptString: exit('String[]');
             aptInt32: exit('Int32[]');
             aptInt64: exit('Int64[]');
+            aptByte: exit('Byte[]');
+            aptSByte: exit('SByte[]');
+            aptInt16: exit('Int16[]');
+            aptUInt16: exit('UInt16[]');
+            aptUInt32: exit('UInt32[]');
+            aptUInt64: exit('UInt64[]');
+            aptReference: exit('PSReference[]');
             aptDecimal: exit('Decimal[]');
             aptBoolean: exit('Boolean[]');
             aptHashtable: exit('Hashtable[]');
@@ -247,6 +255,13 @@ begin
         aptString: exit('String');
         aptInt32: exit('Int32');
         aptInt64: exit('Int64');
+        aptByte: exit('Byte');
+        aptSByte: exit('SByte');
+        aptInt16: exit('Int16');
+        aptUInt16: exit('UInt16');
+        aptUInt32: exit('UInt32');
+        aptUInt64: exit('UInt64');
+        aptReference: exit('PSReference');
         aptDecimal: exit('Decimal');
         aptBoolean: exit('Boolean');
         aptHashtable: exit('Hashtable');
@@ -829,8 +844,8 @@ begin
         while success and (moduleItem <> nil) do begin
             item := moduleItem^.Commands;
             while success and (item <> nil) do begin
-                if (item^.AliasTarget <> nil) and SameName(item^.AliasTarget, command^.Name) and (FindCommand(session.Modules, item^.Name) = item) then
-                    success := AppendTextValue(session.Arena^, values, item^.Name);
+                if (item^.AliasTarget <> nil) and (EffectiveCommand(ResolveAliasTarget(session, item)) = EffectiveCommand(command)) and (FindCommand(session.Modules, PublishedCommandName(item)) = item) then
+                    success := AppendTextValue(session.Arena^, values, PublishedCommandName(item));
                 item := item^.Next;
             end;
             moduleItem := moduleItem^.Next;
@@ -850,7 +865,7 @@ begin
     if owner <> nil then begin
         item := owner^.Commands;
         while item <> nil do begin
-            if item^.Exported and (item^.AliasTarget = nil) and not AppendTextValue(arena, values, item^.Name) then begin
+            if item^.Exported and not AppendTextValue(arena, values, PublishedCommandName(item)) then begin
                 ReleaseValue(arena, values);
                 exit(nil);
             end;
@@ -1225,7 +1240,7 @@ begin
     ResolveHelpCommand := nil;
     hops := 0;
     while (command <> nil) and (hops < 32) do begin
-        if command^.AliasTarget <> nil then command := FindCommand(session.Modules, command^.AliasTarget)
+        if command^.AliasTarget <> nil then command := ResolveAliasTarget(session, command)
         else begin
             if not ParseHelp(session.Arena^, command^.HelpText, sections) then exit;
             target := HelpText(sections, hkForwardTarget, nil);
@@ -1252,7 +1267,7 @@ begin
         target := ResolveHelpCommand(session, command);
         source := command^.HelpText;
         if target <> nil then source := target^.HelpText;
-        exit(EmitTopic(session, command^.Owner, command, command^.Name, 'Alias', command^.Owner^.Name, source, query, true, matched));
+        exit(EmitTopic(session, command^.Owner, command, PublishedCommandName(command), 'Alias', command^.Owner^.Name, source, query, true, matched));
     end;
     if not summary then begin
         command := ResolveHelpCommand(session, command);
@@ -1261,7 +1276,7 @@ begin
             exit(false);
         end;
     end;
-    EmitCommandTopic := EmitTopic(session, command^.Owner, command, command^.Name, CommandCategory(command), command^.Owner^.Name, command^.HelpText, query, summary, matched);
+    EmitCommandTopic := EmitTopic(session, command^.Owner, command, PublishedCommandName(command), CommandCategory(command), command^.Owner^.Name, command^.HelpText, query, summary, matched);
 end;
 
 function EmitScriptTopic(var session : TAshSession; path : PChar; var query : THelpQuery; var matched : Boolean) : Boolean;
@@ -1353,11 +1368,11 @@ begin
     end else begin
         moduleItem := session^.Modules.First;
         while success and (moduleItem <> nil) do begin
-            if MatchWildcard(moduleItem^.Name, query.Name) and (moduleItem^.ScopeOwner = nil) then
+            if MatchWildcard(moduleItem^.Name, query.Name) and (moduleItem^.ScopeOwner = nil) and (moduleItem^.NestedOwner = nil) then
                 success := EmitTopic(session^, moduleItem, nil, moduleItem^.Name, 'Module', moduleItem^.Name, moduleItem^.HelpText, query, summary, matched);
             command := moduleItem^.Commands;
             while success and (command <> nil) do begin
-                if MatchWildcard(command^.Name, query.Name) and (FindCommand(session^.Modules, command^.Name) = command) then
+                if MatchWildcard(PublishedCommandName(command), query.Name) and (FindCommand(session^.Modules, PublishedCommandName(command)) = command) then
                     success := EmitCommandTopic(session^, command, query, summary, matched);
                 command := command^.Next;
             end;

@@ -33,6 +33,7 @@ function ValidVersionConstraint(var constraint : TAshVersionConstraint) : Boolea
 function DescriptorProperty(descriptor : PAshValue; name : PChar) : PAshValue;
 function DescriptorText(descriptor : PAshValue; name : PChar) : PChar;
 function ExportMatches(patterns : PAshValue; name : PChar) : Boolean;
+function ResolveRootPath(var host : TAshHost; var arena : TAshArena; descriptorPath, root : PChar) : PChar;
 function ModuleCandidate(var host : TAshHost; var arena : TAshArena; path : PChar) : PAshModuleCandidate;
 function DiscoverModules(var host : TAshHost; var arena : TAshArena; filter : PChar; var first : PAshModuleCandidate) : Boolean;
 function DiscoverModuleDirectory(var host : TAshHost; var arena : TAshArena; directory : PChar; var name : PChar; var first : PAshModuleCandidate) : Boolean;
@@ -476,11 +477,21 @@ begin
 end;
 
 function ValidDescriptor(value : PAshValue) : Boolean;
+var
+    root   : PChar;
+    nested : PAshValue;
+
 begin
+    root := DescriptorText(value, 'RootModule');
+    nested := DescriptorProperty(value, 'NestedModules');
     ValidDescriptor := ValidModuleVersion(DescriptorText(value, 'ModuleVersion')) and
-        IsScriptModulePath(DescriptorText(value, 'RootModule')) and
+        ((DescriptorProperty(value, 'RootModule') = nil) or (root <> nil)) and
+        (IsScriptModulePath(root) or ((TextLength(root) = 0) and HasItems(nested))) and
         TextList(DescriptorProperty(value, 'FunctionsToExport')) and
-        not HasItems(DescriptorProperty(value, 'NestedModules')) and
+        TextList(DescriptorProperty(value, 'AliasesToExport')) and
+        TextList(DescriptorProperty(value, 'VariablesToExport')) and
+        ((nested = nil) or (nested^.Kind in [avText, avHashtable, avArray])) and
+        ((DescriptorProperty(value, 'DefaultCommandPrefix') = nil) or (DescriptorText(value, 'DefaultCommandPrefix') <> nil)) and
         not HasItems(DescriptorProperty(value, 'RequiredAssemblies')) and
         not HasItems(DescriptorProperty(value, 'ScriptsToProcess')) and
         not HasItems(DescriptorProperty(value, 'TypesToProcess')) and
@@ -569,6 +580,8 @@ var
     success     : Boolean;
     unknown     : Boolean;
     explicitExport : Boolean;
+    functionMode : Boolean;
+    declared     : PAshValue;
 
 begin
     ExportedNames := nil;
@@ -606,15 +619,27 @@ begin
         end;
         if atStart and TokenIs(lexer, token, 'Export-ModuleMember') then begin
             explicitExport := true;
+            functionMode := true;
             repeat
                 token := NextToken(lexer);
                 if token.Kind in [atEnd, atNewLine, atSemicolon] then break;
                 if token.Kind = atComma then continue;
-                if TokenIs(lexer, token, '-Function') then continue;
+                if TokenIs(lexer, token, '-Function') then begin
+                    functionMode := true;
+                    continue;
+                end;
+                if TokenIs(lexer, token, '-Alias') or TokenIs(lexer, token, '-Variable') or TokenIs(lexer, token, '-Cmdlet') then begin
+                    functionMode := false;
+                    continue;
+                end;
                 if token.Kind in [atWord, atSingleQuoted, atDoubleQuoted] then begin
                     success := ParseArgument(arena, lexer, token, argument) = apCommand;
                     if not success then break;
-                    if argument^.NamedToken then unknown := true
+                    if not functionMode then begin
+                        FreeArguments(arena, argument);
+                        continue;
+                    end;
+                    if argument^.NamedToken or argument^.IsSplat then unknown := true
                     else if argument^.IsExpression then begin
                         InitLexer(dataLexer, argument^.Value, TextLength(argument^.Value));
                         staticValue := nil;
@@ -640,7 +665,7 @@ begin
                     end;
                     FreeArguments(arena, argument);
                 end else begin
-                    unknown := true;
+                    if functionMode then unknown := true;
                     if token.Kind in [atOpenParen, atOpenBrace, atOpenBracket] then
                         success := ReadBlock(lexer, token, offset, length);
                 end;
@@ -661,6 +686,40 @@ begin
                ExportMatches(DescriptorProperty(descriptor, 'FunctionsToExport'), item^.Value^.Text) then
                 success := AppendValue(arena, ExportedNames, item^.Value);
             item := item^.Next;
+        end;
+        { Literal manifest export names can identify functions from nested modules. }
+        if success and HasItems(DescriptorProperty(descriptor, 'NestedModules')) then begin
+            declared := DescriptorProperty(descriptor, 'FunctionsToExport');
+            if (declared <> nil) and (declared^.Kind = avArray) then begin
+                item := declared^.First;
+                while success and (item <> nil) do begin
+                    cursor := item^.Value^.Text;
+                    while not (cursor^ in ['*', '?', #0]) do inc(cursor);
+                    if (cursor^ = #0) and not ExportMatches(ExportedNames, item^.Value^.Text) and (not explicitExport or unknown or ExportMatches(patterns, item^.Value^.Text)) then
+                        success := AppendValue(arena, ExportedNames, item^.Value);
+                    item := item^.Next;
+                end;
+            end else if (declared <> nil) and (declared^.Kind = avText) then begin
+                cursor := declared^.Text;
+                while not (cursor^ in ['*', '?', #0]) do inc(cursor);
+                if (cursor^ = #0) and not ExportMatches(ExportedNames, declared^.Text) and (not explicitExport or unknown or ExportMatches(patterns, declared^.Text)) then success := AppendValue(arena, ExportedNames, declared);
+            end;
+        end;
+        if success then begin
+            declared := DescriptorProperty(descriptor, 'AliasesToExport');
+            if (declared <> nil) and (declared^.Kind = avArray) then begin
+                item := declared^.First;
+                while success and (item <> nil) do begin
+                    cursor := item^.Value^.Text;
+                    while not (cursor^ in ['*', '?', #0]) do inc(cursor);
+                    if (cursor^ = #0) and not ExportMatches(ExportedNames, item^.Value^.Text) then success := AppendValue(arena, ExportedNames, item^.Value);
+                    item := item^.Next;
+                end;
+            end else if (declared <> nil) and (declared^.Kind = avText) then begin
+                cursor := declared^.Text;
+                while not (cursor^ in ['*', '?', #0]) do inc(cursor);
+                if (cursor^ = #0) and not ExportMatches(ExportedNames, declared^.Text) then success := AppendValue(arena, ExportedNames, declared);
+            end;
         end;
     end;
     ReleaseValue(arena, names);
@@ -701,7 +760,8 @@ begin
         text.Data := nil;
         if success then begin
             version := DescriptorText(item^.Descriptor, 'ModuleVersion');
-            item^.RootPath := ResolveRootPath(host, arena, item^.Path, DescriptorText(item^.Descriptor, 'RootModule'));
+            if TextLength(DescriptorText(item^.Descriptor, 'RootModule')) = 0 then item^.RootPath := CopySpan(arena, '', 0)
+            else item^.RootPath := ResolveRootPath(host, arena, item^.Path, DescriptorText(item^.Descriptor, 'RootModule'));
         end;
     end else if success then begin
         version := '0.0.0';
@@ -709,7 +769,8 @@ begin
     end;
     if success then begin
         item^.Version := CopySpan(arena, version, TextLength(version));
-        success := (item^.RootPath <> nil) and (item^.Version <> nil) and host.LoadText(host.Context, item^.RootPath, arena, text);
+        success := (item^.RootPath <> nil) and (item^.Version <> nil);
+        if success and (item^.RootPath^ <> #0) then success := host.LoadText(host.Context, item^.RootPath, arena, text);
     end;
     if success then success := ReadStaticExports(arena, text, item^.Descriptor, item^.ExportedNames);
     ArenaFree(arena, text.Data);
