@@ -37,14 +37,18 @@ function Read-AsuroNetText {
 }
 
 function Read-AsuroNetSnapshot {
-    param([string]$Path)
+    param([string]$Path, [switch]$Optional)
 
-    $stream = [System.IO.File]::OpenRead($Path)
+    $stream = $null
     try {
+        $stream = [System.IO.File]::OpenRead($Path)
         $text = Read-AsuroNetText -Stream $stream
         $text.Trim()
+    } catch {
+        if ($Optional) { return $null }
+        throw
     } finally {
-        $stream.Close()
+        if ($null -ne $stream) { $stream.Close() }
     }
 }
 
@@ -336,18 +340,8 @@ function Invoke-AsuroTcpProbe {
     $connected
 }
 
-function Read-AsuroNetOptionalSnapshot {
-    param([string]$Path)
-
-    try {
-        Read-AsuroNetSnapshot -Path $Path
-    } catch {
-        return $null
-    }
-}
-
 function Get-AsuroSelectedInterface {
-    $path = Read-AsuroNetOptionalSnapshot -Path '/cfg/asuro/net/interface.txt'
+    $path = Read-AsuroNetSnapshot -Optional -Path '/cfg/asuro/net/interface.txt'
     if ($null -eq $path -or $path -eq '') { return $null }
     $path = $path.TrimEnd('/')
     $alias = Split-Path -Path $path -Leaf
@@ -436,9 +430,9 @@ function Get-NetAdapter {
             $alias = $parts[0]
             if (-not (Test-AsuroNetFilter -Value $alias -Patterns $Name)) { continue }
             $path = $parts[1].TrimEnd('/')
-            $mac = Read-AsuroNetOptionalSnapshot -Path "$path/mac"
+            $mac = Read-AsuroNetSnapshot -Optional -Path "$path/mac"
             if ($null -ne $mac) { $mac = $mac.Replace(':', '-').ToUpperInvariant() }
-            $link = Read-AsuroNetOptionalSnapshot -Path "$path/link"
+            $link = Read-AsuroNetSnapshot -Optional -Path "$path/link"
             $status = 'Unknown'
             if ($link -eq 'up') { $status = 'Up' }
             elseif ($link -eq 'down') { $status = 'Disconnected' }
@@ -537,7 +531,7 @@ function Get-NetIPInterface {
         $selected = Get-AsuroSelectedInterface
         if ($AddressFamily -contains 'IPv4' -and $null -ne $selected) {
             if (Test-AsuroNetFilter -Value $selected.InterfaceAlias -Patterns $InterfaceAlias) {
-                $up = Read-AsuroNetOptionalSnapshot -Path '/dev/net/protocol/ipv4/up'
+                $up = Read-AsuroNetSnapshot -Optional -Path '/dev/net/protocol/ipv4/up'
                 $connection = $null
                 if ($up -eq 'true') { $connection = 'Connected' }
                 elseif ($up -eq 'false') { $connection = 'Disconnected' }
@@ -594,7 +588,7 @@ function Get-DnsClientServerAddress {
                     $server = ConvertTo-AsuroIPv4Address -Address ($line.Trim())
                     if ($null -ne $server) { $servers += $server }
                 }
-                $source = Read-AsuroNetOptionalSnapshot -Path '/dev/net/protocol/dns/source'
+                $source = Read-AsuroNetSnapshot -Optional -Path '/dev/net/protocol/dns/source'
                 [PSCustomObject]@{
                     InterfaceAlias = $selected.InterfaceAlias
                     InterfaceIndex = $null
@@ -642,7 +636,7 @@ function Get-NetRoute {
     )
 
     process {
-        $up = Read-AsuroNetOptionalSnapshot -Path '/dev/net/protocol/ipv4/up'
+        $up = Read-AsuroNetSnapshot -Optional -Path '/dev/net/protocol/ipv4/up'
         if ($up -eq 'true' -and $AddressFamily -contains 'IPv4') {
             foreach ($ip in (Get-NetIPAddress -InterfaceAlias $InterfaceAlias -AddressFamily IPv4)) {
                 $routes = @()
@@ -650,7 +644,7 @@ function Get-NetRoute {
                     $network = Get-AsuroIPv4Network -IPAddress $ip.IPAddress -PrefixLength $ip.PrefixLength
                     $routes += [PSCustomObject]@{ DestinationPrefix = "$network/$($ip.PrefixLength)"; NextHop = '0.0.0.0' }
                 }
-                $gateway = Read-AsuroNetOptionalSnapshot -Path '/dev/net/protocol/ipv4/gateway'
+                $gateway = Read-AsuroNetSnapshot -Optional -Path '/dev/net/protocol/ipv4/gateway'
                 if ($null -ne $gateway) { $gateway = ConvertTo-AsuroIPv4Address -Address $gateway }
                 if ($null -ne $gateway -and $gateway -ne '0.0.0.0') {
                     $routes += [PSCustomObject]@{ DestinationPrefix = '0.0.0.0/0'; NextHop = $gateway }
@@ -706,7 +700,7 @@ function Get-NetNeighbor {
             if (Test-AsuroNetFilter -Value $selected.InterfaceAlias -Patterns $InterfaceAlias) {
                 foreach ($entry in (Get-ChildItem -LiteralPath '/dev/net/protocol/arp' -File -ErrorAction Stop)) {
                     if ($entry.Name -notmatch '^([0-9a-f]{2}:){5}[0-9a-f]{2}$') { continue }
-                    $address = Read-AsuroNetOptionalSnapshot -Path $entry.FullName
+                    $address = Read-AsuroNetSnapshot -Optional -Path $entry.FullName
                     if ($null -eq $address) { continue }
                     $address = ConvertTo-AsuroIPv4Address -Address $address
                     if ($null -ne $address -and (Test-AsuroNetFilter -Value $address -Patterns $IPAddress)) {
@@ -728,7 +722,7 @@ function Get-NetNeighbor {
 function Read-AsuroTcpConnection {
     param([string]$Path, [int]$LocalPort, [uint32]$ConnectionId)
 
-    $providerState = Read-AsuroNetOptionalSnapshot -Path "$Path/status"
+    $providerState = Read-AsuroNetSnapshot -Optional -Path "$Path/status"
     if ($null -eq $providerState) { return $null }
     $state = $null
     $localAddress = $null
@@ -840,7 +834,7 @@ function Get-NetUDPEndpoint {
                 if ($port -lt 1 -or $port -gt 65535) { continue }
                 if ($LocalPort.Count -gt 0 -and $LocalPort -notcontains $port) { continue }
                 $path = $entry.FullName.TrimEnd('/')
-                $status = Read-AsuroNetOptionalSnapshot -Path "$path/status"
+                $status = Read-AsuroNetSnapshot -Optional -Path "$path/status"
                 if ($null -eq $status) { continue }
                 $drops = $null
                 if ($status -match '^dropped=[0-9]+$') { $drops = [uint32]($status.Substring(8)) }

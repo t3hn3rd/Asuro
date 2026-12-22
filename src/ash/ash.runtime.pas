@@ -5713,10 +5713,6 @@ var
     success        : Boolean;
 
 begin
-    if not command^.Advanced and not command^.NamedBlocks then begin
-        if not BindScriptVariables(session, command, arguments, setName, nil, nil) then exit(false);
-        exit(ExecuteSource(session, body, command^.BodyLength));
-    end;
     bound := NewHashtable(session.Arena^);
     defaults := NewHashtable(session.Arena^);
     cmdlet := NewObject(session.Arena^);
@@ -5826,7 +5822,14 @@ begin
     success := PushScopeFrom(session, parentScope, scriptRoot, nil);
     if success then begin
         success := ApplyScriptConfirmationPreferences(session);
-        if success then success := ExecuteBoundScript(session, command, arguments, setName, body);
+        if success then begin
+            if command^.Advanced or command^.NamedBlocks then
+                success := ExecuteBoundScript(session, command, arguments, setName, body)
+            else begin
+                success := BindScriptVariables(session, command, arguments, setName, nil, nil);
+                if success then success := ExecuteSource(session, body, length);
+            end;
+        end;
         if session.Flow = afReturn then session.Flow := afNone;
         if session.Diagnostics <> nil then session.Diagnostics^.PreferenceScope := nil;
         PopScope(session);

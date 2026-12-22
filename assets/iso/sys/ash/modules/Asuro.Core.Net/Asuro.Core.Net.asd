@@ -1,6 +1,6 @@
 @{
     RootModule = 'Asuro.Core.Net.asm'
-    ModuleVersion = '1.2.0'
+    ModuleVersion = '1.2.1'
     Description = 'Network inspection and connectivity diagnostics through the Asuro VFS.'
     FunctionsToExport = @(
         'Test-NetConnection',

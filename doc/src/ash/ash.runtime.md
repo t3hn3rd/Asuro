@@ -73,3 +73,5 @@ Portable constructor and property assignment helpers expose the same value conve
 Calculated-property evaluation runs stored scriptblocks in a child scope with the input object bound to the current pipeline object. It captures success output through the existing subexpression evaluator, restores caller state and releases the child scope. Scriptblock values can also be passed as function arguments or retained for repeated use by the object cmdlets. General invocation and scriptblock-specific parameter types remain compatibility work.
 
 Command invocation diagnostic frames and regular expression operator state are allocated in the arena and released when the invocation or operation completes. Commands without OutVariable call their handler or script directly after binding, reducing nested native stack frames.
+
+Simple scripted functions bind their variables and enter the script body directly from InvokeScript. Advanced functions and named blocks retain their separate execution routine, reducing native stack usage for nested ordinary functions.

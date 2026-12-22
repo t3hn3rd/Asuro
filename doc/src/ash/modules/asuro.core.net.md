@@ -138,3 +138,5 @@ try {
 The actual success values depend on the active network, DNS configuration and remote firewalls. The successful TCP result indicates the handshake completed. After each call the module closes its binding, control and observer handles, so repeated calls can allocate new ports without retaining a live binding. Tab completion should offer both `-CommonTCPPort` service names and `-InformationLevel` values.
 
 For a failed TCP probe, add `-Verbose` to see the binding path, connect request attempts, provider state transitions and the operation at which any stream exception occurred. The usual diagnostic object retains its success Boolean.
+
+Version 1.2.1 consolidates optional and required snapshot reads in one private helper, preserving stream closure and removing a nested function invocation from network inspection and connectivity diagnostics.
