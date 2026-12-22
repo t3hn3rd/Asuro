@@ -55,3 +55,5 @@ Confirmation regression cases cover scripted and native WhatIf, explicit false s
 Language expansion cases cover fractional arithmetic and casts, validation ranges, JSON round trips, numeric sorting and sums, regex groups and repetition, replacement and splitting, collection filtering, structured Select-String matches, switch regex mode, string methods, hashtable mutation, array queries and additional operators.
 
 Compact arithmetic regression cases cover fractional operands, precedence, signed operands, exponents, variables, compound assignment and preservation of ordinary command arguments.
+
+Startup completion tests count descriptor and module-source reads separately, verify that each listed descriptor is read once and no module source is read, and check literal versus wildcard exports and descriptorless modules before import, while loaded and after removal.

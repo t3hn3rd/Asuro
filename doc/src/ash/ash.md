@@ -1,6 +1,6 @@
 # ash
 
-The interactive shell scans the module search path once before its initial prompt to cache statically discoverable command and alias names. Command-name completion uses these cached exports before requesting a PATH scan. The catalogue is refreshed on the next command completion after `$env:ASModulePath` changes. A new shell session discovers modules installed since the previous scan, and script execution does not need this interactive cache.
+The interactive shell scans the module search path once before its initial prompt to cache explicitly named command and alias exports from descriptors, without reading module script bodies. Wildcard-only or undeclared exports become completion candidates when their modules are loaded. Command-name completion uses these cached exports before requesting a PATH scan. The catalogue is refreshed on the next command completion after `$env:ASModulePath` changes. A new shell session discovers modules installed since the previous scan, and script execution does not need this interactive cache.
 
 Portable interpreter entry point. `Run` receives an initialized arena and host, creates a session and releases its interpreter allocations before returning an exit status.
 

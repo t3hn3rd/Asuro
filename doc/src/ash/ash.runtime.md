@@ -4,7 +4,7 @@ The expression runtime routes portable `System.IO` constructors, member methods 
 
 Control-flow conditions use the existing statement-capture mechanism when the condition contains a command invocation or pipeline. For example, `if (Test-Path /cfg)` evaluates the command output as a Boolean condition.
 
-Interactive module completion maintains a session-owned catalogue of discoverable export names grouped by module. `RefreshModuleCompletion` uses the existing static discovery and default prefix rules. Changing `$env:ASModulePath` invalidates the cache, and closing the session releases it. Module auto-import still resolves the current module files on demand.
+Interactive module completion maintains a session-owned catalogue of discoverable export names grouped by module. `RefreshModuleCompletion` reads literal function and alias exports from validated module descriptors, applies default prefixes and avoids opening module scripts. Loaded modules contribute their actual published commands. Absent or wildcard-only declarations do not advertise unloaded commands. Changing `$env:ASModulePath` invalidates the cache, and closing the session releases it. Module auto-import still resolves the current module files on demand.
 
 Maintains interpreter session state, dispatches commands via the module registry, evaluates script function bodies and routes output and errors through the host callbacks. Script calls have a depth limit of 16.
 

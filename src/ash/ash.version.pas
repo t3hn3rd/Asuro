@@ -5,7 +5,7 @@ interface
 const
     ASH_VERSION_MAJOR = 1;
     ASH_VERSION_MINOR = 25;
-    ASH_VERSION_PATCH = 2;
+    ASH_VERSION_PATCH = 3;
 
 type
     TAshVersionBuffer = array[0..32] of char;

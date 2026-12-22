@@ -1299,9 +1299,11 @@ begin
     if session.ModuleCacheValid then exit;
     ReleaseValue(session.Arena^, session.ModuleExportCache);
     session.ModuleExportCache := nil;
-    session.ModuleCacheValid := true;
-    if not DiscoverModules(session.Host, session.Arena^, nil, catalog) then exit;
-    if catalog = nil then exit;
+    if not DiscoverModuleExports(session.Host, session.Arena^, catalog) then exit;
+    if catalog = nil then begin
+        session.ModuleCacheValid := true;
+        exit;
+    end;
     cache := NewHashtable(session.Arena^);
     success := cache <> nil;
     candidate := catalog;
@@ -1335,7 +1337,10 @@ begin
         candidate := candidate^.Next;
     end;
     FreeModuleCandidates(session.Arena^, catalog);
-    if success then session.ModuleExportCache := cache else ReleaseValue(session.Arena^, cache);
+    if success then begin
+        session.ModuleExportCache := cache;
+        session.ModuleCacheValid := true;
+    end else ReleaseValue(session.Arena^, cache);
 end;
 
 function CommandClobber(var session : TAshSession; owner : PAshModule; name : PChar) : Boolean;

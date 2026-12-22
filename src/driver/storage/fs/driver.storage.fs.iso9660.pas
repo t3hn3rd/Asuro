@@ -323,7 +323,7 @@ begin
 
     curLBA := rootLBA(pvd);
     curLen := rootLen(pvd);
-    io.syslog.writestring('[driver.storage.fs.iso9660] resolvePath: path='); io.syslog.writestringln(path);
+    //io.syslog.writestring('[driver.storage.fs.iso9660] resolvePath: path='); io.syslog.writestringln(path);
 
     pathLen := stringSize(path);
     if pathLen = 0 then begin
@@ -511,8 +511,8 @@ begin
     kfree(buf);
 
     { Read the directory extent }
-    io.syslog.writestring('[driver.storage.fs.iso9660] readDirEntries: dirLBA='); io.syslog.writehex(dirLBA);
-    io.syslog.writestring(' dirLen='); io.syslog.writehexln(dirLen);
+    //io.syslog.writestring('[driver.storage.fs.iso9660] readDirEntries: dirLBA='); io.syslog.writehex(dirLBA);
+    //io.syslog.writestring(' dirLen='); io.syslog.writehexln(dirLen);
     buf := readExtent(volume^.device, dirLBA, dirLen);
     if buf = nil then begin
         io.syslog.writestringln('[driver.storage.fs.iso9660] readDirEntries: readExtent returned nil');
@@ -520,7 +520,7 @@ begin
         readDirectoryEntries := entries;
         exit;
     end;
-    io.syslog.writestringln('[driver.storage.fs.iso9660] readDirEntries: entering parse loop');
+    //io.syslog.writestringln('[driver.storage.fs.iso9660] readDirEntries: entering parse loop');
     offset := 0;
     iters  := 0;
     while offset < dirLen do begin
@@ -577,7 +577,7 @@ begin
     end;
 
     kfree(buf);
-    io.syslog.writestring('[driver.storage.fs.iso9660] readDirEntries: done, entries='); io.syslog.writeintln(integer(LL_Size(entries)));
+    //io.syslog.writestring('[driver.storage.fs.iso9660] readDirEntries: done, entries='); io.syslog.writeintln(integer(LL_Size(entries)));
     readDirectoryEntries := entries;
 end;
 

@@ -36,6 +36,7 @@ function ExportMatches(patterns : PAshValue; name : PChar) : Boolean;
 function ResolveRootPath(var host : TAshHost; var arena : TAshArena; descriptorPath, root : PChar) : PChar;
 function ModuleCandidate(var host : TAshHost; var arena : TAshArena; path : PChar) : PAshModuleCandidate;
 function DiscoverModules(var host : TAshHost; var arena : TAshArena; filter : PChar; var first : PAshModuleCandidate) : Boolean;
+function DiscoverModuleExports(var host : TAshHost; var arena : TAshArena; var first : PAshModuleCandidate) : Boolean;
 function DiscoverModuleDirectory(var host : TAshHost; var arena : TAshArena; directory : PChar; var name : PChar; var first : PAshModuleCandidate) : Boolean;
 function SelectModule(first : PAshModuleCandidate; name : PChar; var constraint : TAshVersionConstraint) : PAshModuleCandidate;
 procedure FreeModuleCandidates(var arena : TAshArena; first : PAshModuleCandidate);
@@ -731,7 +732,52 @@ begin
     ReadStaticExports := success;
 end;
 
-function ModuleCandidate(var host : TAshHost; var arena : TAshArena; path : PChar) : PAshModuleCandidate;
+function AppendDeclaredExport(var arena : TAshArena; names, value : PAshValue) : Boolean;
+var
+    cursor : PChar;
+
+begin
+    AppendDeclaredExport := true;
+    if (value = nil) or (value^.Kind <> avText) or (TextLength(value^.Text) = 0) then exit;
+    cursor := value^.Text;
+    while not (cursor^ in ['*', '?', #0]) do inc(cursor);
+    if cursor^ <> #0 then exit;
+    if not ExportMatches(names, value^.Text) then AppendDeclaredExport := AppendValue(arena, names, value);
+end;
+
+function AppendDeclaredExports(var arena : TAshArena; names, declared : PAshValue) : Boolean;
+var
+    item : PAshValueItem;
+
+begin
+    if declared = nil then exit(true);
+    if declared^.Kind = avText then exit(AppendDeclaredExport(arena, names, declared));
+    if declared^.Kind <> avArray then exit(false);
+    item := declared^.First;
+    while item <> nil do begin
+        if not AppendDeclaredExport(arena, names, item^.Value) then exit(false);
+        item := item^.Next;
+    end;
+    AppendDeclaredExports := true;
+end;
+
+function ReadDeclaredExports(var arena : TAshArena; descriptor : PAshValue; var names : PAshValue) : Boolean;
+var
+    success : Boolean;
+
+begin
+    names := NewArray(arena);
+    success := (names <> nil) and
+        AppendDeclaredExports(arena, names, DescriptorProperty(descriptor, 'FunctionsToExport')) and
+        AppendDeclaredExports(arena, names, DescriptorProperty(descriptor, 'AliasesToExport'));
+    if not success then begin
+        ReleaseValue(arena, names);
+        names := nil;
+    end;
+    ReadDeclaredExports := success;
+end;
+
+function ReadModuleCandidate(var host : TAshHost; var arena : TAshArena; path : PChar; descriptorsOnly : Boolean) : PAshModuleCandidate;
 var
     item    : PAshModuleCandidate;
     text    : TAshText;
@@ -739,8 +785,9 @@ var
     success : Boolean;
 
 begin
-    ModuleCandidate := nil;
+    ReadModuleCandidate := nil;
     if (host.LoadText = nil) or not IsModulePath(path) then exit;
+    if descriptorsOnly and not IsDescriptorPath(path) then exit;
     item := PAshModuleCandidate(ArenaAlloc(arena, SizeOf(TAshModuleCandidate)));
     if item = nil then exit;
     item^.Next := nil;
@@ -770,17 +817,25 @@ begin
     if success then begin
         item^.Version := CopySpan(arena, version, TextLength(version));
         success := (item^.RootPath <> nil) and (item^.Version <> nil);
-        if success and (item^.RootPath^ <> #0) then success := host.LoadText(host.Context, item^.RootPath, arena, text);
+        if success and not descriptorsOnly and (item^.RootPath^ <> #0) then success := host.LoadText(host.Context, item^.RootPath, arena, text);
     end;
-    if success then success := ReadStaticExports(arena, text, item^.Descriptor, item^.ExportedNames);
+    if success then begin
+        if descriptorsOnly then success := ReadDeclaredExports(arena, item^.Descriptor, item^.ExportedNames)
+        else success := ReadStaticExports(arena, text, item^.Descriptor, item^.ExportedNames);
+    end;
     ArenaFree(arena, text.Data);
-    if success then ModuleCandidate := item else FreeModuleCandidates(arena, item);
+    if success then ReadModuleCandidate := item else FreeModuleCandidates(arena, item);
 end;
 
-function TryModuleFile(var host : TAshHost; var arena : TAshArena; directory, name, extension, folderVersion : PChar; var first, last : PAshModuleCandidate) : Boolean;
+function ModuleCandidate(var host : TAshHost; var arena : TAshArena; path : PChar) : PAshModuleCandidate;
+begin
+    ModuleCandidate := ReadModuleCandidate(host, arena, path, false);
+end;
+
+{ The caller supplies whether the file is already known to exist. Invalid
+  descriptors still take precedence over lower-priority script files. }
+function TryModulePath(var host : TAshHost; var arena : TAshArena; path, folderVersion : PChar; descriptorsOnly, knownPresent : Boolean; var first, last : PAshModuleCandidate) : Boolean;
 var
-    filename  : PChar;
-    path      : PChar;
     candidate : PAshModuleCandidate;
     existing  : PAshModuleCandidate;
     kind      : TAshDirectoryKind;
@@ -788,29 +843,29 @@ var
     text      : TAshText;
 
 begin
-    TryModuleFile := false;
-    filename := JoinText(arena, name, extension, #0);
-    if filename = nil then exit;
-    path := JoinText(arena, directory, filename, '/');
-    ArenaFree(arena, filename);
-    if path = nil then exit;
-    candidate := ModuleCandidate(host, arena, path);
+    existing := first;
+    while existing <> nil do begin
+        if SameName(existing^.Path, path) then exit(true);
+        existing := existing^.Next;
+    end;
+    candidate := ReadModuleCandidate(host, arena, path, descriptorsOnly);
     if candidate = nil then begin
-        if host.ItemInfo <> nil then TryModuleFile := host.ItemInfo(host.Context, path, kind, size) and (kind <> adDirectory)
-        else if host.LoadText <> nil then begin
+        if knownPresent then exit(true);
+        if host.ItemInfo <> nil then exit(host.ItemInfo(host.Context, path, kind, size) and (kind <> adDirectory));
+        TryModulePath := false;
+        if host.LoadText <> nil then begin
             text.Data := nil;
             text.Length := 0;
-            TryModuleFile := host.LoadText(host.Context, path, arena, text);
+            TryModulePath := host.LoadText(host.Context, path, arena, text);
             ArenaFree(arena, text.Data);
         end;
-        ArenaFree(arena, path);
         exit;
     end;
-    ArenaFree(arena, path);
     if (folderVersion <> nil) and (CompareModuleVersions(candidate^.Version, folderVersion) <> 0) then begin
         FreeModuleCandidates(arena, candidate);
         exit(true);
     end;
+    { Also compare normalized paths when a search root contains dot segments. }
     existing := first;
     while existing <> nil do begin
         if SameName(existing^.Path, candidate^.Path) then begin
@@ -821,28 +876,102 @@ begin
     end;
     if last = nil then first := candidate else last^.Next := candidate;
     last := candidate;
-    TryModuleFile := true;
+    TryModulePath := true;
 end;
 
-procedure DiscoverFolder(var host : TAshHost; var arena : TAshArena; directory, name : PChar; var first, last : PAshModuleCandidate);
+function TryModuleFile(var host : TAshHost; var arena : TAshArena; directory, name, extension, folderVersion : PChar; descriptorsOnly : Boolean; var first, last : PAshModuleCandidate) : Boolean;
 var
-    listing : TAshDirectoryListing;
-    item    : PAshDirectoryEntry;
-    path    : PChar;
+    filename : PChar;
+    path     : PChar;
 
 begin
-    if not TryModuleFile(host, arena, directory, name, '.asd', nil, first, last) and
-       not TryModuleFile(host, arena, directory, name, '.psd1', nil, first, last) and
-       not TryModuleFile(host, arena, directory, name, '.asm', nil, first, last) then
-        TryModuleFile(host, arena, directory, name, '.psm1', nil, first, last);
-    if not host.ListItems(host.Context, directory, arena, listing) then exit;
+    TryModuleFile := false;
+    filename := JoinText(arena, name, extension, #0);
+    if filename = nil then exit;
+    path := JoinText(arena, directory, filename, '/');
+    ArenaFree(arena, filename);
+    if path = nil then exit;
+    TryModuleFile := TryModulePath(host, arena, path, folderVersion, descriptorsOnly, false, first, last);
+    ArenaFree(arena, path);
+end;
+
+function PreferredModuleFile(var listing : TAshDirectoryListing; name : PChar; descriptorsOnly : Boolean) : PAshDirectoryEntry;
+var
+    item       : PAshDirectoryEntry;
+    priority   : uint32;
+    best       : uint32;
+    nameLength : uint32;
+    size       : uint32;
+
+begin
+    PreferredModuleFile := nil;
+    best := 5;
+    nameLength := TextLength(name);
+    item := listing.First;
+    while item <> nil do begin
+        if item^.Kind in [adFile, adLink] then begin
+            priority := 5;
+            size := 0;
+            if HasSuffix(item^.Name, '.asd') then begin
+                priority := 1;
+                size := 4;
+            end else if HasSuffix(item^.Name, '.psd1') then begin
+                priority := 2;
+                size := 5;
+            end else if not descriptorsOnly then begin
+                if HasSuffix(item^.Name, '.asm') then begin
+                    priority := 3;
+                    size := 4;
+                end else if HasSuffix(item^.Name, '.psm1') then begin
+                    priority := 4;
+                    size := 5;
+                end;
+            end;
+            if (priority < best) and (TextLength(item^.Name) = nameLength + size) and StartsWithName(item^.Name, name, nameLength) then begin
+                PreferredModuleFile := item;
+                best := priority;
+            end;
+        end;
+        item := item^.Next;
+    end;
+end;
+
+procedure AddListedModule(var host : TAshHost; var arena : TAshArena; directory, filename : PChar; descriptorsOnly : Boolean; var first, last : PAshModuleCandidate);
+var
+    path : PChar;
+
+begin
+    path := JoinText(arena, directory, filename, '/');
+    if path = nil then exit;
+    TryModulePath(host, arena, path, nil, descriptorsOnly, true, first, last);
+    ArenaFree(arena, path);
+end;
+
+procedure DiscoverFolder(var host : TAshHost; var arena : TAshArena; directory, name : PChar; descriptorsOnly : Boolean; var first, last : PAshModuleCandidate);
+var
+    listing   : TAshDirectoryListing;
+    item      : PAshDirectoryEntry;
+    preferred : PAshDirectoryEntry;
+    path      : PChar;
+
+begin
+    if not host.ListItems(host.Context, directory, arena, listing) then begin
+        { Allow direct discovery on hosts which cannot enumerate this folder. }
+        if not TryModuleFile(host, arena, directory, name, '.asd', nil, descriptorsOnly, first, last) and
+           not TryModuleFile(host, arena, directory, name, '.psd1', nil, descriptorsOnly, first, last) and not descriptorsOnly then
+            if not TryModuleFile(host, arena, directory, name, '.asm', nil, false, first, last) then
+                TryModuleFile(host, arena, directory, name, '.psm1', nil, false, first, last);
+        exit;
+    end;
+    preferred := PreferredModuleFile(listing, name, descriptorsOnly);
+    if preferred <> nil then AddListedModule(host, arena, directory, preferred^.Name, descriptorsOnly, first, last);
     item := listing.First;
     while item <> nil do begin
         if (item^.Kind = adDirectory) and ValidModuleVersion(item^.Name) then begin
             path := JoinText(arena, directory, item^.Name, '/');
             if path <> nil then begin
-                if not TryModuleFile(host, arena, path, name, '.asd', item^.Name, first, last) then
-                    TryModuleFile(host, arena, path, name, '.psd1', item^.Name, first, last);
+                if not TryModuleFile(host, arena, path, name, '.asd', item^.Name, descriptorsOnly, first, last) then
+                    TryModuleFile(host, arena, path, name, '.psd1', item^.Name, descriptorsOnly, first, last);
                 ArenaFree(arena, path);
             end;
         end;
@@ -876,17 +1005,17 @@ begin
             ArenaFree(arena, parent);
         end;
         if name <> nil then
-            if not TryModuleFile(host, arena, path, name, '.asd', leaf, first, last) then
-                TryModuleFile(host, arena, path, name, '.psd1', leaf, first, last);
+            if not TryModuleFile(host, arena, path, name, '.asd', leaf, false, first, last) then
+                TryModuleFile(host, arena, path, name, '.psd1', leaf, false, first, last);
     end else begin
         name := BaseModuleName(arena, path);
-        if name <> nil then DiscoverFolder(host, arena, path, name, first, last);
+        if name <> nil then DiscoverFolder(host, arena, path, name, false, first, last);
     end;
     ArenaFree(arena, path);
     DiscoverModuleDirectory := name <> nil;
 end;
 
-function DiscoverModules(var host : TAshHost; var arena : TAshArena; filter : PChar; var first : PAshModuleCandidate) : Boolean;
+function DiscoverModulesInternal(var host : TAshHost; var arena : TAshArena; filter : PChar; descriptorsOnly : Boolean; var first : PAshModuleCandidate) : Boolean;
 var
     environment : TAshText;
     cursor      : PChar;
@@ -915,16 +1044,14 @@ begin
                 if item^.Kind = adDirectory then begin
                     if (filter = nil) or MatchWildcard(item^.Name, filter) then begin
                         path := JoinText(arena, listing.Path, item^.Name, '/');
-                        if path <> nil then DiscoverFolder(host, arena, path, item^.Name, first, last);
+                        if path <> nil then DiscoverFolder(host, arena, path, item^.Name, descriptorsOnly, first, last);
                         ArenaFree(arena, path);
                     end;
-                end else if (item^.Kind = adFile) and IsModulePath(item^.Name) then begin
+                end else if (item^.Kind in [adFile, adLink]) and IsModulePath(item^.Name) and (not descriptorsOnly or IsDescriptorPath(item^.Name)) then begin
                     name := BaseModuleName(arena, item^.Name);
                     if (name <> nil) and ((filter = nil) or MatchWildcard(name, filter)) then begin
-                        if not TryModuleFile(host, arena, listing.Path, name, '.asd', nil, first, last) and
-                           not TryModuleFile(host, arena, listing.Path, name, '.psd1', nil, first, last) and
-                           not TryModuleFile(host, arena, listing.Path, name, '.asm', nil, first, last) then
-                            TryModuleFile(host, arena, listing.Path, name, '.psm1', nil, first, last);
+                        if PreferredModuleFile(listing, name, descriptorsOnly) = item then
+                            AddListedModule(host, arena, listing.Path, item^.Name, descriptorsOnly, first, last);
                     end;
                     ArenaFree(arena, name);
                 end;
@@ -935,7 +1062,17 @@ begin
         ArenaFree(arena, root);
     end;
     ArenaFree(arena, environment.Data);
-    DiscoverModules := true;
+    DiscoverModulesInternal := true;
+end;
+
+function DiscoverModules(var host : TAshHost; var arena : TAshArena; filter : PChar; var first : PAshModuleCandidate) : Boolean;
+begin
+    DiscoverModules := DiscoverModulesInternal(host, arena, filter, false, first);
+end;
+
+function DiscoverModuleExports(var host : TAshHost; var arena : TAshArena; var first : PAshModuleCandidate) : Boolean;
+begin
+    DiscoverModuleExports := DiscoverModulesInternal(host, arena, nil, true, first);
 end;
 
 function SelectModule(first : PAshModuleCandidate; name : PChar; var constraint : TAshVersionConstraint) : PAshModuleCandidate;

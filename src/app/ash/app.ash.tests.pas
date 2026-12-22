@@ -34,6 +34,8 @@ type
         ScanCount    : uint32;
         PathScanCount : uint32;
         ModuleScanCount : uint32;
+        ModuleTextReads : uint32;
+        ModuleSourceReads : uint32;
         FileData     : array[0..511] of char;
         FileLength   : uint32;
         ClearCount   : uint32;
@@ -80,6 +82,12 @@ var
     source : PChar;
 
 begin
+    if (path <> nil) and StartsWithName(path, '/sys/ash/modules', 16) then begin
+        inc(PTestHost(context)^.ModuleTextReads);
+        if ((TextLength(path) >= 4) and SameName(@path[TextLength(path) - 4], '.asm')) or
+           ((TextLength(path) >= 5) and SameName(@path[TextLength(path) - 5], '.psm1')) then
+            inc(PTestHost(context)^.ModuleSourceReads);
+    end;
     text.Data := nil;
     text.Length := 0;
     if SameName(path, '/demo.psm1') then source := 'function Get-Greeting { Write-Output ''hello from module'' } function Get-Add { param([int]$Left, [int]$Right = 2) return $Left + $Right }'
@@ -99,6 +107,8 @@ begin
     else if SameName(path, '/sys/ash/modules/Support/Support.asm') then source := 'function Get-Support { ''support'' }'
     else if SameName(path, '/sys/ash/modules/Prefixed.asd') then source := '@{ RootModule = ''Prefixed.asm''; ModuleVersion = ''1.0.0''; FunctionsToExport = ''Get-Prefixed''; AliasesToExport = ''pf''; DefaultCommandPrefix = ''Demo'' }'
     else if SameName(path, '/sys/ash/modules/Prefixed.asm') then source := 'Write-Output ''prefixed module loaded''; function Get-Prefixed { 9 }; Set-Alias pf Get-Prefixed; Export-ModuleMember -Function Get-Prefixed -Alias pf'
+    else if SameName(path, '/sys/ash/modules/Wildcard.asd') then source := '@{ RootModule = ''Wildcard.asm''; ModuleVersion = ''1.0.0''; FunctionsToExport = @(''Get-OnlyLiteral'', ''Get-Wild*'') }'
+    else if SameName(path, '/sys/ash/modules/Wildcard.asm') then source := 'function Get-OnlyLiteral { 1 }; function Get-WildName { 2 }'
     else if SameName(path, '/sys/ash/modules/Standalone.asm') then source := 'function Get-AutoSample { 7 }; Export-ModuleMember -Function @(''Get-AutoSample'')'
     else if SameName(path, '/sys/ash/modules/Unsafe.asd') then source := '@{ RootModule = ''Unsafe.asm''; ModuleVersion = ''1.0.0''; Description = $(Write-Output unsafe) }'
     else if SameName(path, '/sys/ash/modules/Unsafe.asm') then source := 'function Get-Unsafe { 1 }'
@@ -331,6 +341,7 @@ begin
         if listing.Path = nil then exit(false);
         if SameName(path, '/sys/ash/modules') then TestListItems := AddTestEntry(arena, listing, 'Tools', adDirectory, 0) and
             AddTestEntry(arena, listing, 'Support', adDirectory, 0) and AddTestEntry(arena, listing, 'Standalone.asm', adFile, 0) and AddTestEntry(arena, listing, 'Prefixed.asd', adFile, 0) and
+            AddTestEntry(arena, listing, 'Prefixed.asm', adFile, 0) and AddTestEntry(arena, listing, 'Wildcard.asd', adFile, 0) and
             AddTestEntry(arena, listing, 'Unsafe.asd', adFile, 0) and AddTestEntry(arena, listing, 'Unsafe.asm', adFile, 0) and
             AddTestEntry(arena, listing, 'Broken.asd', adFile, 0) and AddTestEntry(arena, listing, 'CycleA.asd', adFile, 0) and
             AddTestEntry(arena, listing, 'CycleB.asd', adFile, 0)
@@ -445,6 +456,8 @@ begin
     state.FileLength := 0;
     state.PathScanCount := 0;
     state.ModuleScanCount := 0;
+    state.ModuleTextReads := 0;
+    state.ModuleSourceReads := 0;
     state.ClearCount := 0;
     state.Revision := 1;
     state.AppendOnWait := false;
@@ -1006,7 +1019,13 @@ begin
     test.harness.Assert(context, FindModule(session.Modules, '/bad.psm1') = nil, 'failed module is not registered');
     test.harness.Assert(context, FindCommand(session.Modules, 'Get-Bad') = nil, 'failed import leaves no exported command');
     session.Host.LoadEnvironment := @LoadTestEnvironment;
+    state.ModuleTextReads := 0;
+    state.ModuleSourceReads := 0;
     RefreshModuleCompletion(session);
+    test.harness.Assert(context, (state.ModuleTextReads = 9) and (state.ModuleSourceReads = 0), 'completion reads each listed descriptor once and never reads module source');
+    test.harness.Assert(context, SameName(CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-OnlyL', 9, 32, nil, false), 'Get-OnlyLiteral') and
+        (CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-Wild', 8, 32, nil, false) = nil) and
+        (CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-Auto', 8, 32, nil, false) = nil), 'unloaded completion exposes literal descriptor exports only');
     moduleScans := state.ModuleScanCount;
     test.harness.Assert(context, SameName(CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-To', 6, 32, nil, false), 'Get-Tool') and
         (FindModule(session.Modules, 'Tools') = nil), 'complete descriptor exports from versioned modules without importing');
@@ -1040,7 +1059,13 @@ begin
     state.OutputLength := 0;
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, 'Get-AutoSample; /sample.ass') and stringEquals(@state.Output[0], '7'#10'42'#10), 'autoload a statically exported function and execute a native script extension');
+    test.harness.Assert(context, SameName(CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-Auto', 8, 32, nil, false), 'Get-AutoSample'), 'loaded descriptorless modules contribute actual exports');
     test.harness.Assert(context, RunText(session, 'Remove-Module Standalone'), 'remove autoloaded module');
+    test.harness.Assert(context, CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-Auto', 8, 32, nil, false) = nil, 'removed descriptorless modules cease to complete');
+    test.harness.Assert(context, RunText(session, 'Import-Module Wildcard') and
+        SameName(CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-Wild', 8, 32, nil, false), 'Get-WildName'), 'loaded wildcard modules contribute actual exported functions');
+    test.harness.Assert(context, RunText(session, 'Remove-Module Wildcard') and
+        (CompleteWithModuleExports(session.Modules, session.ModuleExportCache, nil, 'Get-Wild', 8, 32, nil, false) = nil), 'unloaded wildcard exports cease to complete');
     state.OutputLength := 0;
     state.Output[0] := #0;
     test.harness.Assert(context, RunText(session, 'function Resolve-Sample { [CmdletBinding(DefaultParameterSetName=''A'')] ' +
@@ -1334,11 +1359,14 @@ begin
     state.ErrorLength := 0;
     state.ModuleScanCount := 0;
     state.ScanCount := 0;
+    state.ModuleTextReads := 0;
+    state.ModuleSourceReads := 0;
     state.Input := 'Get-To'#9#3'Get-DemoP'#9#3'exit'#10;
     test.harness.Assert(context, ash.Run(arena, host) = 0, 'complete available module exports in an interactive session');
     test.harness.Assert(context, (moduleScans > 0) and (state.ModuleScanCount = moduleScans) and (state.ScanCount = 0) and
         stringContains(@state.Output[0], 'Get-Tool') and stringContains(@state.Output[0], 'Get-DemoPrefixed') and
         not stringContains(@state.Output[0], 'prefixed module loaded'), 'prepare descriptor completion at startup and avoid disk scans or imports during Tab completion');
+    test.harness.Assert(context, (state.ModuleTextReads = 9) and (state.ModuleSourceReads = 0), 'interactive startup and Tab completion never read module source');
     state.OutputLength := 0;
     state.ErrorLength := 0;
     state.Input := 'Write-Output ''/quoted/sp'#9#10'cd /bin/s'#9#3'exit'#10;
