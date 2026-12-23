@@ -72,3 +72,5 @@ Verifies HID-to-ASCII table coverage and key tracking logic.
 - The 8-byte boot report layout is: byte 0 = modifier bitmask (Ctrl/Shift/Alt/GUI), byte 1 = reserved, bytes 2–7 = up to 6 simultaneous key usage IDs.
 - A usage ID of `$00` in bytes 2–7 indicates no key; `$01` indicates rollover error.
 - Modifier keys (Shift, Ctrl, Alt) are extracted from byte 0 bit fields and passed to `driver.hid.keyboard.reportKeyEvent` in the `TKeyInfo` modifier fields.
+
+Each keyboard remembers the translated character for a newly pressed HID usage until the corresponding release. A release uses that remembered code and the current modifier flags, even when Shift was released first or in the same report. Modifier-only report changes also update the shared modifier state. The adjacent unit tests exercise both release orders through the real report-processing function with a temporary event hook.

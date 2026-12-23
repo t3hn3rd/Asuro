@@ -40,3 +40,5 @@ Internal ISR. Reads a byte from the PS/2 data port (`$60`). Translates the byte 
 - Scan codes `$E0` (extended) and `$E1` (pause/break) prefixes are detected and handled separately from single-byte codes.
 - Release codes (scan code OR `$80`) set `is_down_code := false` on the `TKeyInfo`.
 - This driver is automatically disabled when the USB HID keyboard driver successfully loads a USB keyboard, to prevent duplicate key events.
+
+The driver retains the translated key code from each physical make event until its break event. Extended scan codes have distinct identities. Typematic make events reuse the same translation, and the release reports that original code with the current modifier flags. This allows consumers to match press and release even when a modifier is released before the key.

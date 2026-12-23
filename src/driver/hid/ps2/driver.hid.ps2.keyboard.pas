@@ -15,7 +15,8 @@ uses
     boot.mgr,
     driver.hid.keyboard,
     io.syslog,
-    core.util, arch.x86.util,
+    core.util,
+    arch.x86.util,
     arch.x86.isr.ps2keyboard;
 
 var
@@ -33,17 +34,20 @@ uses
     driver.mgr;
 
 var
-    extended_code : boolean = false;
+    extended_code     : boolean = false;
     windows_keys_down : array[$5B..$5C] of boolean;
-    delete_down : boolean = false;
+    delete_down       : boolean = false;
+    pressed_codes     : array[0..255] of byte;
 
 procedure callback(scan_code : void);
 var
     info     : TKeyInfo;
     raw      : uint8;
     baseCode : uint8;
+    keyIndex : uint8;
     isBreak  : boolean;
     isDelete : boolean;
+
 begin
     raw := uint8(scan_code);
     if raw = $E0 then begin
@@ -52,8 +56,10 @@ begin
     end;
 
     { In PS/2 scancode set 1, bit 7 set = key release (break code) }
-    isBreak  := (raw AND $80) <> 0;
+    isBreak := (raw AND $80) <> 0;
     baseCode := raw AND $7F;
+    keyIndex := baseCode;
+    if extended_code then keyIndex := keyIndex or $80;
     isDelete := extended_code and (baseCode = $53);
 
     if extended_code then begin
@@ -69,15 +75,15 @@ begin
     { Update modifier state (use raw codes so both make/break are handled) }
     if raw = 42  then driver.hid.keyboard.is_shift := true;
     if raw = 170 then driver.hid.keyboard.is_shift := false;
-    if raw = 29  then driver.hid.keyboard.is_ctrl  := true;
-    if raw = 157 then driver.hid.keyboard.is_ctrl  := false;
-    if raw = 56  then driver.hid.keyboard.is_alt   := true;
-    if raw = 184 then driver.hid.keyboard.is_alt   := false;
+    if raw = 29  then driver.hid.keyboard.is_ctrl := true;
+    if raw = 157 then driver.hid.keyboard.is_ctrl := false;
+    if raw = 56  then driver.hid.keyboard.is_alt := true;
+    if raw = 184 then driver.hid.keyboard.is_alt := false;
 
-    info.SHIFT_DOWN    := driver.hid.keyboard.is_shift;
-    info.CTRL_DOWN     := driver.hid.keyboard.is_ctrl;
-    info.ALT_DOWN      := driver.hid.keyboard.is_alt;
-    info.is_down_code  := not isBreak;
+    info.SHIFT_DOWN := driver.hid.keyboard.is_shift;
+    info.CTRL_DOWN := driver.hid.keyboard.is_ctrl;
+    info.ALT_DOWN := driver.hid.keyboard.is_alt;
+    info.is_down_code := not isBreak;
 
     if isDelete then begin
         if delete_down = info.is_down_code then exit;
@@ -87,21 +93,25 @@ begin
         exit;
     end;
 
-    if driver.hid.keyboard.is_shift then begin
-        if key_matrix_shift[baseCode].key_code <> 0 then begin
-            info.key_code := key_matrix_shift[baseCode].key_code;
-            driver.hid.keyboard.reportKeyEvent(info);
-        end;
+    if isBreak then begin
+        info.key_code := pressed_codes[keyIndex];
+        pressed_codes[keyIndex] := 0;
     end else begin
-        if key_matrix[baseCode].key_code <> 0 then begin
-            info.key_code := key_matrix[baseCode].key_code;
-            driver.hid.keyboard.reportKeyEvent(info);
+        { Typematic make codes reuse the translation from the initial press. }
+        info.key_code := pressed_codes[keyIndex];
+        if (info.key_code = 0) and (baseCode <> 0) then begin
+            if driver.hid.keyboard.is_shift then info.key_code := key_matrix_shift[baseCode].key_code
+            else info.key_code := key_matrix[baseCode].key_code;
+            pressed_codes[keyIndex] := info.key_code;
         end;
     end;
+    if info.key_code <> 0 then
+        driver.hid.keyboard.reportKeyEvent(info);
 end;
 
-function load(ptr : void) : boolean;
+function load(ptr : void): boolean;
 begin
+    memset(uint32(@pressed_codes[0]), 0, SizeOf(pressed_codes));
     arch.x86.isr.ps2keyboard.register();
     arch.x86.isr.ps2keyboard.hook(uint32(@callback));
     io.syslog.logln('PS/2 KEYBOARD', 'LOADED.');
@@ -117,6 +127,7 @@ end;
 procedure init_layout(keyboard_layout : array of TKeyInfo);
 var
     devid : TDeviceIdentifier;
+
 begin
     io.syslog.logln('PS/2 KEYBOARD', 'INIT BEGIN.');
     if keyboard_layout[1].key_code = 0 then lang_USA();
@@ -126,14 +137,14 @@ begin
     devid.id2 := 0;
     devid.id3 := 0;
     devid.id4 := 0;
-    devid.ex  := nil;
+    devid.ex := nil;
     driver.mgr.register_driver_ex('PS/2 Keyboard', @devid, @load, true);
     io.syslog.logln('PS/2 KEYBOARD', 'INIT END.');
 end;
 
 procedure init();
 var
-   keyboard_layout : array [0..1] of TKeyInfo;
+    keyboard_layout : array [0..1] of TKeyInfo;
 
 begin
     keyboard_layout[1].key_code := 0; { signal to init_layout that we want the default layout }

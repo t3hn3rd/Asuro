@@ -23,7 +23,8 @@ uses
     debug.tracer,
     io.syslog,
     core.strings,
-    core.util, arch.x86.util;
+    core.util,
+    arch.x86.util;
 
 procedure init;
 procedure poll_keyboards;
@@ -73,14 +74,15 @@ const
 type
     PUSBKeyboardData = ^TUSBKeyboardData;
     TUSBKeyboardData = record
-        Device       : PUSBDevice;
-        IntrEP       : TUSBEndpoint;
-        HasIntrEP    : boolean;
-        ReportBuf    : array[0..KB_REPORT_SIZE-1] of uint8;
-        PrevReport   : array[0..KB_REPORT_SIZE-1] of uint8;
-        Transfer     : PUSBTransfer;
-        Active       : boolean;
-        FailCount    : uint32;
+        Device      : PUSBDevice;
+        IntrEP      : TUSBEndpoint;
+        HasIntrEP   : boolean;
+        ReportBuf   : array[0..KB_REPORT_SIZE-1] of uint8;
+        PrevReport  : array[0..KB_REPORT_SIZE-1] of uint8;
+        PressedCode : array[0..255] of uint8;
+        Transfer    : PUSBTransfer;
+        Active      : boolean;
+        FailCount   : uint32;
     end;
 
 { ========================= Globals ========================= }
@@ -312,7 +314,7 @@ const
 { ========================= Helper Functions ========================= }
 
 { Convert a HID usage code to ASCII, considering modifier state. }
-function hid_usage_to_ascii(usage : uint8; shifted : boolean) : uint8;
+function hid_usage_to_ascii(usage : uint8; shifted : boolean): uint8;
 begin
     hid_usage_to_ascii := 0;
     if usage > 103 then exit;
@@ -323,9 +325,10 @@ begin
 end;
 
 { Check if a key usage code is present in the previous report keys (bytes 2..7). }
-function key_was_pressed(kb : PUSBKeyboardData; usage : uint8) : boolean;
+function key_was_pressed(kb : PUSBKeyboardData; usage : uint8): boolean;
 var
     i : uint32;
+
 begin
     key_was_pressed := false;
     for i := 2 to 7 do begin
@@ -337,9 +340,10 @@ begin
 end;
 
 { Check if a key usage code is present in the current report keys (bytes 2..7). }
-function key_is_pressed(kb : PUSBKeyboardData; usage : uint8) : boolean;
+function key_is_pressed(kb : PUSBKeyboardData; usage : uint8): boolean;
 var
     i : uint32;
+
 begin
     key_is_pressed := false;
     for i := 2 to 7 do begin
@@ -360,30 +364,32 @@ var
     usage     : uint8;
     ascii     : uint8;
     info      : TKeyInfo;
+
 begin
     modifiers := kb^.ReportBuf[0];
     if (modifiers AND (not kb^.PrevReport[0]) AND (KB_MOD_LGUI OR KB_MOD_RGUI)) <> 0 then
         driver.hid.keyboard.reportWindowsKey;
 
     shifted := ((modifiers AND KB_MOD_LSHIFT) <> 0) or
-               ((modifiers AND KB_MOD_RSHIFT) <> 0);
+                ((modifiers AND KB_MOD_RSHIFT) <> 0);
 
-    ctrl  := ((modifiers AND KB_MOD_LCTRL) <> 0) or
-              ((modifiers AND KB_MOD_RCTRL) <> 0);
-    alt   := ((modifiers AND KB_MOD_LALT) <> 0) or
-              ((modifiers AND KB_MOD_RALT) <> 0);
+    ctrl := ((modifiers AND KB_MOD_LCTRL) <> 0) or
+                ((modifiers AND KB_MOD_RCTRL) <> 0);
+    alt := ((modifiers AND KB_MOD_LALT) <> 0) or
+                ((modifiers AND KB_MOD_RALT) <> 0);
 
     { Process newly pressed keys (in current but not in previous) }
     for i := 2 to 7 do begin
         usage := kb^.ReportBuf[i];
         if (usage <> 0) and (not key_was_pressed(kb, usage)) then begin
             ascii := hid_usage_to_ascii(usage, shifted);
+            kb^.PressedCode[usage] := ascii;
             if ascii <> 0 then begin
-                info.key_code     := ascii;
+                info.key_code := ascii;
                 info.is_down_code := true;
-                info.SHIFT_DOWN   := shifted;
-                info.CTRL_DOWN    := ctrl;
-                info.ALT_DOWN     := alt;
+                info.SHIFT_DOWN := shifted;
+                info.CTRL_DOWN := ctrl;
+                info.ALT_DOWN := alt;
                 driver.hid.keyboard.reportKeyEvent(info);
             end;
         end;
@@ -393,16 +399,26 @@ begin
     for i := 2 to 7 do begin
         usage := kb^.PrevReport[i];
         if (usage <> 0) and (not key_is_pressed(kb, usage)) then begin
-            ascii := hid_usage_to_ascii(usage, shifted);
+            { Release the original translated key even when Shift changed
+              after the physical key was pressed. }
+            ascii := kb^.PressedCode[usage];
+            kb^.PressedCode[usage] := 0;
             if ascii <> 0 then begin
-                info.key_code     := ascii;
+                info.key_code := ascii;
                 info.is_down_code := false;
-                info.SHIFT_DOWN   := shifted;
-                info.CTRL_DOWN    := ctrl;
-                info.ALT_DOWN     := alt;
+                info.SHIFT_DOWN := shifted;
+                info.CTRL_DOWN := ctrl;
+                info.ALT_DOWN := alt;
                 driver.hid.keyboard.reportKeyEvent(info);
             end;
         end;
+    end;
+
+    { Modifier-only reports may contain no translated key event. }
+    if modifiers <> kb^.PrevReport[0] then begin
+        driver.hid.keyboard.is_shift := shifted;
+        driver.hid.keyboard.is_ctrl := ctrl;
+        driver.hid.keyboard.is_alt := alt;
     end;
 
     { Save current report as previous for next comparison }
@@ -413,9 +429,10 @@ end;
 
 procedure unload(dev : PUSBDevice);
 var
-    i    : uint32;
-    kb   : PUSBKeyboardData;
-    cnt  : uint32;
+    i   : uint32;
+    kb  : PUSBKeyboardData;
+    cnt : uint32;
+
 begin
     if KeyboardList = nil then exit;
     cnt := LL_Size(KeyboardList);
@@ -441,9 +458,10 @@ end;
 
 procedure poll_keyboards;
 var
-    i     : uint32;
-    cnt   : uint32;
-    kb    : PUSBKeyboardData;
+    i   : uint32;
+    cnt : uint32;
+    kb  : PUSBKeyboardData;
+
 begin
     if KeyboardList = nil then exit;
     cnt := LL_Size(KeyboardList);
@@ -493,12 +511,13 @@ end;
 
 { ========================= Driver Load ========================= }
 
-function load(ptr : void) : boolean;
+function load(ptr : void): boolean;
 var
-    dev     : PUSBDevice;
-    kb      : PUSBKeyboardData;
-    status  : TUSBTransferStatus;
-    i       : uint32;
+    dev    : PUSBDevice;
+    kb     : PUSBKeyboardData;
+    status : TUSBTransferStatus;
+    i      : uint32;
+
 begin
     push_trace('driver.hid.usb.keyboard.load');
     load := false;
@@ -512,17 +531,19 @@ begin
     io.syslog.logln('USBKeyboard', 'Configuring driver.bus.usb keyboard...');
 
     kb := PUSBKeyboardData(LL_Add(KeyboardList));
-    kb^.Device    := dev;
+    kb^.Device := dev;
     kb^.HasIntrEP := false;
-    kb^.Active    := false;
-    kb^.Transfer  := nil;
+    kb^.Active := false;
+    kb^.Transfer := nil;
     kb^.FailCount := 0;
 
     { Clear report buffers }
     for i := 0 to KB_REPORT_SIZE - 1 do begin
-        kb^.ReportBuf[i]  := 0;
+        kb^.ReportBuf[i] := 0;
         kb^.PrevReport[i] := 0;
     end;
+
+    memset(uint32(@kb^.PressedCode[0]), 0, SizeOf(kb^.PressedCode));
 
     { SET_PROTOCOL(Boot) — request type: class, recipient: interface }
     status := usb_control_msg(dev,
@@ -549,8 +570,8 @@ begin
     { Find the interrupt IN endpoint }
     for i := 0 to dev^.NumEndpoints - 1 do begin
         if (dev^.Endpoints[i].PipeType = ptInterrupt) and
-           (dev^.Endpoints[i].Direction = dirIn) then begin
-            kb^.IntrEP    := dev^.Endpoints[i];
+            (dev^.Endpoints[i].Direction = dirIn) then begin
+            kb^.IntrEP := dev^.Endpoints[i];
             kb^.HasIntrEP := true;
             break;
         end;
@@ -590,6 +611,7 @@ end;
 procedure init;
 var
     KBID : TDeviceIdentifier;
+
 begin
     push_trace('driver.hid.usb.keyboard.init');
     io.syslog.logln('USBKeyboard', 'INIT BEGIN.');
@@ -606,7 +628,7 @@ begin
     KBID.id2 := USB_CLASS_HID;        { bInterfaceClass = $03 }
     KBID.id3 := USB_HID_SUBCLASS_BOOT;{ bInterfaceSubClass = $01 }
     KBID.id4 := USB_HID_PROTO_KEYBOARD; { bInterfaceProtocol = $01 }
-    KBID.ex  := nil;
+    KBID.ex := nil;
 
     driver.mgr.register_driver('driver.bus.usb Keyboard Driver', @KBID, @load);
 
@@ -619,12 +641,73 @@ end;
 
 { ========================= Unit Tests ========================= }
 
+var
+    TestKeyEvents : array[0..3] of TKeyInfo;
+    TestKeyCount  : uint32;
+
+procedure capture_test_key(info : TKeyInfo);
+begin
+    if TestKeyCount < 4 then TestKeyEvents[TestKeyCount] := info;
+    inc(TestKeyCount);
+end;
+
+procedure test_shift_release(var context : TTestContext);
+var
+    kb         : TUSBKeyboardData;
+    savedHook  : driver.hid.keyboard.pp_hook_method;
+    savedFlags : uint32;
+    savedShift : boolean;
+    savedCtrl  : boolean;
+    savedAlt   : boolean;
+
+begin
+    memset(uint32(@kb), 0, SizeOf(kb));
+    asm pushfd; cli; pop savedFlags end;
+    savedHook := driver.hid.keyboard.captin_hook;
+    savedShift := driver.hid.keyboard.is_shift;
+    savedCtrl := driver.hid.keyboard.is_ctrl;
+    savedAlt := driver.hid.keyboard.is_alt;
+    TestKeyCount := 0;
+    driver.hid.keyboard.hook(@capture_test_key);
+
+    { Press Shift+4, then release both in the same report. }
+    kb.ReportBuf[0] := KB_MOD_LSHIFT;
+    kb.ReportBuf[2] := $21;
+    process_report(@kb);
+    kb.ReportBuf[0] := 0;
+    kb.ReportBuf[2] := 0;
+    process_report(@kb);
+
+    { Release Shift first, leaving the physical 4 key held for one report. }
+    kb.ReportBuf[0] := KB_MOD_LSHIFT;
+    kb.ReportBuf[2] := $21;
+    process_report(@kb);
+    kb.ReportBuf[0] := 0;
+    process_report(@kb);
+    kb.ReportBuf[2] := 0;
+    process_report(@kb);
+
+    driver.hid.keyboard.hook(savedHook);
+    driver.hid.keyboard.is_shift := savedShift;
+    driver.hid.keyboard.is_ctrl := savedCtrl;
+    driver.hid.keyboard.is_alt := savedAlt;
+    if (savedFlags and $200) <> 0 then
+        asm sti end;
+
+    test.harness.Assert(@context, TestKeyCount = 4, 'two combo presses and two releases');
+    test.harness.Assert(@context, TestKeyEvents[0].is_down_code and (TestKeyEvents[0].key_code = ord('$')) and
+        not TestKeyEvents[1].is_down_code and (TestKeyEvents[1].key_code = ord('$')), 'release Shift+4 together preserves key identity');
+    test.harness.Assert(@context, TestKeyEvents[2].is_down_code and (TestKeyEvents[2].key_code = ord('$')) and
+        not TestKeyEvents[3].is_down_code and (TestKeyEvents[3].key_code = ord('$')), 'release Shift before 4 preserves key identity');
+    test.harness.Assert(@context, not TestKeyEvents[1].SHIFT_DOWN and not TestKeyEvents[3].SHIFT_DOWN, 'release reports current modifier state');
+end;
+
 procedure UnitTest;
 var
     context : TTestContext;
-    testKB : TUSBKeyboardData;
-    ascii  : uint8;
-    i      : uint32;
+    testKB  : TUSBKeyboardData;
+    ascii   : uint8;
+    i       : uint32;
 
 begin
     test.harness.Start(@context, 'driver.hid.usb.keyboard');
@@ -670,13 +753,13 @@ begin
 
     { === Key tracking functions === }
     for i := 0 to KB_REPORT_SIZE - 1 do begin
-        testKB.ReportBuf[i]  := 0;
+        testKB.ReportBuf[i] := 0;
         testKB.PrevReport[i] := 0;
     end;
 
     { Simulate: previous had key $04 (a) in slot 2, current has $05 (b) in slot 2 }
     testKB.PrevReport[2] := $04;
-    testKB.ReportBuf[2]  := $05;
+    testKB.ReportBuf[2] := $05;
     test.harness.Assert(@context, key_was_pressed(@testKB, $04) = true, 'key_was_pressed finds $04');
     test.harness.Assert(@context, key_was_pressed(@testKB, $05) = false, 'key_was_pressed misses $05');
     test.harness.Assert(@context, key_is_pressed(@testKB, $05) = true, 'key_is_pressed finds $05');
@@ -723,6 +806,7 @@ begin
     test.harness.Assert(@context, hid_usage_to_ascii($54, false) = $2F, 'KP /');
     test.harness.Assert(@context, hid_usage_to_ascii($55, false) = $2A, 'KP *');
 
+    test_shift_release(context);
     test.harness.Finish(@context);
 end;
 
