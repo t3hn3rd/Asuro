@@ -74,3 +74,5 @@ Verifies HID-to-ASCII table coverage and key tracking logic.
 - Modifier keys (Shift, Ctrl, Alt) are extracted from byte 0 bit fields and passed to `driver.hid.keyboard.reportKeyEvent` in the `TKeyInfo` modifier fields.
 
 Home and End HID usages (4A and 4D) map to the shared keyboard navigation codes in both normal and shifted lookup tables.
+
+Each keyboard remembers the translated character for a newly pressed HID usage until the corresponding release. A release uses that remembered code and the current modifier flags, even when Shift was released first or in the same report. Modifier-only report changes also update the shared modifier state. The adjacent unit tests exercise both release orders through the real report-processing function with a temporary event hook.

@@ -78,6 +78,7 @@ type
         HasIntrEP    : boolean;
         ReportBuf    : array[0..KB_REPORT_SIZE-1] of uint8;
         PrevReport   : array[0..KB_REPORT_SIZE-1] of uint8;
+        PressedCode  : array[0..255] of uint8;
         Transfer     : PUSBTransfer;
         Active       : boolean;
         FailCount    : uint32;
@@ -378,6 +379,7 @@ begin
         usage := kb^.ReportBuf[i];
         if (usage <> 0) and (not key_was_pressed(kb, usage)) then begin
             ascii := hid_usage_to_ascii(usage, shifted);
+            kb^.PressedCode[usage] := ascii;
             if ascii <> 0 then begin
                 info.key_code     := ascii;
                 info.is_down_code := true;
@@ -393,7 +395,10 @@ begin
     for i := 2 to 7 do begin
         usage := kb^.PrevReport[i];
         if (usage <> 0) and (not key_is_pressed(kb, usage)) then begin
-            ascii := hid_usage_to_ascii(usage, shifted);
+            { Release the original translated key even when Shift changed
+              after the physical key was pressed. }
+            ascii := kb^.PressedCode[usage];
+            kb^.PressedCode[usage] := 0;
             if ascii <> 0 then begin
                 info.key_code     := ascii;
                 info.is_down_code := false;
@@ -403,6 +408,13 @@ begin
                 driver.hid.keyboard.reportKeyEvent(info);
             end;
         end;
+    end;
+
+    { Modifier-only reports may contain no translated key event. }
+    if modifiers <> kb^.PrevReport[0] then begin
+        driver.hid.keyboard.is_shift := shifted;
+        driver.hid.keyboard.is_ctrl := ctrl;
+        driver.hid.keyboard.is_alt := alt;
     end;
 
     { Save current report as previous for next comparison }
@@ -524,6 +536,8 @@ begin
         kb^.PrevReport[i] := 0;
     end;
 
+    memset(uint32(@kb^.PressedCode[0]), 0, SizeOf(kb^.PressedCode));
+
     { SET_PROTOCOL(Boot) — request type: class, recipient: interface }
     status := usb_control_msg(dev,
         USB_REQTYPE_DIR_OUT OR USB_REQTYPE_TYPE_CLASS OR USB_REQTYPE_REC_INTERFACE,
@@ -618,6 +632,67 @@ begin
 end;
 
 { ========================= Unit Tests ========================= }
+
+var
+    TestKeyEvents : array[0..3] of TKeyInfo;
+    TestKeyCount  : uint32;
+
+procedure capture_test_key(info : TKeyInfo);
+begin
+    if TestKeyCount < 4 then TestKeyEvents[TestKeyCount] := info;
+    inc(TestKeyCount);
+end;
+
+procedure test_shift_release(var context : TTestContext);
+var
+    kb          : TUSBKeyboardData;
+    savedHook   : driver.hid.keyboard.pp_hook_method;
+    savedFlags  : uint32;
+    savedShift  : boolean;
+    savedCtrl   : boolean;
+    savedAlt    : boolean;
+
+begin
+    memset(uint32(@kb), 0, SizeOf(kb));
+    asm pushfd; cli; pop savedFlags end;
+    savedHook := driver.hid.keyboard.captin_hook;
+    savedShift := driver.hid.keyboard.is_shift;
+    savedCtrl := driver.hid.keyboard.is_ctrl;
+    savedAlt := driver.hid.keyboard.is_alt;
+    TestKeyCount := 0;
+    driver.hid.keyboard.hook(@capture_test_key);
+
+    { Press Shift+4, then release both in the same report. }
+    kb.ReportBuf[0] := KB_MOD_LSHIFT;
+    kb.ReportBuf[2] := $21;
+    process_report(@kb);
+    kb.ReportBuf[0] := 0;
+    kb.ReportBuf[2] := 0;
+    process_report(@kb);
+
+    { Release Shift first, leaving the physical 4 key held for one report. }
+    kb.ReportBuf[0] := KB_MOD_LSHIFT;
+    kb.ReportBuf[2] := $21;
+    process_report(@kb);
+    kb.ReportBuf[0] := 0;
+    process_report(@kb);
+    kb.ReportBuf[2] := 0;
+    process_report(@kb);
+
+    driver.hid.keyboard.hook(savedHook);
+    driver.hid.keyboard.is_shift := savedShift;
+    driver.hid.keyboard.is_ctrl := savedCtrl;
+    driver.hid.keyboard.is_alt := savedAlt;
+    if (savedFlags and $200) <> 0 then
+        asm sti end;
+
+    test.harness.Assert(@context, TestKeyCount = 4, 'two combo presses and two releases');
+    test.harness.Assert(@context, TestKeyEvents[0].is_down_code and (TestKeyEvents[0].key_code = ord('$')) and
+        not TestKeyEvents[1].is_down_code and (TestKeyEvents[1].key_code = ord('$')), 'release Shift+4 together preserves key identity');
+    test.harness.Assert(@context, TestKeyEvents[2].is_down_code and (TestKeyEvents[2].key_code = ord('$')) and
+        not TestKeyEvents[3].is_down_code and (TestKeyEvents[3].key_code = ord('$')), 'release Shift before 4 preserves key identity');
+    test.harness.Assert(@context, not TestKeyEvents[1].SHIFT_DOWN and not TestKeyEvents[3].SHIFT_DOWN, 'release reports current modifier state');
+end;
 
 procedure UnitTest;
 var
@@ -727,6 +802,7 @@ begin
     test.harness.Assert(@context, hid_usage_to_ascii($54, false) = $2F, 'KP /');
     test.harness.Assert(@context, hid_usage_to_ascii($55, false) = $2A, 'KP *');
 
+    test_shift_release(context);
     test.harness.Finish(@context);
 end;
 

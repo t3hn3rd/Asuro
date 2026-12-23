@@ -42,3 +42,5 @@ Internal ISR. Reads a byte from the PS/2 data port (`$60`). Translates the byte 
 - This driver is automatically disabled when the USB HID keyboard driver successfully loads a USB keyboard, to prevent duplicate key events.
 
 Dedicated Home and End keys use the extended scan codes E0 47 and E0 4F. The driver reports shared navigation codes for their make and break events.
+
+The driver retains the translated key code from each physical make event until its break event. Extended scan codes have distinct identities. Typematic make events reuse the same translation, and the release reports that original code with the current modifier flags. This allows consumers to match press and release even when a modifier is released before the key.

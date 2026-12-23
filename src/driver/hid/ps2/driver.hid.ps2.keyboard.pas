@@ -36,12 +36,14 @@ var
     extended_code : boolean = false;
     windows_keys_down : array[$5B..$5C] of boolean;
     delete_down : boolean = false;
+    pressed_codes : array[0..255] of byte;
 
 procedure callback(scan_code : void);
 var
     info          : TKeyInfo;
     raw           : uint8;
     baseCode      : uint8;
+    keyIndex      : uint8;
     isBreak       : boolean;
     isDelete      : boolean;
     navigationKey : byte;
@@ -56,6 +58,8 @@ begin
     { In PS/2 scancode set 1, bit 7 set = key release (break code) }
     isBreak  := (raw AND $80) <> 0;
     baseCode := raw AND $7F;
+    keyIndex := baseCode;
+    if extended_code then keyIndex := keyIndex or $80;
     isDelete := extended_code and (baseCode = $53);
     navigationKey := 0;
 
@@ -86,12 +90,6 @@ begin
     info.ALT_DOWN      := driver.hid.keyboard.is_alt;
     info.is_down_code  := not isBreak;
 
-    if navigationKey <> 0 then begin
-        info.key_code := navigationKey;
-        driver.hid.keyboard.reportKeyEvent(info);
-        exit;
-    end;
-
     if isDelete then begin
         if delete_down = info.is_down_code then exit;
         delete_down := info.is_down_code;
@@ -100,21 +98,26 @@ begin
         exit;
     end;
 
-    if driver.hid.keyboard.is_shift then begin
-        if key_matrix_shift[baseCode].key_code <> 0 then begin
-            info.key_code := key_matrix_shift[baseCode].key_code;
-            driver.hid.keyboard.reportKeyEvent(info);
-        end;
+    if isBreak then begin
+        info.key_code := pressed_codes[keyIndex];
+        pressed_codes[keyIndex] := 0;
     end else begin
-        if key_matrix[baseCode].key_code <> 0 then begin
-            info.key_code := key_matrix[baseCode].key_code;
-            driver.hid.keyboard.reportKeyEvent(info);
+        { Typematic make codes reuse the translation from the initial press. }
+        info.key_code := pressed_codes[keyIndex];
+        if (info.key_code = 0) and (baseCode <> 0) then begin
+            if navigationKey <> 0 then info.key_code := navigationKey
+            else if driver.hid.keyboard.is_shift then info.key_code := key_matrix_shift[baseCode].key_code
+            else info.key_code := key_matrix[baseCode].key_code;
+            pressed_codes[keyIndex] := info.key_code;
         end;
     end;
+    if info.key_code <> 0 then
+        driver.hid.keyboard.reportKeyEvent(info);
 end;
 
 function load(ptr : void) : boolean;
 begin
+    memset(uint32(@pressed_codes[0]), 0, SizeOf(pressed_codes));
     arch.x86.isr.ps2keyboard.register();
     arch.x86.isr.ps2keyboard.hook(uint32(@callback));
     io.syslog.logln('PS/2 KEYBOARD', 'LOADED.');
